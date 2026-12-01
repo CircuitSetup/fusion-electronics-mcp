@@ -192,6 +192,8 @@ class HeaderKeepoutExceptionTest(unittest.TestCase):
         from fusion_mcp import design_requirements
         fake = mock.Mock()
         fake.context.return_value = {'active_document': {'document_id': 'sch:1', 'kind': 'schematic'}}
+        fake.edit_target.return_value = (fake.context.return_value['active_document'],
+                                         {'document_id': 'board:1', 'kind': 'board'})
         with mock.patch.object(server, 'session', fake), \
                 mock.patch.object(design_requirements, 'bound', return_value=None), \
                 mock.patch.object(server, '_snap', return_value=Snapshot(board_xml=ET.tostring(board()))):

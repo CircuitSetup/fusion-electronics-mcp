@@ -100,10 +100,10 @@ class SizingTest(unittest.TestCase):
         self.dir = tempfile.mkdtemp()
         root = board(elements=el("U5", "LOADSW"), contacts='<contactref element="U5" pad="1"/>',
                      other='<signal name="VOUT"><contactref element="U5" pad="2"/></signal>')
-        self.patches = [mock.patch.object(design_store, "path", lambda d: os.path.join(self.dir, d + ".json")),
+        self.patches = [mock.patch.object(design_store, "data_dir", lambda *parts: os.path.join(self.dir, *parts)),
                         mock.patch.object(part_ratings, "path", lambda: os.path.join(self.dir, "ratings.json")),
                         mock.patch.object(S, "session", Session(FakeFusion(root))),
-                        mock.patch.object(S, "_v2_rules", lambda: (None, "none"))]
+                        mock.patch.object(S, "_v2_rules", lambda **kw: (None, "none"))]
         for p in self.patches:
             p.start()
 

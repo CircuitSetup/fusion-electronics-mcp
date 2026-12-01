@@ -41,7 +41,7 @@ class TableTest(unittest.TestCase):
 class PresetTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
-        self.patches = [mock.patch.object(design_store, "path", lambda d: os.path.join(self.dir, d + ".json")),
+        self.patches = [mock.patch.object(design_store, "data_dir", lambda *parts: os.path.join(self.dir, *parts)),
                         mock.patch.object(S, "session", Session(FakeFusion(mdi())))]
         for p in self.patches:
             p.start()

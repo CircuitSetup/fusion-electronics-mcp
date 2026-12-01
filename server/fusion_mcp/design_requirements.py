@@ -28,9 +28,9 @@ def _load(binding):
     return spec, evidence, path.parent
 
 
-def bound(session):
-    context = session.context() or {}
-    doc = context.get('active_document') or {}
+def bound(session, *, document=None):
+    context = (session.context() or {}) if document is None else {}
+    doc = document if document is not None else (context.get('active_document') or {})
     if doc.get('kind') != 'board':
         for candidate in context.get('documents', []):
             if candidate.get('kind') == 'board' and identity(candidate) and design_store.load(identity(candidate)).get('datasheet_requirements'):
@@ -59,8 +59,8 @@ def bind(session, path, expected_sha256, expected_document_id):
                 'report': result, 'notice': 'Binding is not approval; unresolved findings remain visible.'}
 
 
-def report(session, root, loaded=None, phase='all'):
-    loaded = loaded if loaded is not None else bound(session)
+def report(session, root, loaded=None, phase='all', *, document=None, expected_document_id=None):
+    loaded = loaded if loaded is not None else bound(session, document=document)
     if not loaded: return R.check(root, None, {})
     spec, evidence, directory = loaded
     result = R.check(root, spec, evidence, phase)
@@ -72,7 +72,8 @@ def report(session, root, loaded=None, phase='all'):
             ev, actual = pin_evidence.load(directory / device['pin_evidence_path'])
             part = json.loads((directory / device['part_path']).read_text(encoding='utf-8-sig'))
             checks = PE.validate_pin_evidence(part, ev, actual)
-            schematic = session.snapshot(board=False).sch_xml
+            guard = {"expected_document_id": expected_document_id} if expected_document_id else {}
+            schematic = session.snapshot(board=False, **guard).sch_xml
             if schematic:
                 checks += PE.compare_pin_evidence(D.parse_schematic_design(D.read_xml(schematic)),
                     {part['id']: part}, {part['id']: ev}, {part['id']: [ref]})

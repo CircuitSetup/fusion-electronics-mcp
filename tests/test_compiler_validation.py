@@ -100,6 +100,103 @@ class CompilerValidationTest(unittest.TestCase):
                 self.assertEqual(report["airwires_by_net"]["VCC"], 1)
                 self.assertEqual(report["status"], "fail")
 
+    def test_preroute_through_foreign_pad_fails_compilation(self):
+        self.data["nets"][0]["wires"] = [
+            dict(x1=4, y1=10, x2=4, y2=14, layer=1, width=0.3),
+            dict(x1=4, y1=14, x2=14.05, y2=21, layer=1, width=0.3),
+        ]
+        candidate = self.compile()
+        finding = next(row for row in candidate.data["findings"] if row["check"] == "trace_overlaps")
+        self.assertEqual(finding["status"], "fail", finding)
+        self.assertTrue(finding["required"])
+        self.assertIn("J1.2", finding["detail"])
+        self.assertEqual(candidate.data["status"], "fail")
+
+    def test_trace_checks_physical_copper_on_shared_layers(self):
+        candidate = self.compile()
+        for name, x, y, length, layer, expected in (
+            ("VCC", 5.05, 12, 1, 1, "fail"),       # tangent to round GND pad
+            ("VCC", 5.051, 12, 1, 1, "pass"),
+            ("GND", 4, 12, 1, 1, "pass"),          # same net
+            ("VCC", 8.46, 10, 2, 1, "fail"),      # Auto via radius .3532
+            ("VCC", 8.51, 10, 2, 1, "pass"),
+            ("GND", 14.05, 20, 2, 16, "fail"),    # mirrored R1 SMD
+            ("GND", 14.05, 20, 2, 1, "pass"),
+            ("VCC", 4, 16.5, 1, 1, "fail"),       # unassigned pad
+            ("VCC", 4, 12.53, 0.02, 1, "pass"),   # wholly inside a 1 mm drill
+        ):
+            def edit(root):
+                root.find(".//element[@name='R1']").set("rot", "MR0")
+                package = root.find(".//board/libraries/library/packages/package[@name='HEADER3']")
+                ET.SubElement(package, "pad", name="NC", x="0", y="7", drill="1", diameter="1.8")
+                ground = root.find(".//signal[@name='GND']")
+                ET.SubElement(ground, "via", x="8", y="11", drill="0.3", extent="1-16")
+                net = root.find(f".//signal[@name='{name}']")
+                ET.SubElement(net, "wire", x1=str(x), y1=str(y), x2=str(x),
+                              y2=str(y + length), layer=str(layer), width="0.3")
+
+            with self.subTest(name=name, x=x, y=y, layer=layer):
+                report = self.report(candidate, edit)
+                finding = next(row for row in report["findings"] if row["check"] == "trace_overlaps")
+                self.assertEqual(finding["status"], expected, finding)
+
+    def test_prerouted_net_requires_current_evidence_with_route_disabled(self):
+        from fusion_offline.compiler.validate import validate_candidate
+
+        self.add_preroute()
+        candidate = self.compile()
+        sch, board = (candidate.read_artifact(key) for key in ("schematic", "board"))
+        root = ET.fromstring(board)
+        ET.SubElement(root.find(".//signal[@name='GND']"), "wire", layer="19", width="0",
+                      x1="4", y1="12.54", x2="29", y2="11")
+        intent = json.loads(candidate.read_artifact("routing_intent"))
+        intent["routing"]["require_current_evidence"] = True
+        for route in (False, True):
+            for with_policy in (False, True):
+                with self.subTest(route=route, with_policy=with_policy):
+                    intent["nets"]["VCC"] = route
+                    intent["routing"]["policies"] = {"VCC": {"current": {
+                        "expected_a": 0.05, "basis": "Fixture load", "sources": [
+                            {"part": "J1", "datasheet": "Fixture", "section": "Load current"}],
+                    }}} if with_policy else {}
+                    report = validate_candidate(sch, ET.tostring(root), intent)
+                    self.assertEqual(report["status"], "pass" if with_policy else "fail", report["findings"])
+                    if not with_policy:
+                        detail = next(row["detail"] for row in report["findings"] if row["check"] == "routing_geometry")
+                        self.assertIn("VCC: missing datasheet-backed current evidence", detail)
+                        self.assertNotIn("GND", detail)
+
+    def test_annular_side_rules_and_ambiguous_octagon_contact(self):
+        candidate = self.compile()
+        for shape, layer, x, expected in (
+            ("round", 1, 5.10, "pass"), ("round", 16, 5.10, "fail"),
+            ("octagon", 1, 5.05, "unverified"), ("octagon", 1, 4.8, "fail"),
+            ("octagon", 1, 5.2, "pass"),
+        ):
+            def edit(root):
+                root.find(".//board/libraries/library/packages/package[@name='HEADER3']/pad[@name='2']").set("shape", shape)
+                rules = root.find(".//board/designrules")
+                ET.SubElement(rules, "param", name="rlMinPadBottom", value="0.5mm")
+                net = root.find(".//signal[@name='VCC']")
+                ET.SubElement(net, "wire", x1=str(x), y1="12", x2=str(x), y2="13",
+                              layer=str(layer), width="0.3")
+
+            with self.subTest(shape=shape, layer=layer, x=x):
+                finding = next(row for row in self.report(candidate, edit)["findings"] if row["check"] == "trace_overlaps")
+                self.assertEqual(finding["status"], expected, finding)
+                self.assertTrue(finding["required"])
+
+    def test_unmeasurable_active_smd_blocks_trace_clearance(self):
+        candidate = self.compile()
+
+        def edit(root):
+            root.find(".//board/libraries/library/packages/package[@name='RES_0805']/smd").set("dy", "nan")
+            ET.SubElement(root.find(".//signal[@name='GND']"), "wire", x1="14", y1="20",
+                          x2="14", y2="22", width="0.3", layer="1")
+
+        finding = next(row for row in self.report(candidate, edit)["findings"] if row["check"] == "trace_overlaps")
+        self.assertIn(finding["status"], ("unverified", "fail"), finding)
+
     def test_serialized_overlapping_drills_and_underwidth_power_are_rejected(self):
         self.add_preroute()
         self.data["routing"]["policies"]["VCC"] = {"min_width_mm": 0.3}

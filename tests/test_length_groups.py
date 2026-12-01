@@ -95,7 +95,7 @@ class EvaluateTest(unittest.TestCase):
 class ToolTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
-        self.patches = [mock.patch.object(design_store, "path", lambda d: os.path.join(self.dir, d + ".json")),
+        self.patches = [mock.patch.object(design_store, "data_dir", lambda *parts: os.path.join(self.dir, *parts)),
                         mock.patch.object(S, "session", Session(FakeFusion(mdi())))]
         for p in self.patches:
             p.start()
@@ -114,6 +114,23 @@ class ToolTest(unittest.TestCase):
         self.assertEqual(chk["groups"][0]["failing"], ["TP0_P/TP0_N"])
         self.assertEqual(S.delete_length_group("MDI")["left"], [])
         self.assertIn("no length groups saved", S.check_length_groups()["note"])
+
+    def test_named_length_groups_keep_same_named_pcb_records_separate(self):
+        from test_move_parts import FakeFusion
+
+        fake = FakeFusion(mdi(), design="Controller")
+        first, second = "urn:controller-a", "urn:controller-b"
+        ids = [first]
+        document = fake._document
+        fake._document = lambda editor: dict(document(editor), document_id=ids[0] + editor, data_file_id=ids[0])
+        with mock.patch.object(S, "session", Session(fake)):
+            S.set_length_group("first", ["TP0_P"])
+            ids[0] = second
+            S.set_length_group("second", ["TP0_P"])
+            self.assertEqual(list(S.list_length_groups()["groups"]), ["second"])
+            with self.assertRaisesRegex(Exception, "Ambiguous|ambiguous"):
+                S.list_length_groups(design="Controller")
+            self.assertEqual(list(S.list_length_groups(design=first)["groups"]), ["first"])
 
     def test_refusals(self):
         with self.assertRaises(Exception):

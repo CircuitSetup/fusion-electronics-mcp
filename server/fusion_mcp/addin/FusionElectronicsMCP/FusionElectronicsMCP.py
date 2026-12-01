@@ -37,7 +37,7 @@ import uuid
 import adsk.core  # type: ignore
 import adsk.electron  # type: ignore
 
-ADDIN_VERSION = "0.14.25"
+ADDIN_VERSION = "0.14.26"
 PROTOCOL = 1
 EVENT_ID = "fusion_electronics_mcp_bridge"
 DEFAULT_TIMEOUT = 60.0
@@ -353,32 +353,72 @@ def op_context(args):
     ws = None
     with contextlib.suppress(Exception):
         ws = _ui.activeWorkspace.id
-    return {"active_document": _doc_info(doc) if doc else None, "active_editor": _product_kind(),
-            "workspace": ws, "documents": [_doc_info(d) for d in _docs() if _kind_of(d) != "other"]}
+    result = {"active_document": _doc_info(doc) if doc else None, "active_editor": _product_kind(),
+              "workspace": ws, "documents": [_doc_info(d) for d in _docs() if _kind_of(d) != "other"]}
+    if args.get("target_editor"):
+        target = _editor_document(doc, args["target_editor"])
+        result["target_document"] = _doc_info(target) if target is not None else None
+    return result
+
+
+def _editor_document(active, kind):
+    """Resolve a document in the active Electronics family without switching tabs."""
+    if active is None:
+        return None
+    if _kind_of(active) == kind:
+        return active
+    if _kind_of(active) not in _DESIGN_PRODUCTS or kind not in _DESIGN_PRODUCTS:
+        return None
+    docs = _docs()
+    families = list(_family_keys(docs))
+    active_key = next((key for doc, key in families if _same_document(doc, active)),
+                      (active, _family_design(active)))
+    peer = _family_peer(active, kind, docs)
+    matches = [doc for doc, key in families if _kind_of(doc) == kind
+               and (_same_document(doc, peer) or _same_family(key, active_key))]
+    if len(matches) > 1:
+        raise BridgeError("ambiguous", f"more than one {kind} revision matches the active Electronics design")
+    return matches[0] if matches else None
+
+
+def _check_active_document(args):
+    expected = args.get("expected_document_id")
+    active = _app.activeDocument
+    if expected and (active is None or _document_id(active) != expected):
+        raise BridgeError("wrong_document", "The reviewed document changed")
+    return active
+
+
+def _check_export_target(active, kind, args):
+    target_id = args.get("target_document_id")
+    if target_id:
+        target = _editor_document(active, kind)
+        if target is None or _document_id(target) != target_id:
+            raise BridgeError("wrong_document", f"The linked {kind} document changed")
 
 
 def op_activate(args):
+    active = _check_active_document(args)
     kind = args.get("kind")
     if kind not in ("board", "schematic", "library"):
         raise BridgeError("bad_args", "kind must be board, schematic or library")
-    if _product_kind() == kind and not args.get("name"):
-        return op_context({})
     name = args.get("name")
-    cand = [d for d in _docs() if _kind_of(d) == kind and (name is None or d.name == name)]
-    if name is None and _app.activeDocument is not None:
-        active = _app.activeDocument
-        if _kind_of(active) in _DESIGN_PRODUCTS and kind in _DESIGN_PRODUCTS:
-            families = list(_family_keys(_docs()))
-            active_key = next((key for doc, key in families if _same_document(doc, active)), (active, _family_design(active)))
-            peer = _family_peer(active, kind, cand)
-            cand = [doc for doc, key in families if _kind_of(doc) == kind
-                    and (_same_document(doc, peer) or _same_family(key, active_key))]
-            if len(cand) > 1:
-                raise BridgeError("ambiguous", f"more than one {kind} revision matches the active Electronics design")
+    target_id = args.get("target_document_id")
+    if target_id or (name is None and active is not None and _kind_of(active) in _DESIGN_PRODUCTS
+                     and kind in _DESIGN_PRODUCTS):
+        target = _editor_document(active, kind)
+        if target_id and (target is None or _document_id(target) != target_id):
+            raise BridgeError("wrong_document", "The linked target document changed")
+        cand = [target] if target is not None else []
+    else:
+        cand = [d for d in _docs() if _kind_of(d) == kind and (name is None or d.name == name)]
+    if active is not None and _product_kind() == kind and not name and not target_id:
+        return op_context({})
     if not cand:
         raise BridgeError("not_open", f"no open {kind} document named {name!r}")
-    cand[0].activate()
-    _settle(20)
+    if not _same_document(active, cand[0]):
+        cand[0].activate()
+        _settle(20)
     if _product_kind() != kind or not _same_document(_app.activeDocument, cand[0]):
         raise BridgeError("activate_failed", f"Fusion did not activate {kind} document {cand[0].name!r}")
     return op_context({})
@@ -421,7 +461,9 @@ def _linked(kind):
 
 
 def op_export(args):
+    active = _check_active_document(args)
     kind = args.get("kind")
+    _check_export_target(active, kind, args)
     if kind == "board":
         prod, fn, ext = _linked("board"), "createEagleBrdExportOptions", ".brd"
     elif kind == "schematic":
@@ -483,14 +525,12 @@ NO_GROUP = {"AUTO", "DRC", "ERC", "RATSNEST", "SET", "UNDO", "REDO"}
 
 
 def _groupable(cmds):
-    return not any(c.split(None, 1)[0].upper() in NO_GROUP for c in cmds)
+    verbs = {command.split(None, 1)[0].upper() for command in cmds}
+    return bool(verbs - {"GRID", "DISPLAY"}) and not (verbs & NO_GROUP)
 
 
 def op_run(args):
-    if args.get("expected_document_id"):
-        active = _app.activeDocument
-        if active is None or _document_id(active) != args["expected_document_id"]:
-            raise BridgeError("wrong_document", "The reviewed target is no longer active; nothing was written")
+    _check_active_document(args)
     cmds = validate(args.get("commands") or "")
     expect = args.get("editor")
     if expect and _product_kind() != expect:
@@ -768,6 +808,8 @@ def op_design_rules(args):
     board keeps it: %TEMP%/Neutron/ElectronFileOutput/<pid>/brd-*/<name>.brd.
     The working copy may lag unsaved in-session edits; stackups rarely change
     mid-session, and the path and timestamp are returned so callers can tell."""
+    active = _check_active_document(args)
+    _check_export_target(active, "board", args)
     board = _linked("board")
     base = os.path.join(tempfile.gettempdir(), "Neutron", "ElectronFileOutput", str(os.getpid()))
     cands = []
@@ -779,6 +821,9 @@ def op_design_rules(args):
                     cands.append(f)
     if not cands:
         raise BridgeError("not_found", f"no Fusion working copy found for board {board.name!r}")
+    if args.get("target_document_id") and (len(cands) != 1 or sum(
+            _kind_of(doc) == "board" and doc.name == board.name for doc in _docs()) > 1):
+        raise BridgeError("ambiguous_rules", f"cannot identify the working copy for board {board.name!r}")
     path = max(cands, key=os.path.getmtime)
     with open(path, "rb") as f:
         data = f.read()
@@ -814,6 +859,8 @@ def op_pours(args):
 def op_layers(args):
     """Board layers with visibility, so pick-based edits can show only the
     layer they target and restore the user's exact view afterwards."""
+    active = _check_active_document(args)
+    _check_export_target(active, "board", args)
     board = _linked("board")
     return {"layers": [{"number": l.number, "name": l.name, "visible": l.visible, "used": l.used}
                        for l in (board.layers.item(i) for i in range(board.layers.count))]}
@@ -828,6 +875,7 @@ def op_violation_mode(args):
     """Get (and optionally set) the board's violation mode: how Fusion treats
     objects in the way of an edit. In 'push' mode a MOVE is shoved away from
     other parts, even across board sides (a bottom switch under a top LED)."""
+    _check_active_document(args)
     lc = adsk.core.ListControlDefinition.cast(_ui.commandDefinitions.itemById("ViolationModeCommand").controlDefinition)
 
     def current():
@@ -847,6 +895,7 @@ def op_violation_mode(args):
 
 
 def op_errors(args):
+    _check_active_document(args)
     kind = args.get("kind") or _product_kind()
     if kind not in ("board", "schematic"):
         raise BridgeError("bad_args", "kind must be board or schematic")
@@ -866,7 +915,7 @@ def op_errors(args):
 
 
 def op_save(args):
-    doc = _app.activeDocument
+    doc = _check_active_document(args)
     if doc is None:
         raise BridgeError("no_document", "no active document")
     desc = str(args.get("description") or "saved by fusion-electronics-mcp")[:200]

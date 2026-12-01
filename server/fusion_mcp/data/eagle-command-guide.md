@@ -48,11 +48,16 @@ drawing for real junctions, connected pin tips and readable routing.
 | Place individual vias | `add_via` or `stitch_vias` | Set the drill with `CHANGE DRILL` and place named-signal vias. `stitch_vias` uses a grid centered on the board outline. Check drill, diameter, signal and layer span. |
 | Create a native Via Stitching feature | `apply_via_stitching` or `start_via_stitching` | Preview and submit `STITCH USEPOLYGON` for explicit grid-aligned vertices, or open `Electron::Stitch` and draw Fill Polygon Shape. Offline, `fusion_offline.stitch.native_stitch_script` generates the same command and `parse_board_design` reads native stitches from Fusion-format XML. Verify in Design Manager or in a fresh Fusion-format board. |
 | Create or adjust a copper pour | `add_pour`, `set_pour_thermals`, `list_pours`, `refill_pours` | Create or adjust the outline, then use Fusion's native `Electron::PolyRefill`. Read live fill evidence before exporting. Verify actual fill, clearance, thermal reliefs and continuity. |
-| Remove selected routing | `delete_copper` for precise segments or vias, `rip_up` for named nets | `DELETE` picks an object. `RIPUP` converts routing back to airwires and can affect a whole signal or more. Keep the scope explicit and check unrelated copper plus the new airwire count. |
+| Remove selected routing | `delete_copper` for precise segments or vias, `rip_up(nets=["USB_P"])` for named nets | `RIPUP` converts ordinary traces and vias back to airwires. For a whole-board rip-up, use `rip_up(all_nets=True)`. Inspect or remove editable Via Stitching features in Fusion. |
 | Draw the outline, legend or mounting holes | `set_board_outline` for rectangles, `add_text` and `add_hole` | `LAYER 20` (Dimension) and `WIRE` draw custom outlines. Use `TEXT` on the actual silkscreen layer and `HOLE` for an unplated drill. Verify a closed contour, text clearance and drill sizes. |
 | Restyle existing PCB text | `set_text_style` | Batch standalone text by content, origin and layer. Pass `font_family` for a named font available in Fusion and `size_mm` for character height. The tool applies `CHANGE FONT`, `CHANGE FONTFAMILY` and/or `CHANGE SIZE` and checks the exported text. |
 | Set stackup and net rules | `prepare_layer_stack` and `check_layer_stack`; `set_net_class`, `list_net_classes`, `assign_net_class` | Load the prepared preset or rules in Fusion and verify the result. `CHANGE CLASS` picks a wire on the schematic to assign an existing class. Avoid using raw `CLASS` to define rules because it has produced overly broad copper rules in Fusion. |
 | Inspect and check the result | `get_board_summary`, `get_net`, `get_layer_stack`, `run_drc` | `SHOW` highlights objects or signals. Use `refill_pours` to refill copper and recalculate connectivity. Run DRC, verify the intended copper, and check airwires and any applicable length or impedance constraints. |
+
+Current ratings and length groups follow the Fusion board's file ID. Use `list_length_groups`
+or `check_current` to locate name-only legacy records, then activate the intended PCB and enter
+its values with `set_length_group` or `set_net_current`. You can also pass an explicit trace width
+while resolving an old current entry. A file ID can disambiguate same-named boards in named requests.
 
 ## Library
 

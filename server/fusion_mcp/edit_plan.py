@@ -110,7 +110,8 @@ def apply(session,plan_path,expected_sha256,directory=None):
                     if op['ref'] in P.D.parse_board_design(board).element_names:
                         proposed = placement.place_existing(board, op['ref'], placement.default_origin(board))
                         _place_added_part(session, Snapshot(board_xml=after['board_xml'].encode(),
-                                                            sch_xml=after['sch_xml'].encode()), proposed)
+                                                            sch_xml=after['sch_xml'].encode(),
+                                                            document_id=after['document_id']), proposed)
                         session.activate('schematic')
                         after = snapshot(session,plan['operations'],plan['evidence'])
                         if P.identity(after)!=P.identity(snap) or P.electrical(after['sch_xml'])!=P.electrical(expected):

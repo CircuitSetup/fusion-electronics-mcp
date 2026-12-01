@@ -23,6 +23,7 @@ from .board import route_geometry, route_owners
 from .canonical import canonical_digest
 from .manifest import finding_status
 from .model import _validate_source_xml
+from .trace_contacts import check_trace_contacts, smd_layer
 
 _RESTRICT = {"41", "42", "43"}
 
@@ -152,13 +153,6 @@ def _placements(board, outline, exemptions):
             raise ValueError(f"{element.attrib['name']}: placement is outside the board outline")
 
 
-def _smd_layer(pad, stack, mirrored):
-    layer = int(pad.attrib["layer"])
-    if layer not in (stack[0], stack[-1]):
-        raise ValueError(f"{pad.attrib['name']}: unsupported SMD layer {layer}")
-    return stack[-1] if (layer == stack[0]) == mirrored else stack[0]
-
-
 def _pad_centres(board, schematic, stack):
     packages = {(lib.attrib["name"], pkg.attrib["name"]): pkg
                 for lib in board.findall("./libraries/library") for pkg in lib.findall("./packages/package")}
@@ -179,7 +173,7 @@ def _pad_centres(board, schematic, stack):
             px, py = transform(*_point(pad), x, y, angle, mirror)
             layers = stack
             if pad.tag == "smd":
-                layers = (_smd_layer(pad, stack, mirror),)
+                layers = (smd_layer(pad, stack, mirror),)
             centers[ref, pad.attrib["name"]] = [(px, py, layer) for layer in layers]
     return centers
 
@@ -413,7 +407,7 @@ def _pad_copper(root, board, rules, stack, *, samples=False):
                 edge = (_ring_samples(pad.x, pad.y, 0, pad.size) if float(node.get("roundness", "0"))
                         else points)
                 points = [(pad.x, pad.y), *edge]
-            yield label, _smd_layer(node, stack, mirrored), points
+            yield label, smd_layer(node, stack, mirrored), points
         else:
             shape = node.get("shape", "round").lower()
             if shape not in ("round", "square", "octagon", "long", "offset"):
@@ -574,7 +568,7 @@ def _via_annulus_overlaps(design, stack):
     return same_net, foreign
 
 
-def _trace_overlaps(design, stack):
+def _trace_overlaps(board, design, stack):
     by_layer = defaultdict(list)
     for name, signal in design.signals.items():
         for wire in signal.wires:
@@ -595,6 +589,7 @@ def _trace_overlaps(design, stack):
                 if name != other and _seg_dist(a, b, c, d) <= radius + other_radius:
                     nets = " / ".join(sorted((name, other)))
                     raise ValueError(f"Different-net traces touch on layer {layer}: {nets} ({a} to {b} / {c} to {d})")
+    check_trace_contacts(board, design, stack, by_layer)
 
 
 def validate_candidate(schematic_xml: bytes, board_xml: bytes, routing_intent: dict, *,
@@ -614,7 +609,7 @@ def validate_candidate(schematic_xml: bytes, board_xml: bytes, routing_intent: d
     sch, design = parse_schematic_design(sch_root), parse_board_design(board_root)
     stack = tuple(design.copper_layers)
     findings.append(_check("drill_spacing", lambda: _drill_spacing(board_root, design.rules)))
-    findings.append(_check("trace_overlaps", lambda: _trace_overlaps(design, stack)))
+    findings.append(_check("trace_overlaps", lambda: _trace_overlaps(board, design, stack)))
     try:
         shared_annuli, foreign_annuli = _via_annulus_overlaps(design, stack)
         findings.append(_finding("via_annuli", "fail" if foreign_annuli else "pass",
@@ -671,7 +666,7 @@ def validate_candidate(schematic_xml: bytes, board_xml: bytes, routing_intent: d
             continue
         policy = routing["policies"].get(name, {})
         if (routing.get("require_current_evidence") and "current" not in policy
-                and (name in selected or (routing_intent["nets"].get(name) and any(w.layer != 19 for w in signal.wires)))):
+                and (name in selected or any(w.layer in stack for w in signal.wires))):
             routing_errors.append(f"{name}: missing datasheet-backed current evidence")
         allowed = set(policy.get("allowed_layers", stack))
         if not allowed <= set(stack):

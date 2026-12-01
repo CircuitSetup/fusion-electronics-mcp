@@ -162,7 +162,7 @@ class SchematicWiringTest(unittest.TestCase):
                 ok,detail = verify(before,result)
                 if not ok: raise WriteFailed(detail)
                 return result,detail
-            session = SimpleNamespace(snapshot=lambda *a,**kw: before,verified_write=write)
+            session = SimpleNamespace(edit_snapshot=lambda *a,**kw: before, verified_write=write)
             with self.subTest(mode=mode), patch.object(Server,'session',session), patch.object(Server,'get_net',return_value={}):
                 if mode == 'connected':
                     self.assertTrue(Server.connect_pins('signal',['R1.2','R2.1'])['ok'])
@@ -172,7 +172,7 @@ class SchematicWiringTest(unittest.TestCase):
 
     def test_blocked_pin_fails_before_any_live_write(self):
         root = drawing(); root.find(".//instance[@part='R2']").set('x','10.16')
-        session = SimpleNamespace(snapshot=lambda *a,**kw: Snapshot(sch_xml=ET.tostring(root)))
+        session = SimpleNamespace(edit_snapshot=lambda *a,**kw: Snapshot(sch_xml=ET.tostring(root)))
         with patch.object(Server,'session',session), self.assertRaisesRegex(ToolError,'Blocked pin escape'):
             Server.connect_pins('SIGNAL',['R1.2','R2.2'])
 

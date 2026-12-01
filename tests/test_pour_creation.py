@@ -50,6 +50,11 @@ class FakeSession:
     def snapshot(self, board=True, schematic=True):
         return snapshot(self.after if self.commands else self.before, self.layers)
 
+    def edit_snapshot(self, board=True, schematic=True, *, expected_document_id=None):
+        snap = self.snapshot(board, schematic)
+        snap.document_id = "pour-board"
+        return snap
+
     def call(self, op, *args, **kwargs):
         if op == 'layers':
             if self.inventory is not None:

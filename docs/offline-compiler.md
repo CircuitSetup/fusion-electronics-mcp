@@ -164,7 +164,10 @@ preserved.
 
 The candidate manifest pins the EAGLE pair, validation report, routing intent and review artifacts.
 `render-candidate` verifies the published files and returns the path to `index.html`.
-`validate-candidate` verifies the pins and returns the published report. A finding of `fail`
+`validate-candidate` and the MCP tool `validate_eagle_candidate` verify the pins and return the
+report published with that candidate. Recompile the design to see findings from the current
+validator. Guarded import revalidates the pinned files with the current validator before starting
+a new import, including candidates published under an earlier compiler contract. A finding of `fail`
 identifies a detected violation. `unverified` means the offline checks could not establish the
 result. A required finding with either status blocks import. A partial job can be promoted for
 review, and the resulting candidate must pass all required validation to qualify for import.
@@ -222,9 +225,12 @@ The router sizes at `expected_a × 1.20` using the board's copper thickness, the
 allowed copper layer, and a 10 °C rise unless the policy specifies `delta_t_c`. The board width
 minimum, net class width, and `min_width_mm` can raise that width. A native-template build requires
 current evidence by default. Set `routing.require_current_evidence` to `true` to require it for an
-EAGLE XML build. The sources document the load estimate supplied in the spec. Preflight rejects
-traces narrower than the resulting width, overlapping collinear runs, and drill spacing below
-`mdDrill`. It reports same-net annulus overlap separately.
+EAGLE XML build. With this setting, both selected nets and nets with existing copper traces need
+current evidence, including nets with `route: false`. Preflight checks the saved trace widths,
+overlapping collinear runs, and drill spacing below `mdDrill`. The `trace_overlaps` finding checks
+the full trace width against foreign traces, pads and vias on shared copper layers, including
+unassigned pads. Indeterminate copper contact returns a required `unverified` finding. The
+`via_annuli` finding reports same-net annulus overlap separately.
 
 `board.keepouts[].layers` accepts enabled copper export IDs, including inner layers.
 The compiler emits a layer-41 RestrictCopper mask for a keepout that includes inner copper.
@@ -277,7 +283,7 @@ by the offline MCP tools. MCP can read the CLI candidate in its original locatio
 machine. If you want to review it through MCP first, pass those same values to
 `render_eagle_candidate` and `validate_eagle_candidate`.
 
-Connect to the running Fusion add-in 0.14.23 or newer. Save all open Fusion documents and clear
+Connect to the running Fusion add-in 0.14.26 or newer. Save all open Fusion documents and clear
 pending edits and dialogs. Activate the destination project and call `list_designs()` to get its
 `project_id`. Generate a fresh 32-character lowercase hex request ID with
 `[guid]::NewGuid().ToString('N')` in PowerShell. Choose an unused product name and an existing

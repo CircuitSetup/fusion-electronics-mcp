@@ -109,6 +109,8 @@ def _literal(text: str, width: int = 1000) -> str:
 
 def build_script(op: str, args: dict, read_only: bool) -> str:
     end = "" if read_only else "\n    _ui.terminateActiveCommand()   # an EAGLE command leaves its tool active"
+    if end and args.get("expected_document_id"):
+        end = "\n    if res['ok']:\n    " + end[1:]
     return STREAM_REPAIR + f"\n__file__ = {ADDIN_SOURCE!r}\n" + _ops_source() + f'''
 
 # Built-in operations run as separate scripts in the same Fusion interpreter.

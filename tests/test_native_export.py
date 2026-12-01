@@ -40,6 +40,14 @@ class NativeExportTest(unittest.TestCase):
             export_edited_pair(sources["schematic"], sources["board"], destination, edited_board=edited)
         self.assertFalse(destination.exists())
 
+        board = ET.fromstring(candidate.read_artifact("board"))
+        package = board.find(".//board/libraries/library/packages/package[@name='HEADER3']")
+        package.remove(package.find("pad[@name='2']"))
+        edited.write_bytes(ET.tostring(board))
+        with self.assertRaisesRegex(ValueError, r"J1\.2"):
+            export_edited_pair(sources["schematic"], sources["board"], destination, edited_board=edited)
+        self.assertFalse(destination.exists())
+
         schematic = ET.fromstring(candidate.read_artifact("schematic"))
         schematic.find(".//net[@name='VCC']").set("class", "1")
         edited_schematic = root / "edited.sch"

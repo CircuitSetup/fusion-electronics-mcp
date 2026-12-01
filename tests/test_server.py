@@ -130,14 +130,19 @@ class FakeBridge:
         self.mutate = mutate
         self.dialogs = dialogs or []
         self.dirty = False
+        self.editor = "board"
         with open(os.path.join(FIX, "mini.brd"), "rb") as f:
             self.xml = f.read()
 
     def call(self, op, args=None, timeout=60, answers=None, forms=None):
-        if op == 'context':
-            return {'active_document': {'kind': 'board', 'name': 'fixture'}}
-        if op == "activate":
-            return {}
+        if op in ("context", "activate"):
+            args = args or {}
+            if op == "activate":
+                self.editor = args["kind"]
+            document = {"kind": self.editor, "name": "fixture", "document_id": self.editor}
+            return {"active_document": document, "active_editor": self.editor,
+                    "target_document": dict(document, kind=args.get("target_editor", self.editor),
+                                            document_id=args.get("target_editor", self.editor))}
         if op == "run":
             self.ran.append(args["commands"])
             if args["commands"] == "UNDO;":
@@ -154,6 +159,106 @@ class FakeBridge:
 
 
 class SessionTest(unittest.TestCase):
+    def test_add_via_refuses_tab_switch_after_first_export(self):
+        from fusion_mcp import server as S
+        from fusion_mcp.bridge import BridgeOpError
+
+        class SwitchingBoards(FakeBridge):
+            def __init__(self):
+                super().__init__()
+                self.active = "A"
+                self.edits = []
+
+            def call(self, op, args=None, **kwargs):
+                args = args or {}
+                if op in ("context", "activate"):
+                    if args.get("expected_document_id", self.active) != self.active:
+                        raise BridgeOpError("wrong_document", "Active document changed")
+                    document = {"kind": "board", "name": "Controller", "document_id": self.active}
+                    return {"active_document": document, "target_document": document, "active_editor": "board"}
+                if op == "export":
+                    exported = super().call(op, args, **kwargs)
+                    self.active = "B"
+                    return exported
+                if op == "run":
+                    if args.get("expected_document_id", self.active) != self.active:
+                        raise BridgeOpError("wrong_document", "Active document changed")
+                    import xml.etree.ElementTree as ET
+                    self.edits.append((self.active, args["commands"]))
+                    root = ET.fromstring(self.xml)
+                    ET.SubElement(root.find(".//signal[@name='D_P']"), "via", x="9", y="9",
+                                  extent="1-16", drill="0.3")
+                    self.xml = ET.tostring(root)
+                    return {"raw": ""}
+                raise AssertionError(op)
+
+        bridge = SwitchingBoards()
+        with patch.object(S, "session", Session(bridge)):
+            with self.assertRaisesRegex(Exception, "[Dd]ocument changed"):
+                S.add_via("D_P", 9, 9)
+        self.assertEqual(bridge.edits, [])
+
+    def test_tab_switch_during_drc_or_readback_never_undoes_another_board(self):
+        from fusion_mcp.session import WriteUncertain
+
+        class SwitchingBoard(FakeBridge):
+            drc_after_writes = True
+
+            def __init__(self, phase):
+                super().__init__(mutate=True)
+                self.active = "A"
+                self.phase = phase
+
+            def call(self, op, args=None, **kwargs):
+                if op == "context":
+                    doc = {"kind": "board", "name": "Controller", "document_id": self.active}
+                    return {"active_document": doc, "target_document": doc}
+                if op == "errors":
+                    if self.phase == "drc":
+                        self.active = "B"
+                    return {"errors": []}
+                if op == "export" and self.phase == "readback" and self.dirty:
+                    self.active = "B"
+                if op == "run" and "DRC;" in args["commands"]:
+                    return {}
+                return super().call(op, args, **kwargs)
+
+        from fusion_mcp.bridge import BridgeOpError
+        for phase, exception in (("drc", BridgeOpError), ("readback", WriteUncertain)):
+            with self.subTest(phase=phase):
+                bridge = SwitchingBoard(phase)
+                with self.assertRaisesRegex(exception, "document changed"):
+                    Session(bridge).verified_write("board", C.move_part("R1", 1, 1),
+                                                   lambda *_: (False, "bad move"), schematic=False)
+                self.assertNotIn("UNDO;", bridge.ran)
+                self.assertEqual(len(bridge.ran), int(phase == "readback"))
+
+    def test_planning_from_schematic_pins_the_linked_board_not_just_its_bytes(self):
+        from test_move_parts import FakeFusion, parts_root
+
+        class LinkedBoards(FakeFusion):
+            board_id = "A"
+
+            def _document(self, editor):
+                document = super()._document(editor)
+                if editor == "board":
+                    document["document_id"] = self.board_id
+                return document
+
+        bridge = LinkedBoards(parts_root())
+        bridge.editor = "schematic"
+        session = Session(bridge)
+        planned = session.edit_snapshot(schematic=False)
+        bridge.board_id = "B"
+        with self.assertRaisesRegex(WriteFailed, "target document changed"):
+            session.verified_write("board", C.move_part("R1", 1, 1), lambda *_: (True, "moved"),
+                                   schematic=False, **planned.write_options())
+        self.assertEqual(bridge.ran, [])
+        bridge.board_id = "A"
+        actual, _ = session.verified_write("board", C.move_part("R1", 1, 1), lambda *_: (True, "moved"),
+                                          schematic=False, **planned.write_options())
+        self.assertEqual(actual.document_id, "A")
+
     def test_failed_write_cannot_undo_in_a_different_document(self):
         from fusion_mcp.bridge import BridgeOpError
 
@@ -454,6 +559,16 @@ class CreatePartTest(unittest.TestCase):
 
 
 class ToolListTest(unittest.TestCase):
+    def test_undo_is_not_idempotent(self):
+        import asyncio
+        from fusion_mcp.server import mcp
+
+        tools = {tool.name: tool.annotations for tool in asyncio.run(mcp.list_tools())}
+        self.assertFalse(tools["undo"].idempotent_hint)
+        self.assertTrue(tools["undo"].destructive_hint)
+        self.assertFalse(tools["undo"].read_only_hint)
+        self.assertTrue(tools["set_text_style"].idempotent_hint)
+
     def test_no_tool_lost(self):
         # guards against edits that cut a block of tools (it happened once)
         import asyncio

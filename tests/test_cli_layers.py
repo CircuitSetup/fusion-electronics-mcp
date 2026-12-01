@@ -1,4 +1,5 @@
 import copy
+from pathlib import Path
 import re
 import unittest
 import xml.etree.ElementTree as ET
@@ -147,6 +148,35 @@ class CliLayerTest(unittest.TestCase):
         self.assertTrue(result['ok'])
         self.assertIn("LAYER 'Bottom';", fake.ran[0])
         self.assertEqual(ET.fromstring(fake.xml).find('.//signal[@name="S"]/wire').get('layer'), '16')
+
+    def test_add_trace_rejects_unchanged_narrow_copper(self):
+        class NoChange(CliFusion):
+            def call(self, op, args=None, **kwargs):
+                if op == "run" and "WIRE " in args["commands"]:
+                    return {"raw": ""}
+                return super().call(op, args, **kwargs)
+
+        fake = NoChange()
+        fake.xml = (Path(__file__).parent / "fixtures" / "mini.brd").read_bytes()
+        with (patch.object(S, "session", Session(fake)),
+              patch.object(S, "_write_layer", return_value="Top"),
+              patch.object(S, "_native_layer", return_value=1),
+              patch.object(S, "_read_layer", return_value=1)):
+            with self.assertRaisesRegex(WriteFailed, "width"):
+                S.add_trace.__wrapped__("D_P", "top", 1.0, [[1, 2], [11, 2]])
+
+    def test_trace_width_readback_checks_the_whole_run(self):
+        root = ET.parse(Path(__file__).parent / "fixtures" / "mini.brd").getroot()
+        net = root.find(".//signal[@name='D_P']")
+        net.remove(net.find("wire"))
+        for x1, x2 in ((1, 5.49), (5.49, 5.51), (5.51, 11)):
+            ET.SubElement(net, "wire", x1=str(x1), y1="2", x2=str(x2), y2="2", width="1.0", layer="1")
+        for width in ("1.0", "0.2", "1.2"):
+            with self.subTest(width=width):
+                net.findall("wire")[1].set("width", width)
+                snap = Snapshot(board_xml=ET.tostring(root))
+                missing, _ = S._uncovered(snap, "D_P", 1, [(1, 2), (11, 2)], width_mm=1.0)
+                self.assertEqual(bool(missing), width != "1.0")
 
     def test_missing_ambiguous_or_unsafe_layer_inventory_refuses_mapping(self):
         for kind in ('missing', 'duplicate', 'unsafe'):

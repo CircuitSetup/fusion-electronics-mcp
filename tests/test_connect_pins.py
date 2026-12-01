@@ -34,7 +34,7 @@ class ConnectPinsTest(unittest.TestCase):
             ok, detail = verify(before, after)
             if not ok: raise WriteFailed(detail)
             return after, detail
-        session = SimpleNamespace(snapshot=lambda *args, **kwargs: before, verified_write=write)
+        session = SimpleNamespace(edit_snapshot=lambda *args, **kwargs: before, verified_write=write)
         with patch.object(S, 'session', session), patch.object(S, 'get_net', return_value={}):
             return S.connect_pins(name, ['R1.1', 'R1.2'], allow_merge=allow_merge, style='labels')
 

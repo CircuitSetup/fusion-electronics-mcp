@@ -33,7 +33,7 @@ from . import dialogs
 from .bridge import BridgeOpError, BridgeUnavailable
 from .fusion_lock import FusionBusy
 from .library import Library, build_script, same_package, validate_pad_names
-from .session import Session, Snapshot, WriteFailed
+from .session import Session, Snapshot, WriteFailed, WriteUncertain
 
 mcp = MCPServer(
     "fusion-electronics",
@@ -141,23 +141,22 @@ def tool(annotations: ToolAnnotations):
     return deco
 
 
-def _snap(board=True, schematic=True) -> Snapshot:
+def _snap(board=True, schematic=True, *, edit=False, expected_document_id=None) -> Snapshot:
+    if edit:
+        return session.edit_snapshot(board, schematic, expected_document_id=expected_document_id)
     return session.snapshot(board, schematic)
 
 
-def _planning_snapshot(pin_document=False):
+def _planning_snapshot(pin_document=False, *, expected_document_id=None, expected_target_document_id=None):
     from . import design_requirements as DR
-    import hashlib
-    constraints = DR.bound(session)
-    active = (session.context().get('active_document') or {}) if constraints or pin_document else {}
-    document = active.get('document_id')
-    if pin_document and (not document or active.get('kind') != 'board'):
+    source, board = session.edit_target("board", expected_document_id)
+    if expected_target_document_id and board["document_id"] != expected_target_document_id:
+        raise WriteFailed("The planned target document changed. Nothing was written.")
+    if pin_document and source["document_id"] != board["document_id"]:
         raise WriteFailed('Keepout exception needs an exact active board document identity')
-    snapshot = _snap(schematic=False)
-    if document and (session.context().get('active_document') or {}).get('document_id') != document:
-        raise WriteFailed('Constrained document changed while reading the board')
-    guard = {'expected_document_id': document, 'expected_board_sha256': hashlib.sha256(snapshot.board_xml).hexdigest()} if document else {}
-    return snapshot, constraints, guard
+    snapshot = session.snapshot(schematic=False, expected_document_id=source["document_id"],
+                                editor="board", target_document_id=board["document_id"])
+    return snapshot, DR.bound(session, document=board), snapshot.write_options()
 
 
 def _layer_name(board, num: int) -> str:
@@ -501,7 +500,7 @@ def start_eagle_pair_import(request_id: str, schematic_path: str, board_path: st
     schematic then board dialogs using the returned staged paths. No files/folders are saved
     or overwritten at start. Call get_eagle_pair_import_status while dialogs are open, then
     finish_eagle_pair_import to verify the new linked family and save to the pinned destination.
-    Needs add-in 0.14.23+. A confirmed not_started request can be explicitly retried with
+    New paired imports need add-in 0.14.26+. A confirmed not_started request can be explicitly retried with
     this same ID/arguments; its queued callback is cancelled before retry becomes possible.
     Never start a second import to recover an uncertain first attempt. Journals the original
     source pins and event cursor for select_eagle_pair_import_file; older untracked tickets
@@ -870,10 +869,65 @@ def length_tolerances(interface: str | None = None) -> dict:
     return {"note": table["note"], "checked": table["checked"], "rows": rows}
 
 
-def _groups_of(design: str | None) -> tuple[str, dict]:
+def _routing_board(design=None, *, active_only=False, expected_document_id=None):
     from . import design_store
-    name = design or session.active_design() or "unnamed"
-    return name, design_store.load(name).get("length_groups", {})
+    from .design_requirements import identity
+
+    try:
+        context = session.context("board")
+    except (BridgeUnavailable, BridgeOpError):
+        if not design or active_only:
+            raise
+        context = {}
+    source = context.get("active_document") or {}
+    active = context.get("target_document") or (source if source.get("kind") == "board" else {})
+    if expected_document_id and source.get("document_id") != expected_document_id:
+        raise WriteFailed("The document changed while checking routing settings")
+    if design is None:
+        if not identity(active):
+            raise ValueError("Activate an identified Fusion PCB to use its routing settings")
+        return source, active
+
+    matches = {}
+    documents = [*design_store.routing_documents(), *context.get("documents", []), active]
+    exact_id = any(design == identity(doc) for doc in documents if doc.get("kind") == "board")
+    for doc in documents:
+        key = identity(doc)
+        if not key or doc.get("kind") != "board":
+            continue
+        if design == key or (not exact_id and doc.get("name", "").casefold() == design.casefold()):
+            matches[key] = doc
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous PCB name {design!r}. Supply its Fusion file ID.")
+    match = next(iter(matches.values()), None)
+    if active_only and (match is None or identity(match) != identity(active)):
+        raise ValueError(f"Activate the intended PCB {design!r} before setting its routing constraints")
+    return source, active if active_only else match
+
+
+def _groups_of(design: str | None, *, expected_document_id=None) -> tuple[str, dict]:
+    from . import design_store
+    _, board = _routing_board(design, expected_document_id=expected_document_id)
+    if board is None:
+        return design, {}
+    return board["name"], design_store.routing_settings(board).get("length_groups", {})
+
+
+def _legacy_routing(name, field, bound):
+    from . import design_store
+    sources = {}
+    unassigned = {}
+    for fields, path in design_store.legacy_routing_settings(name):
+        rows = {key: value for key, value in fields.get(field, {}).items() if key not in bound}
+        if rows:
+            sources[path] = rows
+            for key, value in rows.items():
+                unassigned.setdefault(key, value)
+    return {"legacy_routing": {field: unassigned, "sources": sources}} if sources else {}
+
+
+def _routing_read_options(source, board):
+    return {"expected_document_id": source["document_id"], "target_document_id": board["document_id"]}
 
 
 @tool(ADDITIVE)
@@ -916,15 +970,17 @@ def set_length_group(name: str, members: list, intra_tol_mm: float | None = None
             clean.append(str(m))
     if not clean:
         raise ValueError("no members")
-    root = D.read_xml(_snap(schematic=False).board_xml)
+    source, board = _routing_board(design, active_only=True)
+    root = D.read_xml(session.snapshot(schematic=False, editor="board", **_routing_read_options(source, board)).board_xml)
     sigs = {s.get("name") for s in root.iterfind("./drawing/board/signals/signal")}
     missing = [n for m in clean for n in (m if isinstance(m, list) else [m]) if n not in sigs]
     if missing:
         raise ValueError(f"not on the board: {', '.join(missing)}")
-    dname, _ = _groups_of(design)
+    dname = board["name"]
     entry = {"name": name, "members": clean, "intra_tol_mm": intra_tol_mm, "inter_tol_mm": inter_tol_mm,
              "target": target, "measure": measure, "follow_series": follow_series}
-    data, where = design_store.update(dname, lambda d: d.setdefault("length_groups", {}).__setitem__(name, entry))
+    data, where = design_store.update_routing_settings(
+        board, lambda d: d.setdefault("length_groups", {}).__setitem__(name, entry))
     out = {"design": dname, "group": data["length_groups"][name], "saved_to": where}
     if used:
         out["preset"] = {"interface": used["interface"], "source": used["source"], "notes": used["notes"]}
@@ -938,33 +994,40 @@ def set_length_group(name: str, members: list, intra_tol_mm: float | None = None
 def list_length_groups(design: str | None = None) -> dict:
     """The length groups saved for a design (default: the active one)."""
     dname, groups = _groups_of(design)
-    return {"design": dname, "groups": groups}
+    return {"design": dname, "groups": groups, **_legacy_routing(dname, "length_groups", groups)}
 
 
 @tool(CHANGE)
 def delete_length_group(name: str, design: str | None = None) -> dict:
     """Remove a saved length group."""
     from . import design_store
-    dname, groups = _groups_of(design)
-    if name not in groups:
-        raise ValueError(f"no length group {name!r} for {dname!r}; groups: {', '.join(groups) or 'none'}")
-    data, _ = design_store.update(dname, lambda d: d.setdefault("length_groups", {}).pop(name, None))
+    _, board = _routing_board(design)
+    if board is None:
+        raise ValueError(f"No board-bound length groups for {design!r}. Use list_length_groups to inspect legacy data.")
+    dname = board["name"]
+
+    def remove(data):
+        groups = data.get("length_groups", {})
+        if name not in groups:
+            raise ValueError(f"no length group {name!r} for {dname!r}; groups: {', '.join(groups) or 'none'}")
+        del groups[name]
+
+    data, _ = design_store.update_routing_settings(board, remove)
     return {"design": dname, "deleted": name, "left": sorted(data["length_groups"])}
 
 
-def _copper(root) -> dict:
+def _copper(root, **guard) -> dict:
     """Copper per export layer: the V2 stackup's thicknesses when readable, else the design's."""
     from fusion_offline import current as CU, stackup as ST
-    xml, _ = _v2_rules()
+    xml, _ = _v2_rules(**guard)
     st = ST.parse_stackup(xml) if xml else None
     cu = [l.thickness_mm for l in st.copper] if st and st.copper and all(l.thickness_mm for l in st.copper) else None
     return CU.copper_by_layer(root, cu)
 
 
-def _currents(design: str | None = None) -> tuple[str, dict]:
+def _currents(board: dict) -> dict:
     from . import design_store
-    name = design or session.active_design() or "unnamed"
-    return name, design_store.load(name).get("net_currents", {})
+    return design_store.routing_settings(board).get("net_currents", {})
 
 
 @tool(ADDITIVE)
@@ -974,8 +1037,9 @@ def set_net_current(currents: dict[str, float], delta_t_c: float = 10.0, design:
     check_current use them, and route_trace / route_net size the trace from them when no width
     is given. A current of 0 removes the net."""
     from . import design_store
-    dname, _ = _currents(design)
-    root = D.read_xml(_snap(schematic=False).board_xml)
+    source, board = _routing_board(design, active_only=True)
+    dname = board["name"]
+    root = D.read_xml(session.snapshot(schematic=False, editor="board", **_routing_read_options(source, board)).board_xml)
     sigs = {sg.get("name") for sg in root.iterfind("./drawing/board/signals/signal")}
     missing = [n for n in currents if n not in sigs]
     if missing:
@@ -988,7 +1052,7 @@ def set_net_current(currents: dict[str, float], delta_t_c: float = 10.0, design:
                 store.pop(net, None)
             else:
                 store[net] = {"a": float(amps), "delta_t_c": float(delta_t_c)}
-    data, _ = design_store.update(dname, change)
+    data, _ = design_store.update_routing_settings(board, change)
     return {"design": dname, "net_currents": data["net_currents"]}
 
 
@@ -1036,9 +1100,12 @@ def size_for_current(nets: list[str] | None = None, current_a: float | None = No
     net class (e.g. pwr_1A with the outer width) to create with set_net_class and assign with
     assign_net_class, so DRC flags narrower traces."""
     from fusion_offline import current as CU
-    root = D.read_xml(_snap(schematic=False).board_xml)
-    copper = _copper(root)
-    _, saved = _currents()
+    source, board = _routing_board()
+    guard = _routing_read_options(source, board)
+    root = D.read_xml(session.snapshot(schematic=False, editor="board", **guard).board_xml)
+    copper = _copper(root, **guard)
+    saved = _currents(board)
+    legacy = _legacy_routing(board["name"], "net_currents", saved)
     if current_a is not None:
         if not nets:
             raise ValueError("give the nets for current_a")
@@ -1048,12 +1115,12 @@ def size_for_current(nets: list[str] | None = None, current_a: float | None = No
         if delta_t_c:
             want = {n: {**v, "delta_t_c": delta_t_c} for n, v in want.items()}
     if not want:
-        return {"nets": {}, "note": "no currents saved for these nets: set_net_current, or pass current_a"}
+        return {"nets": {}, "note": "no currents saved for these nets: set_net_current, or pass current_a", **legacy}
     from . import part_ratings
     from fusion_offline import net_classes as NC
     rated = part_ratings.load()
     fab_min = _fab_min_width(root)
-    xml, _ = _v2_rules()
+    xml, _ = _v2_rules(**guard)
     by_num = {str(v["number"]): {"name": k, **v} for k, v in NC.effective(root, xml).items()}
     sig_class = {sg.get("name"): sg.get("class") or "0" for sg in root.iterfind("./drawing/board/signals/signal")}
     rows = {}
@@ -1089,7 +1156,7 @@ def size_for_current(nets: list[str] | None = None, current_a: float | None = No
                                      "the copper is still sized for the net's current, which the part does not "
                                      "reduce. Change the part, or lower the net current if less really flows."
                                      for p in low]
-    return {"nets": rows, "copper": {c["name"]: {"copper_mm": c["copper_mm"], "outer": c["outer"],
+    return {"nets": rows, **legacy, "copper": {c["name"]: {"copper_mm": c["copper_mm"], "outer": c["outer"],
                                                  "from": c["source"]} for c in copper.values()},
             "method": "IPC-2221 (conservative); IPC-2152 gives narrower widths for the same rise",
             "note": ("a class width rule covers the class's pads too: narrower pads (connector pins, "
@@ -1107,13 +1174,16 @@ def check_current(nets: list[str] | None = None, via_current_a: float = 0.8) -> 
     18 um). Fails when a rated part carrying the net's current (set_part_rating) is rated below
     it. Layers where the net has a pour are not judged by trace width."""
     from fusion_offline import current as CU
-    dname, saved = _currents()
+    source, board = _routing_board()
+    dname, saved = board["name"], _currents(board)
+    legacy = _legacy_routing(dname, "net_currents", saved)
     want = {n: v for n, v in saved.items() if not nets or n in nets}
     if not want:
-        return {"design": dname, "nets": [], "note": "no currents saved: set_net_current"}
+        return {"design": dname, "nets": [], "note": "no currents saved: set_net_current", **legacy}
     from . import part_ratings
-    root = D.read_xml(_snap(schematic=False).board_xml)
-    res = CU.check(root, want, _copper(root), via_current_a)
+    guard = _routing_read_options(source, board)
+    root = D.read_xml(session.snapshot(schematic=False, editor="board", **guard).board_xml)
+    res = CU.check(root, want, _copper(root, **guard), via_current_a)
     rated = part_ratings.load()
     for r in res:
         low = [p for p in part_ratings.ratings_on(root, r["net"], rated) if p["current_a"] < r.get("current_a", 0)]
@@ -1123,7 +1193,7 @@ def check_current(nets: list[str] | None = None, via_current_a: float = 0.8) -> 
                                  + f", below the {r['current_a']} A this net carries")
     judged = [r for r in res if r["ok"] is not None]
     return {"design": dname, "ok": all(r["ok"] for r in judged) if judged else None,
-            "not_routed": [r["net"] for r in res if r["ok"] is None], "nets": res}
+            "not_routed": [r["net"] for r in res if r["ok"] is None], "nets": res, **legacy}
 
 
 
@@ -1278,21 +1348,30 @@ def _practical(need: dict, copper: dict, fab_min: float) -> tuple[dict, str | No
     return out, note
 
 
-def _width_for(net: str | None, given: float | None, root=None) -> tuple[float, str | None]:
+def _width_for(net: str | None, given: float | None, root=None, *,
+               expected_document_id=None) -> tuple[float, str | None]:
     """The supplied width, else the saved current's worst width across configured layers, else 0.25 mm."""
     if given is not None:
         return given, None
     if net:
-        _, saved = _currents()
+        source, board = _routing_board(expected_document_id=expected_document_id)
+        saved = _currents(board)
         if net in saved:
             from fusion_offline import current as CU
-            root = root if root is not None else D.read_xml(_snap(schematic=False).board_xml)
-            copper = _copper(root)
+            guard = _routing_read_options(source, board)
+            if root is None:
+                root = D.read_xml(session.snapshot(schematic=False, editor="board", **guard).board_xml)
+            copper = _copper(root, **guard)
             need = CU.required(saved[net]["a"], saved[net]["delta_t_c"], copper)
             widths, fab_note = _practical(need, copper, _fab_min_width(root))
             w = max(widths[copper[n]["name"]] for n in need)
             return w, (f"width {w:g} mm from {net}'s {saved[net]['a']} A (IPC-2221, all configured layers)"
                        + (f"; {fab_note}" if fab_note else ""))
+        legacy = _legacy_routing(board["name"], "net_currents", saved).get("legacy_routing")
+        if legacy and net in legacy["net_currents"]:
+            paths = ", ".join(path for path, rows in legacy["sources"].items() if net in rows)
+            raise ValueError(f"Legacy current for {net} at {paths} has no verified board owner. "
+                             "Set the current for this PCB or supply width_mm explicitly.")
     return 0.25, None
 
 
@@ -1303,17 +1382,21 @@ def check_length_groups(groups: list[str] | None = None) -> dict:
     the group target against inter_tol_mm, pass/fail, and add_mm: how much to add to which net
     to pass. Members with air wires left are listed as unrouted."""
     from fusion_offline import length_groups as LG
-    dname, saved = _groups_of(None)
+    from . import design_store
+    source, board = _routing_board()
+    dname = board["name"]
+    saved = design_store.routing_settings(board).get("length_groups", {})
+    legacy = _legacy_routing(dname, "length_groups", saved)
     if not saved:
-        return {"design": dname, "groups": [], "note": "no length groups saved for this design: set_length_group"}
+        return {"design": dname, "groups": [], "note": "no length groups saved for this design: set_length_group", **legacy}
     want = groups or sorted(saved)
     unknown = [g for g in want if g not in saved]
     if unknown:
         raise ValueError(f"no length group {', '.join(unknown)}; groups: {', '.join(sorted(saved))}")
-    root = D.read_xml(_snap(schematic=False).board_xml)
+    root = D.read_xml(session.snapshot(schematic=False, editor="board", **_routing_read_options(source, board)).board_xml)
     depths = _layer_depths(root)[0]
     res = [LG.evaluate(root, saved[g], depths) for g in want]
-    return {"design": dname, "ok": all(r["ok"] for r in res), "groups": res}
+    return {"design": dname, "ok": all(r["ok"] for r in res), "groups": res, **legacy}
 
 
 @tool(READ)
@@ -1535,16 +1618,19 @@ def add_parts(parts: list[dict]) -> dict:
     lock = getattr(getattr(session, "bridge", None), "lock", None)
     completed = []
     with lock.hold("add component batch") if lock else contextlib.nullcontext():
+        _, schematic = session.edit_target("schematic")
         for index, row in enumerate(pending):
             row.apply_defaults()
             try:
-                completed.append(_add_part(**row.arguments, reserved_refs=explicit))
+                completed.append(_add_part(**row.arguments, reserved_refs=explicit,
+                                           expected_schematic_id=schematic["document_id"]))
             except (ValueError, KeyError, WriteFailed, BridgeOpError, BridgeUnavailable) as error:
                 return {"ok": False, "parts": completed, "failed_index": index, "error": str(error)}
     return {"ok": True, "parts": completed}
 
 
-def _add_part(device, library_name, ref, x_mm, y_mm, angle, sheet, board_x_mm, board_y_mm, off_grid, reserved_refs=()):
+def _add_part(device, library_name, ref, x_mm, y_mm, angle, sheet, board_x_mm, board_y_mm, off_grid,
+              reserved_refs=(), expected_schematic_id=None):
     from fusion_offline import part_placement as placement
     from fusion_offline.edit_plan import xml_hash
 
@@ -1552,10 +1638,13 @@ def _add_part(device, library_name, ref, x_mm, y_mm, angle, sheet, board_x_mm, b
         raise ValueError("Supply both board coordinates for a preferred or explicit off-grid placement")
     if not all(math.isfinite(v) for v in (x_mm, y_mm, angle)):
         raise ValueError("Schematic coordinates and angle must be finite")
-    if callable(getattr(session, "activate", None)):
-        session.activate("schematic")
-    snap = _snap()
-    active = (session.context().get("active_document") or {}) if callable(getattr(session, "context", None)) else {}
+    source, schematic = session.edit_target("schematic")
+    if expected_schematic_id and schematic["document_id"] != expected_schematic_id:
+        raise WriteFailed("The batch schematic document changed. No part was added.")
+    if source["document_id"] != schematic["document_id"]:
+        session.activate("schematic", expected_document_id=source["document_id"],
+                         target_document_id=schematic["document_id"])
+    snap = _snap(edit=True, expected_document_id=schematic["document_id"])
     sch = snap.schematic()
     original_board = D.read_xml(snap.board_xml) if snap.board_xml is not None else None
     occupied = {name.casefold() for name in sch.parts}
@@ -1658,7 +1747,7 @@ def _add_part(device, library_name, ref, x_mm, y_mm, angle, sheet, board_x_mm, b
 
     after, detail = session.verified_write("schematic", cmd, verify,
         answers=[(r"A different version of device set .+ is already present in this file and needs to be updated", "Yes")],
-        forms=[dialogs.FORM_ADD_PALETTE], expected_document_id=active.get("document_id"))
+        forms=[dialogs.FORM_ADD_PALETTE], **snap.write_options())
     if planned:
         try:
             _place_added_part(session, after, planned)
@@ -1673,7 +1762,6 @@ def _add_part(device, library_name, ref, x_mm, y_mm, angle, sheet, board_x_mm, b
 def _place_added_part(session, snapshot, plan):
     from fusion_offline import part_placement as placement
     from .edit_plan import verify_board
-    import hashlib
 
     ref = plan["ref"]
     board = D.read_xml(snapshot.board_xml)
@@ -1721,11 +1809,7 @@ def _place_added_part(session, snapshot, plan):
             return False, str(error)
         return True, f"{ref} placed and labeled on the PCB"
 
-    kwargs = {"expected_board_sha256": hashlib.sha256(snapshot.board_xml).hexdigest()}
-    if callable(getattr(session, "activate", None)):
-        active = session.activate("board").get("active_document") or {}
-        kwargs["expected_document_id"] = active.get("document_id")
-    after, _ = session.verified_write("board", " ".join(commands), verify, **kwargs)
+    after, _ = session.verified_write("board", " ".join(commands), verify, **snapshot.write_options("board"))
     return after
 
 
@@ -1742,7 +1826,7 @@ def connect_pins(net: str, pins: list[str], allow_merge: bool = False, labels: b
     linked PCB pad connections. Does not save."""
     from fusion_offline import sch_wiring as W
     net = net.upper()
-    snap = _snap()
+    snap = _snap(edit=True)
     sch = snap.schematic()
     targets = [_resolve_pin(sch, p) for p in pins]
     for t in targets:
@@ -1796,7 +1880,7 @@ def connect_pins(net: str, pins: list[str], allow_merge: bool = False, labels: b
             raise WriteFailed(detail)
         return {"ok": True, "detail": "already connected", "net": net}
     answers = [(MERGE_PROMPT, "Yes")] if allow_merge else None
-    after, detail = session.verified_write("schematic", cmd, verify, answers=answers)
+    after, detail = session.verified_write("schematic", cmd, verify, answers=answers, **snap.write_options())
     return {"ok": True, "detail": detail, "net": get_net(net)}
 
 
@@ -1808,7 +1892,8 @@ def rename_net(old_name: str, new_name: str, allow_merge: bool = False,
     only_segment_with_pin: 'REF.PIN' renames just the wire segment on that pin (e.g. a labelled stub),
     moving that pin to new_name and leaving the rest of the net as it is; how to swap two pins'
     nets: rename one stub to a temporary name, the other stub across, then the temporary one."""
-    sch = _snap(board=False).schematic()
+    snap = _snap(board=False, edit=True)
+    sch = snap.schematic()
     n = sch.nets.get(old_name)
     if n is None:
         raise KeyError(f"no net {old_name!r}")
@@ -1852,7 +1937,7 @@ def rename_net(old_name: str, new_name: str, allow_merge: bool = False,
 
     after, detail = session.verified_write("schematic", " ".join(cmd), verify, board=False,
                                            answers=[(MERGE_PROMPT, "Yes")] if allow_merge else None,
-                                           forms=[form])
+                                           forms=[form], **snap.write_options())
     return {"ok": True, "detail": detail}
 
 
@@ -1860,7 +1945,8 @@ def rename_net(old_name: str, new_name: str, allow_merge: bool = False,
 def set_part_variant(ref: str, device_variant: str) -> dict:
     """Switch a part to another device variant of its device set (how variant-based passive libraries change value;
     the variant's JLC code and attributes follow). Example variant: '_680R_1%_1/10W'."""
-    sch = _snap(board=False).schematic()
+    snap = _snap(board=False, edit=True)
+    sch = snap.schematic()
     inst = sch.instance(ref)
     if inst is None:
         raise KeyError(f"no placed instance of {ref!r}")
@@ -1872,7 +1958,7 @@ def set_part_variant(ref: str, device_variant: str) -> dict:
         return ok, (f"{ref} is now {p.deviceset}{p.device} ({p.value}, JLCPCB {p.attributes.get('JLCPCB')})"
                     if ok else f"{ref} is still {p.device if p else '?'} (is {device_variant!r} a variant of its device set?)")
 
-    after, detail = session.verified_write("schematic", cmd, verify)
+    after, detail = session.verified_write("schematic", cmd, verify, **snap.write_options())
     return {"ok": True, "detail": detail}
 
 
@@ -1880,14 +1966,15 @@ def set_part_variant(ref: str, device_variant: str) -> dict:
 def set_part_value(ref: str, value: str) -> dict:
     """Set a part's value. Only for device sets with user-definable values; for fixed-value library
     parts (e.g. passives with one variant per value) use set_part_variant instead."""
-    sch = _snap(board=False).schematic()
+    snap = _snap(board=False, edit=True)
+    sch = snap.schematic()
     cmd = C.set_value(sch, ref, value)
 
     def verify(before, after):
         p = after.schematic().parts.get(ref)
         return (p is not None and p.value == value), f"{ref} value is {p.value if p else '?'}"
 
-    after, detail = session.verified_write("schematic", cmd, verify)
+    after, detail = session.verified_write("schematic", cmd, verify, **snap.write_options())
     return {"ok": True, "detail": detail}
 
 
@@ -1895,7 +1982,8 @@ def set_part_value(ref: str, value: str) -> dict:
 def label_nets(nets: list[str] | None = None) -> dict:
     """Add a net label to every piece of a net that is drawn separately from the rest without a
     label (the convention: same net, not visibly connected, must be named). Limit with `nets`."""
-    sch = _snap(board=False).schematic()
+    snap = _snap(board=False, edit=True)
+    sch = snap.schematic()
     todo = review_rules.unlabeled_pieces(sch, nets)
     if not todo:
         return {"ok": True, "detail": "every separately drawn net piece is already labelled", "labelled": {}}
@@ -1912,7 +2000,7 @@ def label_nets(nets: list[str] | None = None) -> dict:
         return (not left), ("labelled " + ", ".join(f"{k} x{v}" for k, v in want.items())
                             if not left else f"still unlabelled: {sorted(left)}")
 
-    after, detail = session.verified_write("schematic", " ".join(cmds), verify, board=False)
+    after, detail = session.verified_write("schematic", " ".join(cmds), verify, board=False, **snap.write_options())
     return {"ok": True, "detail": detail, "labelled": want}
 
 
@@ -1928,7 +2016,7 @@ def _sch_wires(root) -> list[tuple]:
                   for n in sh.iterfind("./nets/net") for w in n.iter("wire"))
 
 
-def _apply_labels(plan: list[dict], dry_run: bool, design: str | None, extra: dict) -> dict:
+def _apply_labels(plan: list[dict], dry_run: bool, design: str | None, extra: dict, snap: Snapshot) -> dict:
     """Write a label plan (fusion_offline.sch_labels) as ONE undo step and check it: every moved
     label smashed, at its place and angle; no part moved or turned; no other label and no net
     wire changed (the edits pick by coordinate, so anything else changing means a wrong pick)."""
@@ -1974,7 +2062,7 @@ def _apply_labels(plan: list[dict], dry_run: bool, design: str | None, extra: di
         n = sum(len(p["moves"]) for p in plan)
         return not bad, ("; ".join(bad[:6]) if bad else f"{n} label(s) on {len(plan)} part(s) placed")
     after, detail = session.verified_write("schematic", SL.commands(plan), verify, board=False,
-                                           design=design or active)
+                                           design=design or active, **snap.write_options())
     return {"written": True, "detail": detail, **out}
 
 
@@ -1989,9 +2077,10 @@ def straighten_labels(parts: list[str] | None = None, prefixes: list[str] | None
     only. ONE undo step; checked afterwards (labels where planned, no part or net wire moved),
     else undone. dry_run=true (default) lists what would change."""
     from fusion_offline import sch_labels as SL
-    root = D.read_xml(_snap(board=False).sch_xml)
+    snap = _snap(board=False, edit=not dry_run)
+    root = D.read_xml(snap.sch_xml)
     plan = SL.plan_straighten(root, parts, tuple(prefixes) if prefixes else ("R", "C", "L", "D"), sheet, side)
-    return _apply_labels(plan, dry_run, design, {})
+    return _apply_labels(plan, dry_run, design, {}, snap)
 
 
 @tool(CHANGE)
@@ -2000,9 +2089,10 @@ def match_labels(source: str, targets: list[str], dry_run: bool = False, design:
     to the part, so pasted copies (which Fusion resets to the symbol's default) look like the
     original. Targets are smashed as needed. ONE undo step, checked as straighten_labels."""
     from fusion_offline import sch_labels as SL
-    root = D.read_xml(_snap(board=False).sch_xml)
+    snap = _snap(board=False, edit=not dry_run)
+    root = D.read_xml(snap.sch_xml)
     plan, warnings = SL.plan_match(root, source, targets)
-    return _apply_labels(plan, dry_run, design, {"warnings": warnings} if warnings else {})
+    return _apply_labels(plan, dry_run, design, {"warnings": warnings} if warnings else {}, snap)
 
 
 @tool(ADDITIVE)
@@ -2011,7 +2101,7 @@ def new_sheet(title: str = "", frame: str | None = None, sheet: int | None = Non
     `frame` is 'DEVICE@LIBRARY'; default from FUSION_MCP_SHEET_FRAME, or none. Fusion does not add a
     frame to new sheets by itself. Pass `sheet` to set up an EXISTING sheet instead (e.g. sheet 1
     of a new design). Returns the sheet number and the frame's drawing area."""
-    snap = _snap(board=False)
+    snap = _snap(board=False, edit=True)
     sch = snap.schematic()
     frame = frame if frame is not None else _frame_setting()
     if sheet is not None and not 1 <= sheet <= sch.sheets:
@@ -2035,7 +2125,7 @@ def new_sheet(title: str = "", frame: str | None = None, sheet: int | None = Non
             return False, f"headline is {s2.descriptions[number - 1]!r}"
         return True, f"sheet {number} {'set up' if sheet else 'created'}" + (f" with {frame}" if frame else "")
 
-    after, detail = session.verified_write("schematic", cmd, verify, board=False)
+    after, detail = session.verified_write("schematic", cmd, verify, board=False, **snap.write_options())
     area = None
     if frame:
         root = D.read_xml(after.sch_xml)
@@ -2057,6 +2147,10 @@ class _IgnoreViolators:
     The lock all server processes share is held from setting the mode to restoring it, so
     another session's write cannot run in the wrong mode or have its mode reset. Activate
     the linked PCB before changing this editor-specific mode, and refuse an unverified mode."""
+    def __init__(self, expected_document_id=None, expected_target_document_id=None):
+        self.expected_document_id = expected_document_id
+        self.expected_target_document_id = expected_target_document_id
+
     def __enter__(self):
         self.prev = None
         self._stack = contextlib.ExitStack()
@@ -2064,11 +2158,14 @@ class _IgnoreViolators:
         if lock is not None:
             self._stack.enter_context(lock.hold("ignore violators"))
         try:
-            context = session.activate("board")
-            if (context.get("active_editor") != "board"
-                    or (context.get("active_document") or {}).get("kind") != "board"):
-                raise WriteFailed("Fusion did not activate the PCB; nothing was written")
-            mode = session.bridge.call("violation_mode", {"set": "ignore"})
+            source, target = session.edit_target("board", self.expected_document_id)
+            self.document_id = target["document_id"]
+            if self.expected_target_document_id and self.document_id != self.expected_target_document_id:
+                raise WriteFailed("The planned target document changed. Nothing was written.")
+            if source["document_id"] != self.document_id:
+                session.activate("board", expected_document_id=source["document_id"],
+                                 target_document_id=self.document_id)
+            mode = session.bridge.call("violation_mode", {"set": "ignore", "expected_document_id": self.document_id})
             self.prev = mode["before"]
             if mode.get("mode") != "ignore":
                 raise WriteFailed("Fusion did not confirm Ignore Violators mode; nothing was written")
@@ -2081,7 +2178,7 @@ class _IgnoreViolators:
         try:
             if self.prev and self.prev != "ignore":
                 try:
-                    session.bridge.call("violation_mode", {"set": self.prev})
+                    session.bridge.call("violation_mode", {"set": self.prev, "expected_document_id": self.document_id})
                 except (BridgeOpError, BridgeUnavailable):
                     if exc[0] is None:          # do not hide the edit's own error behind this one
                         raise
@@ -2148,11 +2245,12 @@ def place_inline(parts: list[str], x_mm: float | None = None, y_mm: float | None
     Parts that are not two-pin or share no net with `to` are skipped and listed."""
     import json
     from fusion_offline import placement_plan as PP
-    root = D.read_xml(_snap(schematic=False).board_xml)
+    snap = _snap(schematic=False, edit=True)
+    root = D.read_xml(snap.board_xml)
     plan = PP.inline(root, parts, x=x_mm, y=y_mm, to=to, angle=angle, face_anchor=face_anchor)
     if not plan["moves"]:
         return [json.dumps({"written": False, "detail": "nothing to place", "skipped": plan["skipped"]})]
-    out = _move_parts(plan["moves"], dry_run, design)
+    out = _move_parts(plan["moves"], dry_run, design, **snap.write_options())
     report = json.loads(out[-1])
     report.update(anchors=plan["anchors"], skipped=plan["skipped"])
     return out[:-1] + [json.dumps(report)]
@@ -2185,7 +2283,8 @@ def tidy_placement(parts: list[str] | None = None, region_mm: list[float] | None
     Run again with dry_run=false (and design=) to apply it."""
     import json
     from fusion_offline import placement_plan as PP
-    root = D.read_xml(_snap(schematic=False).board_xml)
+    snap = _snap(schematic=False, edit=True)
+    root = D.read_xml(snap.board_xml)
     plan = PP.tidy(root, refs=parts, region=tuple(region_mm) if region_mm else None, grid=grid_mm,
                    critical=critical or (), nudge=nudge_mm, rework_gap=rework_gap_mm, max_move=max_move_mm,
                    align=align, spread=spread, rotate=rotate, skip_routed=skip_routed, keep=set(keep or ()))
@@ -2193,23 +2292,27 @@ def tidy_placement(parts: list[str] | None = None, region_mm: list[float] | None
              "critical_count": plan["critical_count"]}
     if not plan["moves"]:
         return [json.dumps({"written": False, "detail": "nothing to tidy", **extra})]
-    out = _move_parts(plan["moves"], dry_run, design)
+    out = _move_parts(plan["moves"], dry_run, design, **snap.write_options())
     report = json.loads(out[-1])
     report.update(extra)
     return out[:-1] + [json.dumps(report)]
 
 
-_PREVIEWED_ON: dict[str, str] = {}      # part -> design its last dry run was made on (this server)
+_PREVIEWED_ON: dict[str, tuple[str, str]] = {}      # part -> (PCB document ID, design name)
 
 
 def _move_parts(moves: list[dict], dry_run: bool, design: str | None = None,
-                expected_document_id=None, expected_board_sha256=None) -> list:
+                expected_document_id=None, expected_board_sha256=None, expected_target_document_id=None) -> list:
     import json
     from fusion_offline import placement_check as PC
     if not moves:
         raise ValueError("no moves given")
-    active = session.require_design(design)
-    snap, constraints, write_guard = _planning_snapshot()
+    source, target = session.edit_target("board", expected_document_id)
+    if expected_target_document_id and target["document_id"] != expected_target_document_id:
+        raise WriteFailed("The planned target document changed. Nothing was written.")
+    active = session.require_design(design, document=source)
+    snap, constraints, write_guard = _planning_snapshot(expected_document_id=source["document_id"],
+                                                       expected_target_document_id=target["document_id"])
     if expected_board_sha256:
         import hashlib
         if hashlib.sha256(snap.board_xml).hexdigest() != expected_board_sha256:
@@ -2233,7 +2336,7 @@ def _move_parts(moves: list[dict], dry_run: bool, design: str | None = None,
                             "moves": [], "datasheet_requirements": proposed_requirements})]
     if dry_run:
         if active:
-            _PREVIEWED_ON.update({r: active for r in refs})
+            _PREVIEWED_ON.update({r: (target["document_id"], active) for r in refs})
         proposed = PC.apply_moves(root, plan)
         effects = _move_effects(root, proposed, refs)
         out = {"written": False, "design": active, "moves": listing, **effects,
@@ -2242,10 +2345,11 @@ def _move_parts(moves: list[dict], dry_run: bool, design: str | None = None,
         picture = (_move_picture(proposed, plan, f"proposed: {len(todo)} part(s) moved (nothing written)")
                    if effects['placement_status'] == 'checked' else None)
         return ([picture] if picture else []) + result
-    elsewhere = sorted({_PREVIEWED_ON[r] for r in refs if _PREVIEWED_ON.get(r) not in (None, active)})
+    elsewhere = sorted({name for r in refs if r in _PREVIEWED_ON
+                        for document_id, name in [_PREVIEWED_ON[r]] if document_id != target["document_id"]})
     if elsewhere and not design:
         raise WriteFailed(f"these parts were last previewed on {', '.join(map(repr, elsewhere))} but Fusion's "
-                          f"active design is now {active!r} (it was switched in between): nothing was written. "
+                        f"active board is a different document named {active!r}: nothing was written. "
                           "Run the dry run again on the design you mean, or pass design= to confirm it.")
     cmds = []
     for t in todo:
@@ -2273,9 +2377,10 @@ def _move_parts(moves: list[dict], dry_run: bool, design: str | None = None,
         if pushed:
             bad.append(f"Fusion also moved {', '.join(sorted(pushed)[:8])} (not in the list)")
         return not bad, ("; ".join(bad) if bad else f"moved {len(todo)} part(s)")
-    with _IgnoreViolators():
+    with _IgnoreViolators(snap.document_id, snap.target_document_id) as mode:
+        write_guard["expected_document_id"] = mode.document_id
         after, detail = session.verified_write("board", " ".join(cmds), verify, schematic=False,
-                                               timeout=max(60.0, 2.0 * len(todo)), design=design or active, **write_guard)
+                                               timeout=max(60.0, 2.0 * len(todo)), **write_guard)
     for r in refs:
         _PREVIEWED_ON.pop(r, None)
     effects = _move_effects(root, D.read_xml(after.board_xml), refs)
@@ -2325,32 +2430,70 @@ def add_trace(net: str, layer: str | int, width_mm: float, points_mm: list[list[
     """Route a trace through the given points [[x, y], ...] (mm). layer: 'top', 'bottom', 'inner1'..
     or a layer number."""
     pts = [(float(p[0]), float(p[1])) for p in points_mm]
+    if not math.isfinite(width_mm) or width_mm <= 0:
+        raise ValueError("width_mm must be finite and positive")
+    snap = _snap(schematic=False, edit=True)
     wl = _write_layer(layer)
-    exported = _read_layer(_snap(schematic=False).board(), _native_layer(layer))
+    exported = _read_layer(snap.board(), _native_layer(layer))
 
     def verify(before, after):
-        missing, lay = _uncovered(after, net, exported, pts)
+        missing, lay = _uncovered(after, net, exported, pts, width_mm=width_mm)
         return (not missing), (f"{net} routed on layer {lay}" if not missing
-                               else f"{net}: path not covered near {missing[:3]}")
-    after, detail = session.verified_write("board", C.add_trace(net, wl, width_mm, pts), verify, schematic=False)
+                               else f"{net}: trace width or path mismatch near {missing[:3]}")
+    after, detail = session.verified_write("board", C.add_trace(net, wl, width_mm, pts), verify,
+                                           schematic=False, **snap.write_options())
     return {"ok": True, "detail": detail}
 
 
-def _uncovered(snap, net, lay, pts):
+def _uncovered(snap, net, lay, pts, *, width_mm=None, minimum=False):
     """Points along `pts` not covered by `net` copper on the planned export layer.
     Fusion merges a wire that continues an existing one, so segment counts
     are meaningless; the path must be covered by same-net copper."""
     b1 = snap.board()
     s1 = b1.signals.get(net)
     wires = [w for w in (s1.wires if s1 else []) if w.layer == lay]
+    if width_mm is not None:
+        tolerance = .001
+        wires = [w for w in wires if w.width >= width_mm - tolerance
+                 and (minimum or w.width <= width_mm + tolerance)]
+        if all(len(p) < 3 or not p[2] for p in pts):
+            missing = [a[:2] for a, b in zip(pts, pts[1:])
+                       if not _straight_trace_covered(a[:2], b[:2], wires, tolerance)]
+            return missing[:3], lay
     from fusion_offline.pairs import flatten
     missing = []
     for px, py in flatten(pts, 0.1):
-        if not any(si._seg_point_dist(px, py, w) <= max(w.width / 2, 1e-3) + 1e-3 for w in wires):
+        if not any(si._seg_point_dist(px, py, w) <= (.001 if width_mm is not None else max(w.width / 2, .001) + .001)
+                   for w in wires):
             missing.append((round(px, 3), round(py, 3)))
             if len(missing) > 2:
                 break
     return missing, lay
+
+
+def _straight_trace_covered(a, b, wires, tolerance):
+    """Union the intervals of collinear copper along a requested run."""
+    length = math.dist(a, b)
+    if length == 0:
+        return any(si._seg_point_dist(*a, w) <= tolerance for w in wires)
+    ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+    intervals = []
+    for wire in wires:
+        if wire.curve:
+            continue
+        x1, y1 = wire.x1 - a[0], wire.y1 - a[1]
+        x2, y2 = wire.x2 - a[0], wire.y2 - a[1]
+        if max(abs(x1 * uy - y1 * ux), abs(x2 * uy - y2 * ux)) > tolerance:
+            continue
+        intervals.append(sorted((x1 * ux + y1 * uy, x2 * ux + y2 * uy)))
+    covered = 0.0
+    for start, end in sorted(intervals):
+        if start > covered + tolerance:
+            break
+        covered = max(covered, end)
+        if covered >= length - tolerance:
+            return True
+    return False
 
 
 def _fab_min_width(root) -> float:
@@ -2441,7 +2584,7 @@ def route_pair(p_net: str, n_net: str, centreline_mm: list[list[float]], width_m
     partner trace) or dry_run=true; the plan is returned either way. design: as in move_parts."""
     from fusion_offline import pairs as PR
     active = session.require_design(design)
-    snap = _snap(schematic=False)
+    snap = _snap(schematic=False, edit=True)
     root = D.read_xml(snap.board_xml)
     top, bottom = 1, 16
     start, other = (bottom, top) if str(layer).lower() == "bottom" else (top, bottom)
@@ -2464,7 +2607,7 @@ def route_pair(p_net: str, n_net: str, centreline_mm: list[list[float]], width_m
     plan = plan_with(add_length_mm)
     if group:
         from fusion_offline import length_groups as LG
-        _, saved = _groups_of(design)
+        _, saved = _groups_of(design, expected_document_id=snap.document_id)
         if group not in saved:
             raise ValueError(f"no length group {group!r}; groups: {', '.join(sorted(saved)) or 'none'}")
         g = saved[group]
@@ -2531,7 +2674,7 @@ def route_pair(p_net: str, n_net: str, centreline_mm: list[list[float]], width_m
         return (not bad), ("; ".join(bad) if bad else
                            f"{p_net}/{n_net} routed: {plan['p']['length_mm']} / {plan['n']['length_mm']} mm, "
                            f"skew {plan['skew_mm']} mm, {len(vias)} vias")
-    after, detail = session.verified_write("board", " ".join(cmds), verify, schematic=False, design=design or active)
+    after, detail = session.verified_write("board", " ".join(cmds), verify, schematic=False, design=design or active, **snap.write_options())
     return {"written": True, "design": active, "detail": detail, "plan": plan}
 
 
@@ -2563,7 +2706,7 @@ def route_trace(from_pad: str, to_pad: str, width_mm: float | None = None, layer
     bx, by, bl, bn = RT.pad_target(root, b_ref, b_pad)
     if an != bn or an is None:
         raise ValueError(f"{from_pad} is on {an!r} and {to_pad} on {bn!r}: not the same net")
-    width_mm, width_note = _width_for(an, width_mm, root)
+    width_mm, width_note = _width_for(an, width_mm, root, expected_document_id=snap.document_id)
     pref = _route_layer(root, layer)
     if pref and not allow_vias:
         al, bl = tuple(l for l in al if l == pref), tuple(l for l in bl if l == pref)
@@ -2637,13 +2780,9 @@ def _verify_route(after, net, route, width):
     if signal is None: return [f'{net} missing']
     bad = []
     for layer, points, expected_width in route.pieces(width):
-        missing, actual_layer = _uncovered(after, net, layer, points)
-        if missing: bad.append(f'{net} path missing on layer {layer}')
-        from fusion_offline.pairs import flatten
-        for x, y in flatten(points, .1):
-            if not any(w.layer == actual_layer and w.width >= expected_width - .001
-                       and si._seg_point_dist(x, y, w) <= .001 for w in signal.wires):
-                bad.append(f'{net} width/path mismatch on layer {layer}'); break
+        missing, _ = _uncovered(after, net, layer, points, width_mm=expected_width, minimum=True)
+        if missing:
+            bad.append(f'{net} width/path mismatch on layer {layer}')
     extent = '-'.join(map(str, route.via_extent))
     for x, y in route.vias:
         if not any(math.hypot(v.x-x, v.y-y) <= .001 and v.drill >= route.via_drill-.001
@@ -2665,10 +2804,11 @@ def route_net(net: str, width_mm: float | None = None, layer: str = "any", allow
     from fusion_offline import router as RT
     from fusion_offline import stitch as ST
     from . import design_requirements as DR
-    width_mm, width_note = _width_for(net, width_mm)
+    snap, constraints, write_guard = _planning_snapshot()
+    width_mm, width_note = _width_for(net, width_mm, D.read_xml(snap.board_xml),
+                                      expected_document_id=snap.document_id)
     steps = []
     for _ in range(max_steps):
-        snap, constraints, write_guard = _planning_snapshot()
         root = D.read_xml(snap.board_xml)
         pref = _route_layer(root, layer)
         sig = next((x for x in root.iterfind(".//signals/signal") if x.get("name") == net), None)
@@ -2746,13 +2886,14 @@ def route_net(net: str, width_mm: float | None = None, layer: str = "any", allow
             if joints:
                 return False, f"{net}: top and bottom traces meet without a via at {joints[:3]}"
             return left < n_air, f"{net}: airwires {n_air} -> {left}"
-        after, detail = session.verified_write("board", " ".join(cmds), verify, schematic=False, **write_guard)
+        snap, detail = session.verified_write("board", " ".join(cmds), verify, schematic=False, **write_guard)
+        write_guard = snap.write_options()
         steps.append({"from": a, "to": b, "length_mm": round(r.length_mm, 2), "vias": len(r.vias),
                       "ends_on": r.joined, "detail": detail})
-    final_snapshot = _snap(schematic=False)
-    final = _routing_state(final_snapshot)
+    final = _routing_state(snap)
     return {"written": not dry_run, "net": net, "steps": steps, "width_mm": width_mm,
-            "datasheet_requirements": DR.report(session, D.read_xml(final_snapshot.board_xml)),
+            "datasheet_requirements": DR.report(session, D.read_xml(snap.board_xml), constraints,
+                                                expected_document_id=snap.document_id),
             **({"width_from": width_note} if width_note else {}),
             "net_done": net not in final["unrouted_nets"], "routing": final}
 
@@ -2854,7 +2995,7 @@ def route_close(max_len_mm: float = 8.0, width_mm: float = 0.25, widths: dict[st
         if joints:
             return False, f"top and bottom traces meet without a via at {joints[:3]}"
         return left <= before_air - len(done), f"airwires {before_air} -> {left} ({len(done)} routed)"
-    after, detail = session.verified_write("board", " ".join(cmds), verify, schematic=False, timeout=600)
+    after, detail = session.verified_write("board", " ".join(cmds), verify, schematic=False, timeout=600, **write_guard)
     return {"written": True, "detail": detail, **out, "routing": _routing_state(after)}
 
 
@@ -2995,7 +3136,7 @@ def lay_bus(nets: list[str], path_mm: list[list[float]], pitch_mm: float = 0.6, 
     nothing is written if a lane conflicts. dry_run=true (default) returns the plan and a picture."""
     from fusion_offline import bus as BU, router as RT
     from fusion_offline.render import render
-    snap = _snap(schematic=False)
+    snap = _snap(schematic=False, edit=True)
     root = D.read_xml(snap.board_xml)
     lay = _route_layer(root, layer)
     if lay is None:
@@ -3027,7 +3168,7 @@ def lay_bus(nets: list[str], path_mm: list[list[float]], pitch_mm: float = 0.6, 
     def verify(before, after):
         bad = [ln["net"] for ln in plan["lanes"] if _uncovered(after, ln["net"], lay, ln["points"])[0]]
         return not bad, (f"{len(plan['lanes'])} lanes laid" if not bad else f"lanes not as drawn: {bad}")
-    after, detail = session.verified_write("board", " ".join(cmds), verify, schematic=False)
+    after, detail = session.verified_write("board", " ".join(cmds), verify, schematic=False, **snap.write_options())
     out.update(written=True, detail=detail)
     return out
 
@@ -3075,7 +3216,7 @@ def set_board_outline(width_mm: float, height_mm: float, x0_mm: float = 0.0, y0_
                       replace: bool = False) -> dict:
     """Draw a rectangular board outline (Dimension layer 20). New Fusion designs come with a default
     outline; pass replace=true to remove the existing outline first."""
-    snap = _snap(schematic=False)
+    snap = _snap(schematic=False, edit=True)
     old = snap.fab().outline_wires
     if old and not replace:
         raise ValueError(f"the board already has an outline ({len(old)} segments, bbox {snap.fab().outline}); "
@@ -3091,7 +3232,7 @@ def set_board_outline(width_mm: float, height_mm: float, x0_mm: float = 0.0, y0_
         ok = (o is not None and len(f.outline_wires) == 4
               and all(math.isclose(a, b, abs_tol=1e-3) for a, b in zip(o, (x0_mm, y0_mm, x1, y1))))
         return ok, f"outline {o}, {len(f.outline_wires)} segments"
-    after, detail = session.verified_write("board", cmd, verify, schematic=False)
+    after, detail = session.verified_write("board", cmd, verify, schematic=False, **snap.write_options())
     return {"ok": True, "detail": detail, "size_mm": [width_mm, height_mm]}
 
 
@@ -3170,7 +3311,7 @@ def set_text_style(targets: list[BoardTextTarget], font_family: str | None = Non
     document = session.context().get("active_document") or {}
     if document.get("kind") != "board" or not document.get("document_id"):
         raise WriteFailed("activate the target PCB before changing text style")
-    snap = _snap(schematic=False)
+    snap = session.snapshot(schematic=False, expected_document_id=document["document_id"])
     if snap.board_xml is None:
         raise WriteFailed("could not read the active PCB")
     board = D.read_xml(snap.board_xml).find("./drawing/board")
@@ -3283,17 +3424,52 @@ def _visible_layers() -> list[int]:
     return [l["number"] for l in session.bridge.call("layers", timeout=60)["layers"] if l["visible"]]
 
 
-def _only_layers(layers: list[int]) -> tuple[str, str]:
+def _only_layers(layers: list[int | str]) -> tuple[str, str]:
     """(prefix, suffix) commands that show only `layers` for a pick-based edit
     and then restore exactly the layers the user had visible. EAGLE picks the
     nearest visible object; with pads visible a DELETE meant for a via picked
     the part instead (Fusion refused: 'Can't backannotate')."""
-    inventory = session.bridge.call('layers', timeout=60)['layers']
+    pre, post, visible = _layer_selection(layers)
+    _only_layers.last_view = visible
+    return pre, post
+
+
+def _layer_selection(layers, guard=None):
+    inventory = (session.bridge.call("layers", guard, timeout=60) if guard
+                 else session.bridge.call("layers", timeout=60))["layers"]
     vis = [row['number'] for row in inventory if row['visible']]
-    _only_layers.last_view = vis
     pre = "DISPLAY NONE " + " ".join(C.layer_token(_command_layer(l, inventory=inventory)) for l in layers if l not in _NO_DISPLAY) + ";"
     post = "DISPLAY NONE " + " ".join(C.layer_token(_command_layer(l, inventory=inventory)) for l in vis if l not in _NO_DISPLAY) + ";"
-    return pre, post
+    return pre, post, vis
+
+
+def _verified_pick_write(snap, layers, commands, verify):
+    target_id = snap.target_document_id or snap.document_id
+    guard = {"expected_document_id": snap.document_id, "target_document_id": target_id}
+    pre, post, visible = _layer_selection(layers, guard)
+
+    def restore_view():
+        if (session.context().get("active_document") or {}).get("document_id") != target_id:
+            return
+        read_guard = {"expected_document_id": target_id, "target_document_id": target_id}
+        current = session.bridge.call("layers", read_guard, timeout=60)["layers"]
+        expected = set(visible) - _NO_DISPLAY
+        if {layer["number"] for layer in current if layer["visible"]} - _NO_DISPLAY != expected:
+            session.run(post, "board", expected_document_id=target_id)
+            current = session.bridge.call("layers", read_guard, timeout=60)["layers"]
+            if {layer["number"] for layer in current if layer["visible"]} - _NO_DISPLAY != expected:
+                raise WriteUncertain("Inspect the original PCB. Fusion did not restore the layer visibility.")
+
+    try:
+        result = session.verified_write("board", f"{pre} {commands} {post}", verify,
+                                        schematic=False, **snap.write_options())
+    except WriteUncertain:
+        raise
+    except WriteFailed:
+        restore_view()
+        raise
+    restore_view()
+    return result
 
 
 def _ensure_view() -> None:
@@ -3470,23 +3646,54 @@ FORM_UNROUTE_DONE = {"title": r"^UNROUTE$", "requires": [], "actions": [{"do": "
 
 
 @tool(CHANGE)
-def rip_up(nets: list[str] | None = None) -> dict:
-    """Remove routed traces and vias (they become unrouted connections again). Polygons/pours are
-    kept, BUT a ripped-up net's pours stay unfilled afterwards (RATSNEST does not refill them on
-    2705.1.15): avoid ripping up nets that have pours, or re-add their pours after."""
-    names = " ".join(C.q(n) for n in (nets or []))
-    cmd = f"RIPUP {names};" if names else "RIPUP;"
+def rip_up(nets: list[str] | None = None, all_nets: bool = False) -> dict:
+    """Remove routed traces and individual vias (they become unrouted connections again). Polygons/pours are
+    kept, but a ripped-up net's pours can stay unfilled afterwards.
+    Editable native Via Stitching features require separate inspection and removal.
+    Supply a nonempty list of exact net names or explicitly pass all_nets=true."""
+    if (all_nets and nets is not None) or (not all_nets and not nets):
+        raise ValueError("Provide a nonempty list of nets or explicitly pass all_nets=true")
+    snap = _snap(schematic=False, edit=True)
+    available = snap.board().signals
+    selected = set(available) if all_nets else set(nets)
+    if missing := selected - available.keys():
+        raise ValueError(f"Unknown board nets: {', '.join(sorted(missing))}")
+    if stitched := sorted(n for n in selected if available[n].native_stitches):
+        raise ValueError(f"Remove the editable Via Stitching features on {', '.join(stitched)} before rip-up")
+    cmd = "RIPUP;" if all_nets else "RIPUP " + " ".join(C.q(n) for n in dict.fromkeys(nets)) + ";"
 
     def verify(before, after):
-        b = after.board()
-        left = {n: (len(s.wires), len(s.vias)) for n, s in b.signals.items()
-                if (not nets or n in nets) and (s.wires or s.vias)}
-        left = {n: v for n, v in left.items() if any(w.layer != 19 for w in b.signals[n].wires) or v[1]}
-        return (not left), ("ripped up" if not left else f"still routed: {dict(list(left.items())[:6])}")
+        expected, actual = _authored_board(before), _authored_board(after)
+        for signal in expected.findall("./signals/signal"):
+            if signal.get("name") in selected:
+                for item in list(signal):
+                    if item.tag in ("wire", "via"):
+                        signal.remove(item)
+        if _board_signature(actual) != _board_signature(expected):
+            return False, "Rip-up left some selected routing or changed copper outside the requested scope"
+        return True, "ripped up"
 
     after, detail = session.verified_write("board", cmd, verify, schematic=False,
-                                           answers=[(RIPUP_PROMPT, "Yes")], forms=[FORM_UNROUTE_DONE])
+                                           answers=[(RIPUP_PROMPT, "Yes")] if all_nets else None,
+                                           forms=[FORM_UNROUTE_DONE], **snap.write_options())
     return {"ok": True, "detail": detail}
+
+
+def _authored_board(snapshot):
+    board = D.read_xml(snapshot.board_xml).find("./drawing/board")
+    for signal in board.findall("./signals/signal"):
+        for airwire in signal.findall("./wire[@layer='19']"):
+            signal.remove(airwire)
+    return board
+
+
+def _board_signature(board):
+    for node in board.iter():
+        if node.tag != "text" and node.text is not None and not node.text.strip():
+            node.text = None
+        if node.tail is not None and not node.tail.strip():
+            node.tail = None
+    return ET.canonicalize(ET.tostring(board), strip_text=False)
 
 
 def _poly_cmd(pts) -> str:
@@ -3526,6 +3733,7 @@ def add_pour(net: str, layer: str | int = "top", points_mm: list[list[float]] | 
     if not all(math.isfinite(v) for v in (inset_mm, isolate_mm, width_mm, thermal_width_mm)) or \
             isolate_mm < 0 or width_mm <= 0 or thermal_width_mm <= 0:
         raise ValueError('Pour dimensions must be finite; widths positive and clearance nonnegative')
+    snap = _snap(schematic=False, edit=True)
     selected_layer = _inventory_layer(layer)
     wl = selected_layer['name']
     if points_mm is not None:
@@ -3533,7 +3741,7 @@ def add_pour(net: str, layer: str | int = "top", points_mm: list[list[float]] | 
             raise ValueError('Pour outline points must have two coordinates')
         pts = [(float(p[0]), float(p[1])) for p in points_mm]
     else:
-        o = _snap(schematic=False).fab().outline
+        o = snap.fab().outline
         if not o:
             raise ValueError("the board has no outline; draw one first or pass points_mm")
         x0, y0, x1, y1 = o
@@ -3585,7 +3793,7 @@ def add_pour(net: str, layer: str | int = "top", points_mm: list[list[float]] | 
     with session.bridge.lock.hold('add pour'):
         # Native outlines retain the requested boundary; legacy XML offsets its centreline.
         existing = session.bridge.call('pours', timeout=60)['pours']
-        after, detail = session.verified_write("board", cmd, verify, schematic=False)
+        after, detail = session.verified_write("board", cmd, verify, schematic=False, **snap.write_options())
     return {"ok": True, "detail": detail, "outline": pts,
             "verification": {"outline_and_settings": "verified", "filled_copper": "unverified",
                              "notice": "Inspect actual fill and IC pad/return connections; outline/settings alone do not prove datasheet compliance."}}
@@ -3672,7 +3880,7 @@ def stitch_vias(net: str = "GND", pitch_mm: float = 2.0, drill_mm: float | None 
     pads' box + 2 mm); other parts stay via-free.
     One call places them all (one undo step). dry_run=true only plans."""
     from fusion_offline import stitch as ST
-    snap = _snap(schematic=False)
+    snap = _snap(schematic=False, edit=True)
     plan = ST.plan_stitching(D.read_xml(snap.board_xml), net, pitch_mm, drill_mm, keep_away=keep_away_mm,
                              under_parts=under_parts)
     vias = plan["vias"][:max_vias]
@@ -3691,7 +3899,7 @@ def stitch_vias(net: str = "GND", pitch_mm: float = 2.0, drill_mm: float | None 
                                else f"{len(missing)} of {len(want)} vias missing, e.g. {sorted(missing)[:3]}")
 
     # every via makes Fusion refill the pours: ~0.5 s each on a 4-pour board (254 took ~2 min)
-    after, detail = session.verified_write("board", cmd, verify, schematic=False, timeout=60 + 1.0 * len(vias))
+    after, detail = session.verified_write("board", cmd, verify, schematic=False, timeout=60 + 1.0 * len(vias), **snap.write_options())
     return {"ok": True, "detail": detail, "placed": len(vias), "diameter_mm": dia, "drill_mm": plan["drill_mm"],
             "rejected": plan["rejected"]}
 
@@ -3703,7 +3911,7 @@ def fanout_pad(ref: str, pad: str, layer: str = "top", trace_width_mm: float = 0
     other nets, every pad, holes, keepouts and the edge; never via-in-pad). Typical uses: connect a
     GND pad that routing cut off from its pour, or power-pin fanout before autorouting."""
     from fusion_offline import stitch as ST
-    snap = _snap(schematic=False)
+    snap = _snap(schematic=False, edit=True)
     root = D.read_xml(snap.board_xml)
     net = next((n for n, s in snap.board().signals.items() if (ref, pad) in s.contacts), None)
     if net is None:
@@ -3724,7 +3932,7 @@ def fanout_pad(ref: str, pad: str, layer: str = "top", trace_width_mm: float = 0
         hit = s and any(math.isclose(v.x, x1, abs_tol=1e-3) and math.isclose(v.y, y1, abs_tol=1e-3) for v in s.vias)
         return bool(hit), f"{ref}.{pad} ({net}) fanned out {plan['distance']} mm to a via at ({x1}, {y1})"
 
-    after, detail = session.verified_write("board", cmd, verify, schematic=False)
+    after, detail = session.verified_write("board", cmd, verify, schematic=False, **snap.write_options())
     return {"ok": True, "detail": detail, "net": net, "via": plan["via"]}
 
 
@@ -3738,7 +3946,7 @@ def ground_vias(net: str = "GND", max_dist_mm: float = 1.5, trace_width_mm: floa
     import copy
     from fusion_offline import stitch as ST
     from fusion_offline import router as RT
-    snap = _snap(schematic=False)
+    snap = _snap(schematic=False, edit=True)
     root = copy.deepcopy(D.read_xml(snap.board_xml))
     sig = next((x for x in root.iterfind(".//signals/signal") if x.get("name") == net), None)
     if sig is None:
@@ -3779,7 +3987,7 @@ def ground_vias(net: str = "GND", max_dist_mm: float = 1.5, trace_width_mm: floa
     def verify(before, after):
         got = len(after.board().signals[net].vias) - n0
         return got == len(plans), f"{got}/{len(plans)} {net} vias placed by their pads"
-    after, detail = session.verified_write("board", " ".join(cmds), verify, schematic=False, timeout=600)
+    after, detail = session.verified_write("board", " ".join(cmds), verify, schematic=False, timeout=600, **snap.write_options())
     return {"written": True, "detail": detail, **out, "routing": _routing_state(after)}
 
 
@@ -3798,87 +4006,111 @@ def remove_stubs(max_rounds: int = 5, geometric: bool = True) -> dict:
     is also checked directly. Every change is verified, and the run stops if the number of
     unrouted connections goes up, so a real connection is never removed."""
     from fusion_offline import stitch as ST
-    fixed = []
-    start_air = _routing_state(_snap(schematic=False))["unrouted_connections"]
-    for _ in range(max_rounds):
-        session.run("DRC;", "board")
-        drc = [(e.get("x_mm"), e.get("y_mm")) for e in session.errors("board")["errors"]
-               if e.get("description") == "Wire Stub" and e.get("x_mm") is not None]
-        snap = _snap(schematic=False)
-        cands = [sb for sb in ST.stub_candidates(D.read_xml(snap.board_xml))
-                 if any(_seg_near(sb, x, y, 0.05) for x, y in drc) or (geometric and not sb["on_pad"])]
-        if not cands:
-            break
-        for sb in cands:
-            if not sb["on_pad"] and sb.get("keep_to"):
-                # something joins the segment part-way: keep it up to there
-                wl = _write_layer(sb["layer"])
-                dx, dy = sb["dangling"]
-                ox, oy = (sb["x1"], sb["y1"]) if (sb["x2"], sb["y2"]) == (dx, dy) else (sb["x2"], sb["y2"])
-                _delete_segment(sb, wl)
-                add_trace(sb["net"], sb["layer"], sb["width"], [[ox, oy], list(sb["keep_to"])])
-                fixed.append({"net": sb["net"], "action": "cut back to its last tap",
-                              "removed_mm": round(math.dist(sb["keep_to"], (dx, dy)), 3)})
-                if _routing_state(_snap(schematic=False))["unrouted_connections"] > start_air:
-                    session.undo("board")
-                    session.undo("board")
-                    fixed[-1]["action"] = "undone: it was carrying a connection"
-                    return {"ok": False, "fixed": fixed}
-                continue
-            wl = _write_layer(sb["layer"])
-            dx, dy = sb["dangling"]
-            ox, oy = (sb["x1"], sb["y1"]) if (sb["x2"], sb["y2"]) == (dx, dy) else (sb["x2"], sb["y2"])
-            if sb["on_pad"]:
-                # add the corrected segment first (pad centre to the far end), then remove the old one
-                cx, cy = sb["on_pad"]
-                add_trace(sb["net"], wl, sb["width"], [[cx, cy], [ox, oy]])
-                # Fusion merges collinear wires: the old segment may already
-                # have been extended to the pad centre
-                still = any(round(w.x1, 3) == round(sb["x1"], 3) and round(w.y1, 3) == round(sb["y1"], 3) and
-                            round(w.x2, 3) == round(sb["x2"], 3) and round(w.y2, 3) == round(sb["y2"], 3)
-                            for w in _snap(schematic=False).board().signals[sb["net"]].wires)
-                if not still:
-                    fixed.append({"net": sb["net"], "action": "snapped to pad centre (merged)",
-                                  "length_mm": sb["length"]})
+
+    lock = getattr(session.bridge, "lock", None)
+    with lock.hold("repair trace stubs") if lock else contextlib.nullcontext():
+        source, target = session.edit_target("board")
+        document_id = target["document_id"]
+        if source["document_id"] != document_id:
+            session.activate("board", expected_document_id=source["document_id"], target_document_id=document_id)
+        fixed = []
+        for _ in range(max_rounds):
+            drc = [(e["x_mm"], e["y_mm"]) for e in session.drc_errors(False, expected_document_id=document_id)
+                   if e.get("description") == "Wire Stub" and e.get("x_mm") is not None and e.get("y_mm") is not None]
+            snap = _snap(schematic=False, edit=True, expected_document_id=document_id)
+            candidates = ST.stub_candidates(D.read_xml(snap.board_xml))
+            selected = [sb for sb in candidates if (geometric and not sb["on_pad"])
+                        or any(_seg_near(sb, x, y, .05) for x, y in drc)]
+            if not selected:
+                break
+            for sb in selected:
+                if sb not in candidates:
                     continue
-            _delete_segment(sb, wl)
-            fixed.append({"net": sb["net"], "action": "snapped to pad centre" if sb["on_pad"] else "deleted",
-                          "length_mm": sb["length"]})
-            if _routing_state(_snap(schematic=False))["unrouted_connections"] > start_air:
-                session.undo("board")
-                fixed[-1]["action"] = "undone: it was carrying a connection"
-                return {"ok": False, "fixed": fixed}
-    _ensure_view()
-    session.run("DRC;", "board")
-    left = sum(1 for e in session.errors("board")["errors"] if e.get("description") == "Wire Stub")
-    return {"ok": True, "fixed": fixed, "remaining_stubs": left}
+                _, far = _stub_ends(sb)
+                keep = sb["on_pad"] or sb.get("keep_to")
+                path = [far, tuple(keep)] if keep else []
+                snap = _edit_segment(sb, _write_layer(sb["layer"]), snap, path, preserve_connection=True)
+                action = ("snapped to pad centre" if sb["on_pad"] else
+                          "cut back to its last tap" if keep else "deleted")
+                removed = sb["length"] - (math.dist(*path) if path else 0)
+                fixed.append({"net": sb["net"], "action": action, "length_mm": sb["length"],
+                              "removed_mm": round(removed, 3)})
+                candidates = ST.stub_candidates(D.read_xml(snap.board_xml))
+        left = sum(1 for e in session.drc_errors(False, expected_document_id=document_id)
+                   if e.get("description") == "Wire Stub")
+        return {"ok": True, "fixed": fixed, "remaining_stubs": left}
 
 
-def _delete_segment(sb: dict, wl: int | str) -> None:
-    """Delete exactly one wire segment (verified), clicking near its loose end
-    with only its copper layer visible."""
-    pre, post = _only_layers([wl])
-    key = lambda sn: sorted((n, round(w.x1, 3), round(w.y1, 3), round(w.x2, 3), round(w.y2, 3), w.layer)
-                            for n, s in sn.board().signals.items() for w in s.wires if w.layer != 19)
-    target = (sb["net"], round(sb["x1"], 3), round(sb["y1"], 3), round(sb["x2"], 3), round(sb["y2"], 3))
-    dx, dy = sb["dangling"]
-    ox, oy = (sb["x1"], sb["y1"]) if (sb["x2"], sb["y2"]) == (dx, dy) else (sb["x2"], sb["y2"])
+def _stub_ends(segment):
+    loose = tuple(segment["dangling"])
+    start = segment["x1"], segment["y1"]
+    end = segment["x2"], segment["y2"]
+    return loose, end if start == loose else start
+
+
+def _edit_segment(segment, layer_token, snap, path=(), *, preserve_connection=False):
+    """Replace or remove one picked segment, with read-back of the whole edit."""
+    from collections import Counter
+
+    loose, far = _stub_ends(segment)
+    net, layer = segment["net"], segment["layer"]
+    signal_path = "./signals/signal"
+    expected = _authored_board(snap)
+    old_signal = next(s for s in expected.findall(signal_path) if s.get("name") == net)
+    old_wires = []
+    for wire in old_signal.findall("./wire"):
+        ends = {(float(wire.get(f"x{i}")), float(wire.get(f"y{i}"))) for i in (1, 2)}
+        if int(wire.get("layer")) == layer and ends == {loose, far}:
+            old_wires.append(wire)
+    if len(old_wires) != 1:
+        raise WriteFailed(f"Could not identify one segment on {net} at {loose}")
+    old_signal.remove(old_wires[0])
+    unchanged = _board_signature(expected)
+
+    def airwires(snapshot):
+        signal = snapshot.board().signals[net]
+        return sum(w.layer == 19 for w in signal.wires)
 
     def verify(before, after):
-        b0, b1 = key(before), key(after)
-        gone = [w for w in b0 if w not in b1]
-        same = [(e.name, e.x, e.y) for e in before.fab().elements] == [(e.name, e.x, e.y) for e in after.fab().elements]
-        ok = same and len(gone) == 1 and gone[0][:5] == target and len(b1) == len(b0) - 1
-        return ok, (f"removed segment on {target[0]}" if ok else f"picked the wrong object: {gone[:2]}")
+        actual = _authored_board(after)
+        if path:
+            if _uncovered(after, net, layer, path, width_mm=segment["width"])[0]:
+                return False, f"{net}: replacement segment was not verified"
+            shape_counts = Counter(ET.canonicalize(ET.tostring(wire)) for wire in old_signal.findall("./wire"))
+            actual_signal = next((s for s in actual.findall(signal_path) if s.get("name") == net), None)
+            if actual_signal is None:
+                return False, f"{net}: replacement signal is missing"
+            replacement = D.Wire(*path[0], *path[1], segment["width"], layer)
+            for wire in actual_signal.findall(f"./wire[@layer='{layer}']"):
+                key = ET.canonicalize(ET.tostring(wire))
+                if shape_counts[key]:
+                    shape_counts[key] -= 1
+                    continue
+                if (abs(float(wire.get("width")) - segment["width"]) <= .001
+                        and not float(wire.get("curve", 0))
+                        and all(si._seg_point_dist(float(wire.get(f"x{i}")), float(wire.get(f"y{i}")),
+                                                   replacement) <= .001 for i in (1, 2))):
+                    actual_signal.remove(wire)
+        if _board_signature(actual) != unchanged:
+            return False, f"{net}: the pick changed other board geometry or missed the selected segment"
+        if preserve_connection and airwires(after) > airwires(before):
+            return False, f"{net}: the edit disconnected a routed branch"
+        return True, f"verified edit of {net} at {loose}"
 
-    for t in (0.9, 0.97, 0.75, 0.5):
-        mx, my = ox + (dx - ox) * t, oy + (dy - oy) * t
+    redraw = C.add_trace(net, layer_token, segment["width"], path) if path else ""
+    for fraction in (0.9,) if preserve_connection else (0.9, 0.97, 0.75, 0.5):
+        x, y = (a + (b - a) * fraction for a, b in zip(far, loose))
+        commands = f"DELETE {C.pt(x, y)}; {redraw}"
         try:
-            session.verified_write("board", f"{pre} DELETE {C.pt(mx, my)}; {post}", verify, schematic=False)
-            return
+            after, _ = _verified_pick_write(snap, [layer_token], commands, verify)
+        except WriteUncertain:
+            raise
         except WriteFailed:
-            continue
-    raise WriteFailed(f"could not isolate the segment on {sb['net']} at {sb['dangling']}")
+            if preserve_connection:
+                raise
+        else:
+            return after
+    raise WriteFailed(f"Could not isolate the segment on {net} at {loose}")
 
 
 @tool(CHANGE)
@@ -3892,7 +4124,7 @@ def delete_copper(net: str, vias: list[list[float]] | None = None,
     about to rotate, or moving part of a 12 V trunk). To redraw a pour that no longer fills
     properly, delete it here and add_pour it again. Each deletion is verified: exactly the
     listed copper goes, parts stay put."""
-    snap = _snap(schematic=False)
+    snap = _snap(schematic=False, edit=True)
     for px, py in pours or []:
         root = D.read_xml(snap.board_xml)
         sig_el = next((s for s in root.iter("signal") if s.get("name") == net), None)
@@ -3911,7 +4143,6 @@ def delete_copper(net: str, vias: list[list[float]] | None = None,
         if hit is None:
             raise ValueError(f"no {net} pour has an outline through ({px}, {py})")
         wl = _write_layer(hit)
-        pre, post = _only_layers([wl])
         count = lambda sn: sn.board().signals[net].polygons
         copper = lambda sn: (len(sn.board().signals[net].wires), len(sn.board().signals[net].vias))
 
@@ -3920,11 +4151,7 @@ def delete_copper(net: str, vias: list[list[float]] | None = None,
                          [(e.name, e.x, e.y) for e in after.fab().elements]
             ok = count(after) == count(before) - 1 and copper(after) == copper(before) and same_parts
             return ok, f"{net} pours {count(before)} -> {count(after)}"
-        try:
-            session.verified_write("board", f"{pre} DELETE (S {C.pt(*click)[1:]}; {post}", verify_pour, schematic=False)
-        finally:
-            _ensure_view()
-        snap = _snap(schematic=False)
+        snap, _ = _verified_pick_write(snap, [wl], f"DELETE (S {C.pt(*click)[1:]};", verify_pour)
     sig = snap.board().signals.get(net)
     if sig is None:
         raise KeyError(f"no net {net!r}")
@@ -3942,17 +4169,16 @@ def delete_copper(net: str, vias: list[list[float]] | None = None,
         meets = lambda x, y: sum(1 for o in sig.wires if o is not w and o.layer != 19 and (
             (near(o.x1, x) and near(o.y1, y)) or (near(o.x2, x) and near(o.y2, y)))) +             sum(1 for v in sig.vias if near(v.x, x) and near(v.y, y))
         loose = (w.x1, w.y1) if meets(w.x1, w.y1) < meets(w.x2, w.y2) else (w.x2, w.y2)
-        _delete_segment({"net": net, "x1": w.x1, "y1": w.y1, "x2": w.x2, "y2": w.y2,
-                         "dangling": loose}, wl)
-        sig = _snap(schematic=False).board().signals[net]
+        snap = _edit_segment({"net": net, "layer": w.layer, "x1": w.x1, "y1": w.y1, "x2": w.x2, "y2": w.y2,
+                              "dangling": loose}, wl, snap)
+        sig = snap.board().signals[net]
         done["segments"].append([w.x1, w.y1, w.x2, w.y2])
     if vias:
         have = {(round(v.x, 3), round(v.y, 3)) for v in sig.vias}
         want = {(round(x, 3), round(y, 3)) for x, y in vias}
         if want - have:
             raise ValueError(f"no {net} via at {sorted(want - have)}")
-        pre, post = _only_layers([18])
-        cmd = pre + " " + " ".join(f"DELETE {C.pt(x, y)};" for x, y in want) + " " + post
+        cmd = " ".join(f"DELETE {C.pt(x, y)};" for x, y in want)
         key = lambda sn: {(round(v.x, 3), round(v.y, 3)) for v in sn.board().signals[net].vias}
 
         def verify(before, after):
@@ -3960,10 +4186,7 @@ def delete_copper(net: str, vias: list[list[float]] | None = None,
             same_parts = [(e.name, e.x, e.y) for e in before.fab().elements] == \
                          [(e.name, e.x, e.y) for e in after.fab().elements]
             return gone == want and same_parts, f"removed {len(gone)} of {len(want)} {net} vias"
-        try:
-            session.verified_write("board", cmd, verify, schematic=False)
-        finally:
-            _ensure_view()
+        _verified_pick_write(snap, [18], cmd, verify)
         done["vias"] = sorted(want)
     return {"ok": True, "net": net, "deleted": done}
 
@@ -3973,7 +4196,7 @@ def clean_vias(net: str = "GND") -> dict:
     """Delete a net's vias that now violate clearance to a pad (any net) or to another net's copper,
     e.g. stitching vias left under a part that moved. Run stitch_vias again afterwards to refill."""
     from fusion_offline import stitch as ST
-    snap = _snap(schematic=False)
+    snap = _snap(schematic=False, edit=True)
     root = D.read_xml(snap.board_xml)
     obs, rules, _ = ST.board_obstacles(root)
     clr = max(ST._mm(rules.get("mdWireVia"), 0.2), ST._mm(rules.get("mdPadVia"), 0.2))
@@ -3991,8 +4214,7 @@ def clean_vias(net: str = "GND") -> dict:
                 break
     if not bad:
         return {"ok": True, "removed": []}
-    pre, post = _only_layers([18])
-    cmd = pre + " " + " ".join(f"DELETE {C.pt(x, y)};" for x, y in bad) + " " + post
+    cmd = " ".join(f"DELETE {C.pt(x, y)};" for x, y in bad)
     key = lambda sn: sorted((round(v.x, 3), round(v.y, 3)) for v in sn.board().signals[net].vias)
 
     def verify(before, after):
@@ -4001,10 +4223,7 @@ def clean_vias(net: str = "GND") -> dict:
         same_parts = [(e.name, e.x, e.y) for e in before.fab().elements] == [(e.name, e.x, e.y) for e in after.fab().elements]
         return gone == want and same_parts, f"removed {len(gone)} of {len(want)} conflicting {net} vias"
 
-    try:
-        after, detail = session.verified_write("board", cmd, verify, schematic=False)
-    finally:
-        _ensure_view()
+    after, detail = _verified_pick_write(snap, [18], cmd, verify)
     return {"ok": True, "detail": detail, "removed": bad}
 
 
@@ -4127,11 +4346,14 @@ def get_design_rules() -> dict:
             "clearances_mm": more["clearances_mm"], "warnings": warn + more["warnings"]}
 
 
-def _v2_rules() -> tuple[str | None, str]:
+def _v2_rules(**guard) -> tuple[str | None, str]:
     """The board's V2 design rules XML and a note on how fresh it is (Fusion's working copy)."""
     try:
-        res = session.bridge.call("design_rules", timeout=60)
+        res = (session.bridge.call("design_rules", guard, timeout=60) if guard
+               else session.bridge.call("design_rules", timeout=60))
     except BridgeOpError as ex:
+        if guard and ex.code in ("wrong_document", "needs_addin"):
+            raise
         return None, f"design rules not readable ({ex.message})"
     return res["xml"], f"rules as Fusion last wrote them ({res.get('modified')}); unsaved rule edits may not show yet"
 
@@ -4369,7 +4591,7 @@ def assign_net_class(class_name: str, nets: list[str], design: str | None = None
     if not nets:
         raise ValueError("no nets given")
     active = session.require_design(design)
-    snap = _snap()
+    snap = _snap(edit=True)
     if snap.sch_xml is None:
         raise ValueError("no schematic is linked to this board")
     sch = D.read_xml(snap.sch_xml)
@@ -4401,7 +4623,7 @@ def assign_net_class(class_name: str, nets: list[str], design: str | None = None
                 bad.append(f"{which}: other nets changed class too: {', '.join(sorted(other)[:8])}")
         return not bad, ("; ".join(bad) if bad else f"{len(todo)} net(s) now in {exact} (class {num})")
     after, detail = session.verified_write("schematic", NC.change_class_commands(exact, points), verify,
-                                           design=design or active)
+                                           design=design or active, **snap.write_options())
     return {"ok": True, "detail": detail, "design": active, "picked": {n: list(p) for n, p in points.items()},
             "already": [n for n in nets if n not in todo]}
 
@@ -4752,7 +4974,7 @@ def import_routing_from_kicad(pcb_path: str, nets: list[str] | None = None, vias
     segs = [(safe_net(n), *rest) for n, *rest in r["segments"] if keep(n)]
     arcs = [(safe_net(n), *rest) for n, *rest in r["arcs"] if keep(n)]
     vs = [(safe_net(n), *rest) for n, *rest in r["vias"] if keep(n)] if vias else []
-    snap = _snap(schematic=False)
+    snap = _snap(schematic=False, edit=True)
     have = set(snap.board().signals)
     unknown = sorted({x[0] for x in segs + arcs + vs} - have)
     plan = {"segments": len(segs), "arcs": len(arcs), "vias": len(vs), "nets": len({x[0] for x in segs + arcs + vs}),
@@ -4791,7 +5013,7 @@ def import_routing_from_kicad(pcb_path: str, nets: list[str] | None = None, vias
         ok = not short and not miss
         return ok, (f"{len(segs)} segments, {len(arcs)} arcs, {len(vs)} vias drawn" if ok
                     else f"not as drawn: {(short + miss)[:8]}")
-    after, detail = session.verified_write("board", " ".join(cmds), verify, schematic=False, timeout=900)
+    after, detail = session.verified_write("board", " ".join(cmds), verify, schematic=False, timeout=900, **snap.write_options())
     return {"ok": True, "applied": True, "detail": detail, **plan, "routing": _routing_state(after)}
 
 
@@ -4814,7 +5036,7 @@ def import_placement_from_kicad(pcb_path: str, dry_run: bool = False, skip: list
     with open(pcb_path, encoding="utf-8") as f:
         text = f.read()
     ref = KP.read_placement(text)
-    snap = _snap(schematic=False)
+    snap = _snap(schematic=False, edit=not dry_run)
     here = {e.name: e for e in snap.fab().elements}
     skip = set(skip or [])
     fitted, differs = {}, []
@@ -4867,12 +5089,14 @@ def import_placement_from_kicad(pcb_path: str, dry_run: bool = False, skip: list
                            "not placed as requested: " + ", ".join(f"{n} at ({now[n].x}, {now[n].y}, {now[n].angle})"
                                                                    for n in bad[:6]))
 
-    with _IgnoreViolators():
-        after, detail = session.verified_write("board", cmd, verify, schematic=False)
+    with _IgnoreViolators(snap.document_id, snap.target_document_id) as mode:
+        write_guard = snap.write_options()
+        write_guard["expected_document_id"] = mode.document_id
+        after, detail = session.verified_write("board", cmd, verify, schematic=False, **write_guard)
     return {"ok": True, "applied": True, "detail": detail, **report}
 
 
-@tool(CHANGE)
+@tool(CHANGE.model_copy(update={"idempotent_hint": False}))
 def undo(editor: str = "board") -> dict:
     """Undo the last change in the board or schematic editor."""
     session.undo(editor)
@@ -4882,7 +5106,25 @@ def undo(editor: str = "board") -> dict:
 @tool(CHANGE)
 def save_design(description: str = "saved by fusion-electronics-mcp") -> dict:
     """Save the active document as a new version in Fusion's cloud."""
-    return session.bridge.call("save", {"description": description, "wait_s": 120}, timeout=200)
+    from . import design_store
+    context = session.context("board")
+    active = context.get("active_document") or {}
+    board = context.get("target_document") or (active if active.get("kind") == "board" else {})
+    if not active.get("document_id"):
+        raise WriteFailed("Activate the exact document to save")
+    result = session.bridge.call("save", {"description": description, "wait_s": 120,
+                                          "expected_document_id": active["document_id"]}, timeout=200)
+    if result.get("ok") and board.get("document_id") and not board.get("data_file_id"):
+        try:
+            after = session.context()
+            documents = [after.get("active_document") or {}, *after.get("documents", [])]
+            saved = next((doc for doc in documents if doc.get("document_id") == board["document_id"]
+                          and doc.get("data_file_id")), None)
+            if saved:
+                design_store.routing_settings(saved)
+        except (BridgeUnavailable, BridgeOpError, design_store.StoreError) as error:
+            result["routing_settings_note"] = f"The save succeeded. Routing settings are preserved for recovery: {error}"
+    return result
 
 
 # ---------------------------------------------------------------------------

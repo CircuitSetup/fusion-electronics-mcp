@@ -69,10 +69,10 @@ class CheckTest(unittest.TestCase):
 class ToolTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
-        self.patches = [mock.patch.object(design_store, "path", lambda d: os.path.join(self.dir, d + ".json")),
+        self.patches = [mock.patch.object(design_store, "data_dir", lambda *parts: os.path.join(self.dir, *parts)),
                         mock.patch.object(part_ratings, "path", lambda: os.path.join(self.dir, "ratings.json")),
                         mock.patch.object(S, "session", Session(FakeFusion(vin_board(0.2, parts=True)))),
-                        mock.patch.object(S, "_v2_rules", lambda: (None, "none"))]
+                        mock.patch.object(S, "_v2_rules", lambda **kw: (None, "none"))]
         for p in self.patches:
             p.start()
 
@@ -95,6 +95,72 @@ class ToolTest(unittest.TestCase):
         self.assertEqual(S._width_for("GND", None), (0.25, None))       # no current saved
         S.set_net_current({"VIN": 0})
         self.assertIn("no currents saved", S.check_current()["note"])
+
+    def test_same_name_board_current_isolation_and_first_save(self):
+        class Boards(FakeFusion):
+            def _document(self, editor):
+                return {"kind": editor, "name": self.design, "document_id": self.project + "-" + editor,
+                        "data_file_id": self.file_id if editor == "board" else self.project + "-schematic",
+                        "project_id": self.project}
+
+        fake = Boards(vin_board(0.2), design="Controller")
+        fake.project, fake.file_id = "A", None
+        with mock.patch.object(S, "session", Session(fake)):
+            S.set_net_current({"VIN": 2.0})
+            fake.file_id = "urn:A"
+            fake.editor = "schematic"
+            self.assertEqual(S.check_current()["nets"][0]["current_a"], 2.0)
+            width_a, _ = S._width_for("VIN", None)
+            fake.project, fake.file_id = "B", "urn:B"
+            S.set_net_current({"VIN": 0.1})
+            self.assertEqual(S.check_current()["nets"][0]["current_a"], 0.1)
+            self.assertLess(S._width_for("VIN", None)[0], width_a)
+            fake.project, fake.file_id = "A", "urn:A"
+            fake.design = "Renamed Controller"
+            self.assertEqual(S._width_for("VIN", None)[0], width_a)
+
+    def test_legacy_current_requires_resolution_before_automatic_sizing(self):
+        design_store.save("PoE Magnetics Test Board", {"net_currents": {"VIN": {"a": 2.0, "delta_t_c": 10.0}}})
+        with self.assertRaisesRegex(ValueError, "legacy|Legacy"):
+            S._width_for("VIN", None)
+        self.assertEqual(S._width_for("VIN", 0.5), (0.5, None))
+        self.assertEqual(S.check_current()["legacy_routing"]["net_currents"]["VIN"]["a"], 2.0)
+        S.set_net_current({"VIN": 1.0})
+        self.assertEqual(S.check_current()["nets"][0]["current_a"], 1.0)
+
+    def test_both_legacy_formats_are_considered_for_automatic_sizing(self):
+        import json
+        from pathlib import Path
+
+        name = "PoE Magnetics Test Board"
+        design_store.save(name, {"length_groups": {"MDI": {}}})
+        older = Path(design_store._legacy_path(name))
+        older.write_text(json.dumps({"net_currents": {"VIN": {"a": 2.0, "delta_t_c": 10.0}}}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Legacy current"):
+            S._width_for("VIN", None)
+        report = S.check_current()["legacy_routing"]
+        self.assertEqual(report["sources"][str(older)]["VIN"]["a"], 2.0)
+
+    def test_first_save_retains_current_after_closing_and_reopening(self):
+        class SavedBoard(FakeFusion):
+            doc_id = "unsaved-controller"
+            file_id = None
+
+            def _document(self, editor):
+                return dict(super()._document(editor), document_id=self.doc_id, data_file_id=self.file_id)
+
+            def call(self, op, args=None, **kwargs):
+                if op == "save":
+                    self.file_id = "file:controller"
+                    return {"ok": True}
+                return super().call(op, args, **kwargs)
+
+        board = SavedBoard(vin_board(0.2), design="Controller")
+        with mock.patch.object(S, "session", Session(board)):
+            S.set_net_current({"VIN": 2.0})
+            self.assertTrue(S.save_design()["ok"])
+            board.doc_id = "reopened-controller"
+            self.assertEqual(S.check_current()["nets"][0]["current_a"], 2.0)
 
     def test_weak_part_is_a_warning_not_a_smaller_width(self):
         # PoE: the standard allows far more, but the magnetics are rated 350 mA; the copper is

@@ -2,6 +2,9 @@ import math
 import os
 import unittest
 import xml.etree.ElementTree as ET
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
 
 from fusion_offline import bompnp, design as D, eagle, review, si
 
@@ -272,6 +275,38 @@ class PairGeometryTest(unittest.TestCase):
 
 
 class GerberCheckTest(unittest.TestCase):
+    def test_empty_profile_fails_for_a_circular_dimension_outline(self):
+        from fusion_offline import gerbers as G
+
+        root = load("mini.brd")
+        with TemporaryDirectory() as tmp:
+            self._cam(root, tmp)
+            plain = root.find("./drawing/board/plain")
+            for wire in plain.findall("./wire[@layer='20']"):
+                plain.remove(wire)
+            ET.SubElement(plain, "circle", x="10", y="5", radius="12", width="0", layer="20")
+            self._write_gerber(Path(tmp) / "profile.gbr", "")
+            result = G.check(tmp, root, copper_layers=2)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["design_outline_mm"], (24, 24))
+            self.assertTrue(any("no drawable geometry" in problem for problem in result["problems"]))
+
+    _header = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.1*%\nD10*\n"
+
+    @staticmethod
+    def _coord(x, y, op):
+        return f"X{round(x * 1e6)}Y{round(y * 1e6)}D{op:02d}*\n"
+
+    def _region(self, *contours):
+        rows = ["G36*\n"]
+        for contour in contours:
+            for i, (x, y) in enumerate((*contour, contour[0])):
+                rows.append(self._coord(x, y, 1 if i else 2))
+        return "".join(rows) + "G37*\n"
+
+    def _write_gerber(self, path, body):
+        path.write_text(self._header + body + "M02*\n", encoding="ascii")
+
     def _cam(self, root, tmp, drop_hole=False, extra_hole=False):
         from fusion_offline import gerbers as G
         holes, _ = G.design_holes(root)
@@ -284,34 +319,32 @@ class GerberCheckTest(unittest.TestCase):
             lines.append(f"T{i + 1}")
             lines += [f"X{x:.3f}Y{y:.3f}" for dd, x, y in hs if dd == d]
         lines.append("M30")
-        open(os.path.join(tmp, "drill_1_16.xln"), "w").write("\n".join(lines))
+        (Path(tmp) / "drill_1_16.xln").write_text("\n".join(lines), encoding="ascii")
         b = root.find("./drawing/board")
         xs = [float(w.get(k)) for w in b.iterfind("./plain/wire") if w.get("layer") == "20" for k in ("x1", "x2")]
         ys = [float(w.get(k)) for w in b.iterfind("./plain/wire") if w.get("layer") == "20" for k in ("y1", "y2")]
-        def g(x0, y0, x1, y1):
-            c = lambda v: int(round(v * 1e6))
-            return ("%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.1*%\nD10*\n"
-                    f"X{c(x0)}Y{c(y0)}D02*\nX{c(x1)}Y{c(y0)}D01*\nX{c(x1)}Y{c(y1)}D01*\nM02*\n")
-        box = g(min(xs), min(ys), max(xs), max(ys))
+        x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
+        box = self._coord(x0, y0, 2) + self._coord(x1, y0, 1) + self._coord(x1, y1, 1)
 
         def with_pads(top):
-            c = lambda v: int(round(v * 1e6))
-            fl = "".join(f"X{c((b[0] + b[2]) / 2)}Y{c((b[1] + b[3]) / 2)}D03*\n" for _, b in G.smd_pads(root, top))
-            return box.replace("M02*", fl + "M02*")
-        for name in ("profile.gbr", "copper_top_l1.gbr", "copper_bottom_l2.gbr", "silkscreen_top.gbr"):
-            open(os.path.join(tmp, name), "w").write(box)
+            flashes = []
+            for _, ((x0, y0), _, (x1, y1), _) in G.smd_pads(root, top):
+                flashes.append(self._coord((x0 + x1) / 2, (y0 + y1) / 2, 3))
+            return box + "".join(flashes)
+
+        self._write_gerber(Path(tmp) / "profile.gbr", box + self._coord(x0, y1, 1) + self._coord(x0, y0, 1))
+        for name in ("copper_top_l1.gbr", "copper_bottom_l2.gbr", "silkscreen_top.gbr"):
+            self._write_gerber(Path(tmp) / name, box)
         for name, top in (("soldermask_top.gbr", True), ("solderpaste_top.gbr", True),
                           ("soldermask_bottom.gbr", False), ("solderpaste_bottom.gbr", False)):
-            open(os.path.join(tmp, name), "w").write(with_pads(top))
+            self._write_gerber(Path(tmp) / name, with_pads(top))
 
     def test_cam_check_detects_missing_native_stitch_drills(self):
-        import tempfile
-        from zipfile import ZipFile
         from fusion_mcp import server
 
         root = ET.parse(os.path.join(FIX, "mini.brd")).getroot()
         signal = root.find("./drawing/board/signals/signal")
-        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as source:
+        with TemporaryDirectory() as tmp, TemporaryDirectory() as source:
             self._cam(root, tmp)
             stitch = ET.SubElement(signal, "viastitch", stitchType="Area")
             ET.SubElement(ET.SubElement(stitch, "template"), "via", drill="0.2", extent="1-16")
@@ -330,30 +363,143 @@ class GerberCheckTest(unittest.TestCase):
             self.assertTrue(result["ok"], result["problems"])
 
     def test_design_vs_cam(self):
-        import tempfile
         from fusion_offline import gerbers as G
         root = ET.parse(os.path.join(FIX, "mini.brd")).getroot()
         holes, _ = G.design_holes(root)
-        with tempfile.TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp:
             self._cam(root, tmp)
             r = G.check(tmp, root, copper_layers=2)
             self.assertTrue(r["ok"], r["problems"])
         if holes.holes:
-            with tempfile.TemporaryDirectory() as tmp:
+            with TemporaryDirectory() as tmp:
                 self._cam(root, tmp, drop_hole=True)
                 r = G.check(tmp, root, copper_layers=2)
                 self.assertFalse(r["ok"])
-        with tempfile.TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp:
             self._cam(root, tmp, extra_hole=True)
             r = G.check(tmp, root, copper_layers=4)
             self.assertFalse(r["ok"])
             self.assertTrue(any("copper layers" in p for p in r["problems"]))
             self.assertTrue(any("does not have" in p or "differ" in p for p in r["problems"]))
-        with tempfile.TemporaryDirectory() as tmp:          # paste missing on the pads
+        with TemporaryDirectory() as tmp:          # paste missing on the pads
             self._cam(root, tmp)
-            open(os.path.join(tmp, "solderpaste_bottom.gbr"), "w").write("%FSLAX46Y46*%\n%MOMM*%\nM02*\n")
+            self._write_gerber(Path(tmp) / "solderpaste_bottom.gbr", "")
             r = G.check(tmp, root, copper_layers=2)
             self.assertTrue(any("no paste over them" in p for p in r["problems"]), r["problems"])
+
+    def test_profile_requires_measurable_draws_in_folder_and_zip(self):
+        from fusion_mcp import server
+
+        board_path = os.path.join(FIX, "mini.brd")
+        with TemporaryDirectory() as tmp:
+            cam = Path(tmp) / "cam"
+            cam.mkdir()
+            self._cam(load("mini.brd"), cam)
+            profile = cam / "profile.gbr"
+            valid = profile.read_text(encoding="ascii")
+            moves = self._coord(0, 0, 2) + self._coord(20, 10, 2)
+            flashes = self._coord(0, 0, 3) + self._coord(20, 10, 3)
+            tolerance = self._coord(0, 0, 2) + self._coord(20.3, 10, 1)
+            short = self._coord(0, 0, 2) + self._coord(19.5, 10, 1)
+            curve = self._coord(0, 0, 2) + "G02X20000000Y10000000I10000000J5000000D01*\n"
+            for name, body, size, status, message in (
+                ("header only", "", None, None, "profile"),
+                ("moves only", moves, None, None, "profile"),
+                ("flashes only", flashes, None, None, "profile"),
+                ("measurable", None, (20.0, 10.0), None, None),
+                ("within tolerance", tolerance, (20.3, 10.0), None, None),
+                ("wrong size", short, (19.5, 10.0), None, "outline"),
+                ("unsupported arc", curve, None, "unverified", "profile"),
+            ):
+                if body is None:
+                    profile.write_text(valid, encoding="ascii")
+                else:
+                    self._write_gerber(profile, body)
+                archive_path = Path(tmp) / "cam.zip"
+                with ZipFile(archive_path, "w") as archive:
+                    for member in cam.iterdir():
+                        archive.write(member, member.name)
+                for artifact in (cam, archive_path):
+                    with self.subTest(profile=name, artifact=artifact.name):
+                        result = server.check_gerbers(str(artifact), board_path=board_path)
+                        self.assertEqual(result["ok"], message is None, result)
+                        self.assertEqual(result["outline_mm"], size)
+                        self.assertEqual(result["design_outline_mm"], (20.0, 10.0))
+                        self.assertEqual(result.get("status"), status)
+                        if message:
+                            self.assertTrue(any(message in problem for problem in result["problems"]), result)
+
+    def test_paste_and_mask_use_filled_region_geometry(self):
+        from fusion_mcp import server
+
+        board_path = os.path.join(FIX, "mini.brd")
+        outer = [(0, 0), (20, 0), (20, 10), (0, 10)]
+        notch = [(0, 0), (20, 0), (20, 10), (7, 10), (7, 4), (3, 4), (3, 10), (0, 10)]
+        cut_in_hole = outer + [(0, 4), (3, 4), (3, 6), (7, 6), (7, 4), (3, 4), (0, 4)]
+        inner = [(3, 4), (7, 4), (7, 6), (3, 6)]
+        strip = [(1, 4.95), (19, 4.95), (19, 5.05), (1, 5.05)]
+        with TemporaryDirectory() as tmp:
+            cam = Path(tmp)
+            self._cam(load("mini.brd"), cam)
+            for name, contours, expected in (
+                ("enclosing", [outer], "4 of 4"),
+                ("crossing", [strip], "4 of 4"),
+                ("triangular", [outer[:3]], "2 of 4"),
+                ("concave", [notch], "2 of 4"),
+                ("hole", [cut_in_hole], "2 of 4"),
+                ("separate filled contours", [outer[:3], inner], "4 of 4"),
+                ("nested filled contours", [outer, inner], "4 of 4"),
+            ):
+                with self.subTest(region=name):
+                    body = self._region(*contours)
+                    for filename in ("solderpaste_top.gbr", "soldermask_top.gbr"):
+                        self._write_gerber(cam / filename, body)
+                    result = server.check_gerbers(str(cam), board_path=board_path)
+                    self.assertEqual(result["ok"], expected == "4 of 4", result)
+                    for kind in ("paste", "mask"):
+                        self.assertEqual(result[f"{kind}_top_pads_covered"], expected, result)
+                        if expected == "2 of 4":
+                            self.assertTrue(any(f"no {kind} over them: ['R1.1', 'R1.2']" in problem
+                                                for problem in result["problems"]), result)
+
+    def test_paste_region_uses_rotated_pad_interior(self):
+        from fusion_offline import gerbers as G
+
+        root = load("mini.brd")
+        board = root.find("./drawing/board")
+        board.find("./elements/element[@name='R1']").set("rot", "R45")
+        pad = board.find("./libraries/library/packages/package/smd[@name='1']")
+        pad.set("dx", "2")
+        pad.set("dy", "0.4")
+        pads = [(name, area) for name, area in G.smd_pads(root) if name == "R1.1"]
+        self.assertEqual(len(pads), 1)
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "paste.gbr"
+            for y, expected in ((4.35, ["R1.1"]), (4.95, [])):
+                with self.subTest(y=y):
+                    self._write_gerber(path, self._region([(4.9, y), (4.98, y),
+                                                           (4.98, y + 0.05), (4.9, y + 0.05)]))
+                    self.assertEqual(G.uncovered_pads(path, pads), expected)
+
+    def test_unsupported_paste_geometry_is_unverified(self):
+        from fusion_mcp import server
+
+        with TemporaryDirectory() as tmp:
+            cam = Path(tmp)
+            self._cam(load("mini.brd"), cam)
+            outer = [(0, 0), (20, 0), (20, 10), (0, 10)]
+            clear = self._region(outer) + "%LPC*%\n" + self._region([(3, 4), (7, 4), (7, 6), (3, 6)])
+            curved = ("G36*\nX0Y0D02*\nG02X0Y0I10000000J0D01*\nG37*\n")
+            open_contour = self._region(outer).replace(self._coord(0, 0, 1), "")
+            for name, body in (("clear polarity", clear), ("circular contour", curved), ("open contour", open_contour)):
+                with self.subTest(geometry=name):
+                    self._write_gerber(cam / "solderpaste_top.gbr", body)
+                    result = server.check_gerbers(str(cam), board_path=os.path.join(FIX, "mini.brd"))
+                    self.assertFalse(result["ok"], result)
+                    self.assertEqual(result.get("status"), "unverified")
+                    self.assertTrue(any("solderpaste_top.gbr" in p for p in result["problems"]), result)
+                    self.assertNotIn("paste_top_pads_covered", result)
+                    self.assertEqual(result["drills_matched"], "1 of 1 design holes (1 in CAM)")
 
 
 class JlcOrientTest(unittest.TestCase):

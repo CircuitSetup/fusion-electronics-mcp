@@ -1,4 +1,5 @@
 """Pinned, flat EAGLE pair validation; no Fusion calls or command strings."""
+from collections import Counter, defaultdict
 import hashlib
 from pathlib import Path
 import re
@@ -21,8 +22,9 @@ def signature(schematic, board, *, verify_part_details=False):
     parts = {p.get('name'): p for p in part_rows}
     if len(parts) != len(part_rows) or None in parts:
         raise ValueError('Schematic part names must be unique')
-    elements = [e.get('name') for e in brd.findall('./elements/element')]
-    if len(elements) != len(set(elements)) or not set(elements) <= parts.keys():
+    element_rows = brd.findall('./elements/element')
+    elements = {e.get('name'): e for e in element_rows}
+    if len(elements) != len(element_rows) or not elements.keys() <= parts.keys():
         raise ValueError('Board elements must be unique schematic parts')
     libraries = {l.get('name'): l for l in sch.findall('./libraries/library')}
     devices = {}
@@ -36,11 +38,14 @@ def signature(schematic, board, *, verify_part_details=False):
         devices[name] = matches[0]
     if {name for name,device in devices.items() if device.get('package')} != set(elements):
         raise ValueError('Physical schematic parts differ from board elements')
+    board_packages = defaultdict(list)
+    for library in brd.findall('./libraries/library'):
+        for package in library.findall('./packages/package'):
+            key = library.get('name'), package.get('name', '').casefold()
+            board_packages[key].append(Counter(node.get('name', '').casefold() for node in package
+                                               if node.tag in ('pad', 'smd')))
     if verify_part_details:
-        board_packages = {(library.get('name'), package.get('name', '').casefold())
-                          for library in brd.findall('./libraries/library')
-                          for package in library.findall('./packages/package')}
-        for element in brd.findall('./elements/element'):
+        for element in element_rows:
             name = element.attrib['name']
             library, package = element.get('library'), element.get('package', '').casefold()
             if library != parts[name].get('library'):
@@ -71,7 +76,12 @@ def signature(schematic, board, *, verify_part_details=False):
     if len(board_contacts) != len(set(board_contacts)) or set(board_contacts) != contacts:
         raise ValueError('Schematic/board contact mappings differ')
     assignments = {}
-    for net, part, pad in contacts:
+    for net, part, pad in board_contacts:
+        element = elements[part]
+        package = element.get('library'), element.get('package', '').casefold()
+        matches = board_packages.get(package, ())
+        if len(matches) != 1 or matches[0][pad] != 1:
+            raise ValueError(f'{part}.{pad} must resolve to exactly one physical pad in board package {package}')
         if (part,pad) in assignments and assignments[part,pad] != net:
             raise ValueError('A physical pad belongs to multiple nets')
         assignments[part,pad] = net

@@ -32,11 +32,12 @@ class PairViaSizeTest(unittest.TestCase):
         from unittest import mock
 
         from fusion_mcp import server
+        from fusion_mcp.session import Snapshot
 
         root = board()
         rules = root.find("./drawing/board/designrules")
         ET.SubElement(rules, "param", name="rlMinViaOuter", value="8mil")
-        snap = mock.Mock(board_xml=ET.tostring(root))
+        snap = Snapshot(board_xml=ET.tostring(root))
         with (
             mock.patch.object(server, "_snap", return_value=snap),
             mock.patch.object(server, "_v2_rules", return_value=(None, "offline fixture")),

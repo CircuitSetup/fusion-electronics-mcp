@@ -27,10 +27,25 @@ class WriteFailed(Exception):
     pass
 
 
+class WriteUncertain(WriteFailed):
+    """The intended document needs inspection before another attempt."""
+
+
 @dataclass
 class Snapshot:
     board_xml: bytes | None = None
     sch_xml: bytes | None = None
+    document_id: str | None = None
+    editor: str | None = None
+    target_document_id: str | None = None
+
+    def write_options(self, editor: str | None = None) -> dict:
+        options = {"expected_document_id": self.document_id}
+        if self.target_document_id and (editor is None or editor == self.editor):
+            options["expected_target_document_id"] = self.target_document_id
+        if self.board_xml is not None:
+            options["expected_board_sha256"] = hashlib.sha256(self.board_xml).hexdigest()
+        return options
 
     def board(self) -> D.BoardDesign:
         return D.parse_board_design(D.read_xml(self.board_xml))
@@ -45,19 +60,47 @@ class Snapshot:
 class Session:
     def __init__(self, bridge: Bridge | None = None):
         self.bridge = bridge or Bridge()
-        self._drc_cache: tuple[int, list] | None = None     # (hash of the board export, its DRC errors)
+        self._drc_cache: tuple[tuple[str, int], list] | None = None
         self.last_drc: dict | None = None
         self.last_requirements: dict | None = None
 
     # -- primitives ----------------------------------------------------------
-    def context(self) -> dict:
-        return self.bridge.call("context")
+    def context(self, target_editor: str | None = None) -> dict:
+        return self.bridge.call("context", {"target_editor": target_editor}) if target_editor else self.bridge.call("context")
 
-    def activate(self, kind: str) -> dict:
-        return self.bridge.call("activate", {"kind": kind})
+    def require_active(self, document_id: str) -> None:
+        if (self.context().get("active_document") or {}).get("document_id") != document_id:
+            raise BridgeOpError("wrong_document", "The reviewed document changed")
 
-    def export(self, kind: str) -> bytes:
-        res = self.bridge.call("export", {"kind": kind}, timeout=120)
+    def edit_target(self, editor: str, expected_document_id: str | None = None) -> tuple[dict, dict]:
+        context = self.context(editor)
+        source = context.get("active_document") or {}
+        target = context.get("target_document") or (source if source.get("kind") == editor else {})
+        source_id = source.get("document_id")
+        if not source_id or (expected_document_id and source_id != expected_document_id):
+            raise WriteFailed("The planned document changed or could not be identified. Nothing was written.")
+        if not target.get("document_id"):
+            raise WriteFailed(f"Could not identify the linked {editor} document. Nothing was written.")
+        return source, target
+
+    def activate(self, kind: str, *, expected_document_id: str | None = None,
+                 target_document_id: str | None = None) -> dict:
+        if expected_document_id:
+            self.require_active(expected_document_id)
+        args = _document_args(kind, expected_document_id)
+        if target_document_id:
+            args["target_document_id"] = target_document_id
+        result = self.bridge.call("activate", args)
+        if target_document_id and (result.get("active_document") or {}).get("document_id") != target_document_id:
+            raise BridgeOpError("wrong_document", "The linked target document changed")
+        return result
+
+    def export(self, kind: str, *, expected_document_id: str | None = None,
+               target_document_id: str | None = None) -> bytes:
+        args = _document_args(kind, expected_document_id)
+        if target_document_id:
+            args["target_document_id"] = target_document_id
+        res = self.bridge.call("export", args, timeout=120)
         path = res["path"]
         try:
             with open(path, "rb") as f:
@@ -66,40 +109,48 @@ class Session:
             with contextlib.suppress(OSError):
                 os.remove(path)
 
-    def snapshot(self, board: bool = True, schematic: bool = True) -> Snapshot:
-        snap = Snapshot()
-        if board:
+    def snapshot(self, board: bool = True, schematic: bool = True, *,
+                 expected_document_id: str | None = None, editor: str | None = None,
+                 target_document_id: str | None = None) -> Snapshot:
+        snap = Snapshot(document_id=expected_document_id, editor=editor, target_document_id=target_document_id)
+        for kind, include, field in (("board", board, "board_xml"), ("schematic", schematic, "sch_xml")):
+            if not include:
+                continue
             try:
-                snap.board_xml = self.export("board")
+                setattr(snap, field, self.export(kind, expected_document_id=expected_document_id,
+                                                 target_document_id=target_document_id if kind == editor else None))
             except BridgeOpError as ex:
                 if ex.code != "not_linked":
                     raise
-        if schematic:
-            try:
-                snap.sch_xml = self.export("schematic")
-            except BridgeOpError as ex:
-                if ex.code != "not_linked":
-                    raise
+        if expected_document_id:
+            self.require_active(expected_document_id)
         return snap
+
+    def edit_snapshot(self, board: bool = True, schematic: bool = True, *,
+                      expected_document_id: str | None = None, editor: str | None = None) -> Snapshot:
+        editor = editor or ("schematic" if schematic else "board")
+        source, target = self.edit_target(editor, expected_document_id)
+        return self.snapshot(board, schematic, expected_document_id=source["document_id"],
+                             editor=editor, target_document_id=target["document_id"])
 
     def active_design(self) -> str | None:
         return ((self.context() or {}).get("active_document") or {}).get("name")
 
-    def require_design(self, design: str | None) -> str | None:
+    def require_design(self, design: str | None, *, document: dict | None = None) -> str | None:
         """Fusion's active design name; WriteFailed if `design` is given and is not it.
         Another session (or the person) can switch Fusion to another design between calls,
         and part names like R1 exist on most boards, so a write must name its target."""
-        name = self.active_design()
+        name = self.active_design() if document is None else document.get("name")
         if design and (name or "").strip().casefold() != design.strip().casefold():
             raise WriteFailed(f"Fusion's active design is {name!r}, not {design!r}: nothing was written. "
                               "Switch Fusion back to that design (or check which design you meant) and run "
                               "the call again.")
         return name
 
-    def errors(self, kind: str) -> dict:
-        return self.bridge.call("errors", {"kind": kind})
+    def errors(self, kind: str, *, expected_document_id: str | None = None) -> dict:
+        return self.bridge.call("errors", _document_args(kind, expected_document_id))
 
-    def drc_errors(self, restore_editor: bool = True) -> list[dict]:
+    def drc_errors(self, restore_editor: bool = True, *, expected_document_id: str | None = None) -> list[dict]:
         """Run Fusion's DRC on the board and return its errors (DRC is never grouped into an undo
         step; its window is not a question, so dialogs are not treated as failures). DRC needs the
         board editor: with restore_editor, the schematic editor is brought back if it was active.
@@ -107,8 +158,10 @@ class Session:
         lock = getattr(self.bridge, "lock", None)
         with (lock.hold("drc") if lock else contextlib.nullcontext()):
             prev = (self.context() or {}).get("active_editor") if restore_editor else None
-            self.run("DRC;", "board", check_dialogs=False)
-            errs = self.errors("board").get("errors", [])
+            self.run("DRC;", "board", check_dialogs=False, expected_document_id=expected_document_id)
+            errs = self.errors("board", expected_document_id=expected_document_id).get("errors", [])
+            if expected_document_id:
+                self.require_active(expected_document_id)
             if prev == "schematic":
                 with contextlib.suppress(BridgeOpError):
                     self.activate(prev)
@@ -129,11 +182,12 @@ class Session:
 
     def run(self, commands: str, editor: str, answers: list[tuple[str, str]] | None = None,
             forms: list[dict] | None = None, timeout: float = 60.0, check_dialogs: bool = True,
-            expected_document_id: str | None = None, *, pin_document: bool = False) -> dict:
+            expected_document_id: str | None = None) -> dict:
         commands = self.with_grid(commands)
-        activation = self.activate(editor)
-        if pin_document and not expected_document_id:
-            expected_document_id = ((activation or {}).get("active_document") or {}).get("document_id")
+        if expected_document_id:
+            self.require_active(expected_document_id)
+        else:
+            self.activate(editor)
         args = {"commands": commands, "editor": editor}
         if expected_document_id:
             args["expected_document_id"] = expected_document_id
@@ -147,8 +201,6 @@ class Session:
             raise WriteFailed("Fusion asked something this call did not expect and it got the safe answer: "
                               + "; ".join(describe(d) for d in unexpected)
                               + f". Check the design; commands sent: {commands}")
-        if pin_document and expected_document_id:
-            res = dict(res or {}, document_id=expected_document_id)
         return res
 
     def run_script(self, script: str, editor: str) -> dict:
@@ -164,12 +216,13 @@ class Session:
                        answers: list[tuple[str, str]] | None = None,
                        forms: list[dict] | None = None, timeout: float = 60.0,
                        design: str | None = None, expected_board_sha256: str | None = None,
-                       expected_document_id: str | None = None) -> tuple[Snapshot, str]:
+                       expected_document_id: str | None = None,
+                       expected_target_document_id: str | None = None) -> tuple[Snapshot, str]:
         """Run `commands` in `editor` (the add-in groups them into ONE undo
         step), then check verify(before, after). Returns (after, detail).
 
-        design: refuse unless this is Fusion's active design, checked after the
-        "before" export and immediately before anything is sent.
+        The source and its target editor are pinned before the before snapshot.
+        If provided, design must match the source document's name.
         On failure the change is undone, but only if the design actually
         changed: an UNDO after a no-op would revert the previous tool call.
         Dialogs Fusion raised (and how they were answered) are included in
@@ -180,73 +233,84 @@ class Session:
         try:
             with (lock.hold("write") if lock else contextlib.nullcontext()):
                 return self._verified_write(editor, commands, verify, board, schematic, answers, forms,
-                                            timeout, design, expected_board_sha256, expected_document_id)
+                                            timeout, design, expected_board_sha256, expected_document_id,
+                                            expected_target_document_id)
         except FusionBusy as ex:
             raise WriteFailed(f"{ex} Nothing was written.") from None
 
     def _verified_write(self, editor, commands, verify, board, schematic, answers, forms, timeout, design,
-                        expected_board_sha256=None, expected_document_id=None):
-        before = self.snapshot(board, schematic)
-        target_id = None
-        if expected_document_id:
-            active = self.context().get('active_document') or {}
-            if active.get('document_id') != expected_document_id:
-                raise WriteFailed('The planned document changed; nothing was written')
-            target_id = expected_document_id if active.get('kind') == editor else None
+                        expected_board_sha256=None, expected_document_id=None, expected_target_document_id=None):
+        source, target = self.edit_target(editor, expected_document_id)
+        source_id, target_id = source["document_id"], target["document_id"]
+        if expected_target_document_id and target_id != expected_target_document_id:
+            raise WriteFailed("The planned target document changed. Nothing was written.")
+        if design and (source.get("name") or "").strip().casefold() != design.strip().casefold():
+            raise WriteFailed(f"Fusion's active design is {source.get('name')!r}, not {design!r}: nothing was written.")
+        before = self.snapshot(board, schematic, expected_document_id=source_id,
+                               editor=editor, target_document_id=target_id)
         if expected_board_sha256 and hashlib.sha256(before.board_xml or b'').hexdigest() != expected_board_sha256:
             raise WriteFailed('The planned board changed; re-plan before writing')
         from . import design_requirements as DR
-        constraints = DR.bound(self) if editor == 'board' and before.board_xml is not None else None
-        constrained_document = (self.context().get('active_document') or {}).get('document_id') if constraints else None
-        requirements_before = DR.report(self, D.read_xml(before.board_xml), constraints) if constraints else None
-        if design:
-            self.require_design(design)
+        constraints = DR.bound(self, document=target) if editor == 'board' and before.board_xml is not None else None
+        requirements_before = (DR.report(self, D.read_xml(before.board_xml), constraints, document=target,
+                                         expected_document_id=source_id) if constraints else None)
+        if source_id != target_id:
+            self.activate(editor, expected_document_id=source_id, target_document_id=target_id)
         # DRC before and after (bridge.drc_after_writes): the reply says what the write broke. Only
         # for board-editor writes: DRC runs in the board editor, so a schematic write would end in it
         drc_before, drc_note = None, ""
         if (editor == "board" and board and before.board_xml is not None
                 and getattr(self.bridge, "drc_after_writes", False)):
-            h = hash(before.board_xml)
+            h = (target_id, hash(before.board_xml))
             try:
                 if self._drc_cache and self._drc_cache[0] == h:
                     drc_before = self._drc_cache[1]
                 else:
-                    drc_before = self.drc_errors(restore_editor=False)
+                    drc_before = self.drc_errors(restore_editor=False, expected_document_id=target_id)
                     self._drc_cache = (h, drc_before)
             except BridgeUnavailable as ex:                 # Fusion busy or gone: do not send the write
                 raise BridgeUnavailable(f"{ex} (while running DRC before the write; nothing was written)") from None
-            except Exception as ex:                         # a DRC problem of its own never blocks a write
+            except Exception as ex:                         # optional DRC, but the document must still match
+                self.require_active(target_id)
                 drc_note = f"; DRC not run ({ex})"
-            if design:
-                self.require_design(design)                   # DRC took a moment: check again
         pre, commands, post = split_settings(commands)
         if pre:                                   # editor settings (e.g. SET WIRE_BEND) cannot be grouped:
-            self.run(pre, editor, timeout=30)     # sent on their own, so the write stays ONE undo step
+            self.run(pre, editor, timeout=30, expected_document_id=target_id)
+        uncertain = f"Check the original {editor} {target.get('name')!r} ({target_id}) before retrying"
         try:
-            # verified_write reports and undoes on unexpected dialogs itself
             res = self.run(commands, editor, answers=answers, forms=forms, timeout=timeout,
-                           check_dialogs=False, expected_document_id=target_id, pin_document=True) or {}
-            target_id = res.get("document_id", target_id)
-        finally:
+                           check_dialogs=False, expected_document_id=target_id) or {}
+        except (BridgeUnavailable, BridgeOpError) as ex:
+            if isinstance(ex, BridgeOpError) and ex.code in ("wrong_document", "wrong_editor", "bad_args", "needs_addin"):
+                raise
+            raise WriteUncertain(f"{ex}. {uncertain}.") from None
+        try:
             if post:
-                self.run(post, editor, timeout=30)
+                self.run(post, editor, timeout=30, expected_document_id=target_id)
+            after = self.snapshot(board, schematic, expected_document_id=target_id,
+                                  editor=editor, target_document_id=target_id)
+        except (BridgeUnavailable, BridgeOpError, OSError) as ex:
+            raise WriteUncertain(f"Could not verify the write: {ex}. {uncertain}.") from None
         shown = list(res.get("dialogs", []))
         messages = list(res.get("messages", []))
-        after = self.snapshot(board, schematic)
-        if (target_id or constraints) and (self.context().get('active_document') or {}).get('document_id') != (target_id or constrained_document):
-            raise WriteFailed('Active document changed during constrained write; inspect original PCB. No UNDO sent to another document.')
-        ok, detail = verify(before, after)
+        try:
+            ok, detail = verify(before, after)
+        except (BridgeUnavailable, BridgeOpError) as ex:
+            raise WriteUncertain(f"Could not verify the write: {ex}. {uncertain}.") from None
         if editor == 'board' and after.board_xml is not None:
             from fusion_offline import requirements as requirements_checks
             try:
-                fresh_constraints = DR.bound(self)
+                fresh_constraints = DR.bound(self, document=target)
                 if constraints:
                     if not fresh_constraints or fresh_constraints[0] != constraints[0]:
                         raise ValueError('Requirements binding changed during write')
-                self.last_requirements = DR.report(self, D.read_xml(after.board_xml), fresh_constraints)
+                self.last_requirements = DR.report(self, D.read_xml(after.board_xml), fresh_constraints,
+                                                   document=target, expected_document_id=target_id)
                 bad = requirements_checks.regressions(requirements_before, self.last_requirements) if requirements_before else []
                 if bad:
                     ok, detail = False, 'Datasheet requirement regression: ' + ', '.join(bad)
+            except (BridgeUnavailable, BridgeOpError) as ex:
+                raise WriteUncertain(f"Could not verify requirements: {ex}. {uncertain}.") from None
             except (ValueError, OSError, KeyError) as ex:
                 ok, detail = False, 'Datasheet requirements could not be verified: ' + str(ex)
         unexpected = [d for d in shown if not d.get("expected")]
@@ -256,7 +320,7 @@ class Session:
         after_drc = None
         if ok and not unexpected and drc_before is not None:
             try:
-                errs = self.drc_errors(restore_editor=False)
+                errs = self.drc_errors(restore_editor=False, expected_document_id=target_id)
                 # an existing error without a signature moves with the part it is on: pair those up
                 # (same type, layer) instead of counting them as new
                 d = DRC.diff(drc_before, errs, pair_moved=True)
@@ -265,35 +329,49 @@ class Session:
                 drc_note = "; " + DRC.line(d)
                 if d["new_copper"] and getattr(self.bridge, "undo_on_new_drc", False):
                     ok, detail = False, f"{detail}; the write added {d['new_copper']} copper DRC error(s) ({DRC.line(d)})"
+            except BridgeOpError as ex:
+                if ex.code == "wrong_document":
+                    raise WriteUncertain(f"{ex}. {uncertain}.") from None
+                drc_note = f"; DRC not run after the write ({ex})"
             except Exception as ex:
                 drc_note = f"; DRC not run after the write ({ex})"
         if ok and not unexpected:
+            try:
+                self.require_active(target_id)
+            except (BridgeOpError, BridgeUnavailable) as ex:
+                raise WriteUncertain(f"{ex}. {uncertain}.") from None
             if after_drc is not None and after.board_xml is not None:
-                self._drc_cache = (hash(after.board_xml), after_drc)
+                self._drc_cache = ((target_id, hash(after.board_xml)), after_drc)
             elif after.board_xml != before.board_xml:
                 self._drc_cache = None
             return after, detail + drc_note + note
         changed = after.board_xml != before.board_xml or after.sch_xml != before.sch_xml
         if changed:
-            rollback_blocked = 'Active document changed before rollback. Inspect the original design.'
-            if (target_id or constraints) and (self.context().get('active_document') or {}).get('document_id') != (target_id or constrained_document):
-                raise WriteFailed(rollback_blocked)
             try:
                 self.undo(editor, expected_document_id=target_id)
+                restored = self.snapshot(board, schematic, expected_document_id=target_id,
+                                         editor=editor, target_document_id=target_id)
             except BridgeOpError as ex:
-                if ex.code != 'wrong_document':
-                    raise
-                raise WriteFailed(rollback_blocked) from None
-            restored = self.snapshot(board, schematic)
+                detail = "Active document changed before rollback" if ex.code == "wrong_document" else str(ex)
+                raise WriteUncertain(f"{detail}. {uncertain}.") from None
+            except (BridgeUnavailable, OSError) as ex:
+                raise WriteUncertain(f"Could not verify rollback: {ex}. {uncertain}.") from None
             clean = restored.board_xml == before.board_xml and restored.sch_xml == before.sch_xml
-            if restored.board_xml != before.board_xml:
-                self._drc_cache = None          # the board is not as it was: its DRC must run again
-            how = "The change was undone" + ("" if clean else
-                  " (warning: the design does not exactly match its state before this call; check it)")
+            if not clean:
+                self._drc_cache = None
+                raise WriteUncertain(f"The design differs after rollback. {uncertain}.")
+            how = "The change was undone"
         else:
             how = "Nothing was changed"         # the board is unchanged, so its cached DRC still holds
         reason = detail if not ok else "an unexpected dialog appeared"
         raise WriteFailed(f"{reason}{note}. {how}. Commands sent: {commands}")
+
+
+def _document_args(kind: str, document_id: str | None) -> dict:
+    args = {"kind": kind}
+    if document_id:
+        args["expected_document_id"] = document_id
+    return args
 
 
 def split_settings(commands: str) -> tuple[str, str, str]:

@@ -14,7 +14,11 @@ from fusion_mcp.addin.FusionElectronicsMCP.management import EventLog
 
 LIB = '<libraries><library name="L"><devicesets><deviceset name="D"><devices><device name="" package="P"><connects><connect gate="G" pin="1" pad="1 2"/></connects></device></devices></deviceset></devicesets></library></libraries>'
 SCH = '<eagle><drawing><schematic>' + LIB + '<parts><part name="U1" library="L" deviceset="D" device=""/></parts><sheets><sheet><nets><net name="GND"><segment><pinref part="U1" gate="G" pin="1"/></segment></net></nets></sheet></sheets></schematic></drawing></eagle>'
-BRD = '<eagle><drawing><board><elements><element name="U1"/></elements><signals><signal name="GND"><contactref element="U1" pad="1"/><contactref element="U1" pad="2"/></signal></signals></board></drawing></eagle>'
+BOARD_LIB = '<library name="L"><packages><package name="P"><pad name="1"/><smd name="2"/><pad name="NC"/></package></packages></library>'
+BRD = ('<eagle><drawing><board><libraries>' + BOARD_LIB + BOARD_LIB.replace('name="L"', 'name="Other"')
+       + '</libraries><elements><element name="U1" library="L" package="p"/></elements><signals>'
+       '<signal name="GND"><contactref element="U1" pad="1"/><contactref element="U1" pad="2"/></signal>'
+       '</signals></board></drawing></eagle>')
 
 
 class DataFiles:
@@ -67,6 +71,41 @@ class PairImportTest(unittest.TestCase):
         self.addCleanup(self.timer_patch.stop)
 
     def start(self): return self.a.op_start_eagle_pair_import(self.args)
+
+    def test_contact_must_resolve_once_in_its_own_footprint(self):
+        from fusion_mcp.addin.FusionElectronicsMCP import eagle_import
+
+        for replacement in ('', '<smd name="2"/><pad name="2"/>'):
+            with self.subTest(replacement=replacement):
+                self.brd.write_text(BRD.replace('<smd name="2"/>', replacement, 1))
+                self.args['board_sha256'] = hashlib.sha256(self.brd.read_bytes()).hexdigest()
+                with self.assertRaisesRegex(ValueError, r'U1\.2'):
+                    self.start()
+                with self.assertRaisesRegex(ValueError, r'U1\.2'):
+                    eagle_import.readback(self.sch, self.brd)
+                self.assertEqual(list(Path(self.a.WORK_DIR).glob('eagle-pair-*')), [])
+                self.assertEqual(self.starts, [])
+
+    def test_new_import_requires_updated_verifier_existing_ticket_can_finish(self):
+        from fusion_mcp.bridge import Bridge, BridgeOpError
+
+        bridge = Bridge(watch_dialogs=False, keep_focus=False)
+        info = dict(addin_version='0.14.25', protocol=1, token='test', port=1)
+        with patch.object(bridge, 'transport', return_value='addin'), patch.object(bridge, '_info', return_value=info), \
+                patch('fusion_mcp.bridge.socket.create_connection') as connect:
+            connect.return_value.__enter__.return_value.recv.return_value = b'{"ok":true,"result":{}}\n'
+            with self.assertRaisesRegex(BridgeOpError, '0.14.26'):
+                bridge._call('start_eagle_pair_import', self.args)
+            connect.assert_not_called()
+            for op in ('eagle_pair_import_status', 'finish_eagle_pair_import'):
+                self.assertEqual(bridge._call(op, {'request_id': self.args['request_id']}), {})
+
+    def test_unused_package_names_do_not_change_an_element_contact(self):
+        from fusion_mcp.addin.FusionElectronicsMCP import eagle_import
+
+        other = BOARD_LIB.replace('name="L"', 'name="Other"')
+        self.brd.write_text(BRD.replace(other, other.replace('</packages>', '<package name="p"/></packages>')))
+        self.assertEqual(len(eagle_import.readback(self.sch, self.brd)['contacts']), 2)
 
     def test_sources_are_pinned_and_staged_without_modification(self):
         result = self.start()

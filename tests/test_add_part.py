@@ -11,6 +11,11 @@ from fusion_mcp.session import Snapshot, WriteFailed
 from mcp.server.mcpserver.exceptions import ToolError
 
 
+def schematic_target(editor, expected_document_id=None):
+    document = {"name": "fixture", "kind": editor, "document_id": editor}
+    return document, document
+
+
 class AddPartTest(unittest.TestCase):
     def setUp(self):
         fixtures = Path(__file__).parent / 'fixtures'
@@ -37,7 +42,8 @@ class AddPartTest(unittest.TestCase):
             ok, detail = verify(self.before, after)
             if not ok: raise WriteFailed(detail)
             return after, detail
-        session = SimpleNamespace(snapshot=lambda *a, **kw: self.before, verified_write=write)
+        session = SimpleNamespace(edit_target=schematic_target, edit_snapshot=lambda *a, **kw: self.before,
+                                  verified_write=write)
         with patch.object(S, 'session', session), patch.object(S, 'get_part', return_value={}):
             return S.add_part('RES_0402_10K', 'TESTLIB', 'R9', 0, 0)
 
@@ -116,7 +122,8 @@ class AddPartTest(unittest.TestCase):
             recorded.append(result)
             return result
 
-        session = SimpleNamespace(snapshot=lambda *a, **kw: snapshots[-1] if snapshots else self.before,
+        session = SimpleNamespace(edit_target=schematic_target,
+                                  edit_snapshot=lambda *a, **kw: snapshots[-1] if snapshots else self.before,
                                   verified_write=write)
         with patch.object(S, 'session', session), patch.object(S, 'get_part', return_value={}), patch.object(P, 'place_existing', capture):
             result = S.add_part('RES_0402_10K', 'TESTLIB', 'R9', 0, 0, board_x_mm=5, board_y_mm=5)
@@ -169,7 +176,7 @@ class AddPartTest(unittest.TestCase):
             self.assertTrue(ok, detail)
             return after, detail
 
-        session = SimpleNamespace(snapshot=snapshot, verified_write=write)
+        session = SimpleNamespace(edit_target=schematic_target, edit_snapshot=snapshot, verified_write=write)
         row = dict(device='RES_0402_10K', library_name='TESTLIB', board_x_mm=5, board_y_mm=5)
         with patch.object(S, 'session', session), patch.object(S, 'get_part', side_effect=lambda ref: {'ref': ref}):
             result = S.add_parts([row, dict(row, ref='R2')])

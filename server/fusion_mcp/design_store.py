@@ -14,6 +14,7 @@ import contextlib
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import tempfile
 
@@ -50,9 +51,7 @@ def load(design: str, folder: str | None = None, project: str | None = None) -> 
     p = _path(design, folder, project)
     for c in ([p] if (folder or project) else [p, _legacy_path(design)]):
         try:
-            with open(c, encoding="utf-8") as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {}
+            return _read(c)
         except FileNotFoundError:
             continue
         except (OSError, ValueError) as ex:
@@ -61,6 +60,12 @@ def load(design: str, folder: str | None = None, project: str | None = None) -> 
                                  "delete that file") from None
             continue                         # a legacy file that is unreadable (or a reserved name): ignore it
     return {}
+
+
+def _read(filename) -> dict:
+    with open(filename, encoding="utf-8") as stream:
+        data = json.load(stream)
+    return data if isinstance(data, dict) else {}
 
 
 def save(design: str, data: dict, folder: str | None = None, project: str | None = None) -> str:
@@ -101,3 +106,117 @@ def update(design: str, change, folder: str | None = None, project: str | None =
         data = load(design, folder, project)
         change(data)
         return data, save(design, data, folder, project)
+
+
+_ROUTING_FIELDS = ("length_groups", "net_currents")
+
+
+def _routing_fields(record):
+    return {field: record[field] for field in _ROUTING_FIELDS if field in record}
+
+
+def _routing_record(document, change=None):
+    from .design_requirements import identity
+
+    key = identity(document)
+    if not key or document.get("kind") != "board":
+        raise StoreError("Routing settings need an identified PCB document")
+    data = load(key) if os.path.isfile(path(key)) else {}
+    fields = _routing_fields(data)
+    if document.get("recorded"):
+        if change is not None:
+            raise StoreError("Open the identified PCB to change its routing settings")
+        return fields, path(key)
+    session_id = document.get("document_id")
+    source = {}
+    if session_id and session_id != key and os.path.isfile(path(session_id)):
+        previous = load(session_id)
+        owner = previous.get("routing_document", {})
+        if owner.get("document_id") == session_id and not owner.get("data_file_id"):
+            source = previous
+    if source and data.get("routing_migrated_from") != session_id:
+        for field, entries in _routing_fields(source).items():
+            fields[field] = {**entries, **fields.get(field, {})}
+        data["routing_migrated_from"] = session_id
+    if change is not None:
+        change(fields)
+    stored = data.get("routing_document", {})
+    owner = {k: document[k] for k in ("kind", "name", "data_file_id", "document_id", "project_id")
+             if document.get(k)}
+    names = set(data.get("routing_previous_names", []))
+    if stored.get("name") and stored["name"] != owner.get("name"):
+        names.add(stored["name"])
+    if change is not None or source or (stored and stored != owner):
+        data["routing_document"] = owner
+        if names:
+            data["routing_previous_names"] = sorted(names)
+        for field in _ROUTING_FIELDS:
+            data.pop(field, None)
+        data.update(fields)
+        save(key, data)
+    if source:
+        # Commit the destination first. Its migration marker prevents a retry after
+        # interrupted cleanup from restoring an entry the user has since deleted.
+        for field in (*_ROUTING_FIELDS, "routing_document", "routing_previous_names"):
+            source.pop(field, None)
+        save(session_id, source)
+    return fields, path(key)
+
+
+def routing_settings(document: dict) -> dict:
+    """Read board-bound routing settings and finish a first-save handoff when needed."""
+    with locked():
+        return _routing_record(document)[0]
+
+
+def update_routing_settings(document: dict, change) -> tuple[dict, str]:
+    """Apply an in-place change to the board's routing settings under the shared lock."""
+    with locked():
+        return _routing_record(document, change)
+
+
+def routing_documents() -> list[dict]:
+    """List saved boards identifiable from their persisted routing metadata."""
+    result = []
+    with locked():
+        for filename in sorted(Path(data_dir("designs")).glob("d_*.json")):
+            try:
+                record = _read(filename)
+            except (OSError, ValueError):
+                continue
+            owner = record.get("routing_document")
+            if not isinstance(owner, dict) or not owner.get("data_file_id") or not owner.get("name"):
+                continue
+            if filename != Path(path(owner["data_file_id"])):
+                continue
+            for name in sorted({owner["name"], *record.get("routing_previous_names", [])}):
+                result.append({**owner, "name": name, "recorded": True})
+    return result
+
+
+def legacy_routing_settings(name: str) -> list[tuple[dict, str]]:
+    """Locate historical name-only settings for explicit inspection and recovery."""
+    records = []
+    with locked():
+        for filename in (path(name), _legacy_path(name)):
+            try:
+                record = _read(filename)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError) as error:
+                raise StoreError(f"Could not read routing settings at {filename}: {error}") from None
+            if "routing_document" not in record:
+                fields = _routing_fields(record)
+                if any(fields.values()):
+                    records.append((fields, filename))
+        for filename in sorted(Path(data_dir("designs")).glob("d_session*.json")):
+            try:
+                record = _read(filename)
+            except (OSError, ValueError):
+                continue
+            owner = record.get("routing_document") or {}
+            document_id = owner.get("document_id")
+            if (document_id and not owner.get("data_file_id") and filename == Path(path(document_id))
+                    and name in {owner.get("name"), *record.get("routing_previous_names", [])}):
+                records.append((_routing_fields(record), str(filename)))
+    return records

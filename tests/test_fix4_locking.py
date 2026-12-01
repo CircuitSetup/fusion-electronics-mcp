@@ -201,8 +201,9 @@ class MultiCallToolsTest(unittest.TestCase):
                 return super().call(op, args, **kwargs)
 
         fake = WrongEditor(parts_root())
+        fake.editor = "schematic"
         with mock.patch.object(S, "session", Session(fake)):
-            with self.assertRaises(WriteFailed):
+            with self.assertRaisesRegex(BridgeOpError, "target document changed"):
                 S._move_parts([{"ref": "R1", "x_mm": 8}], False)
         self.assertEqual(fake.modes, [])
         self.assertEqual(fake.ran, [])

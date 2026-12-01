@@ -142,6 +142,16 @@ class Bridge:
                                 "are cancelled). Install it with `fusion-electronics-mcp install-addin` and run it "
                                 "from Utilities > Add-Ins.")
         info = self._info()
+        guarded = ((op == "context" and (args or {}).get("target_editor"))
+                   or (op in {"activate", "export", "errors", "layers", "violation_mode", "design_rules", "save"}
+                       and (args or {}).get("expected_document_id")))
+        if mode == "addin" and guarded:
+            try:
+                version = tuple(int(part) for part in info.get("addin_version", "").split("."))
+            except ValueError:
+                version = ()
+            if version < (0, 14, 26):
+                raise BridgeOpError("needs_addin", "Document-bound CAD operations require add-in 0.14.26+; install and reload it first")
         if op == "native_board_command":
             try:
                 version = tuple(int(part) for part in info.get("addin_version", "").split("."))
@@ -156,7 +166,8 @@ class Bridge:
                 version = tuple(int(part) for part in info.get('addin_version','').split('.'))
             except ValueError:
                 version = ()
-            required = (0,14,21) if op == 'eagle_pair_import_status' else (0,14,23)
+            required = {"eagle_pair_import_status": (0, 14, 21),
+                        "start_eagle_pair_import": (0, 14, 26)}.get(op, (0, 14, 23))
             patched_finish = False
             if (version == (0,14,22) and op == 'finish_eagle_pair_import'
                     and re.fullmatch('[a-f0-9]{32}', (args or {}).get('request_id', ''))):
@@ -168,7 +179,8 @@ class Bridge:
                     and re.fullmatch('[a-f0-9]{64}', ticket['completion_patch_sha256']) is not None
                     and self._info() == info)
             if version < required and not patched_finish:
-                raise BridgeOpError('needs_addin', 'Guarded paired-EAGLE import writes require add-in 0.14.23+; cached status requires 0.14.21+')
+                minimum = ".".join(map(str, required))
+                raise BridgeOpError('needs_addin', f"'{op}' requires add-in {minimum}+; install and reload it first")
         if mode == 'addin' and op in ('new_library', 'list_designs'):
             try:
                 version = tuple(int(part) for part in info.get('addin_version', '').split('.'))

@@ -164,6 +164,24 @@ class LifecycleTest(unittest.TestCase):
         self.assertTrue(board.isActive)
         self.assertFalse(unrelated.isActive)
 
+    def test_guarded_activate_and_reads_refuse_another_family(self):
+        first, second = family(), family()
+        self.addin._docs = lambda: [*first, *second]
+        self.addin._app = types.SimpleNamespace(activeDocument=second[1])
+        source_id = self.addin._document_id(first[1])
+        target_id = self.addin._document_id(first[2])
+        guards = (
+            (self.addin.op_activate, {"kind": "board", "target_document_id": target_id}),
+            (self.addin.op_export, {"kind": "board"}),
+            (self.addin.op_errors, {"kind": "board"}),
+            (self.addin.op_design_rules, {"target_document_id": target_id}),
+        )
+        for operation, args in guards:
+            with self.subTest(operation=operation.__name__), self.assertRaises(self.addin.BridgeError) as cm:
+                operation(dict(args, expected_document_id=source_id))
+            self.assertEqual(cm.exception.code, "wrong_document")
+        self.assertFalse(second[2].isActive)
+
     def test_activate_resolves_generic_fusion_wrappers_without_parent_document(self):
         design, schematic, board = family()
         products = {"schematic": schematic.schematic, "board": board.board}

@@ -92,10 +92,9 @@ class FakeSchematic:
         self.dir = tempfile.mkdtemp()
 
     def call(self, op, args=None, timeout=60, **kw):
-        if op in ("activate",):
-            return {}
-        if op == "context":
-            return {"active_document": {"name": "PoE Magnetics Test Board", "kind": "schematic"}}
+        if op in ("activate", "context"):
+            return {"active_document": {"name": "PoE Magnetics Test Board", "kind": "schematic",
+                                        "document_id": "fixture-schematic"}}
         if op == "export":
             path = os.path.join(self.dir, f"s{len(self.ran)}.sch")
             with open(path, "wb") as f:

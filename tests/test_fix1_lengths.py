@@ -133,7 +133,7 @@ class EvaluateAddTest(unittest.TestCase):
 class RoutePairGroupTest(unittest.TestCase):
     def run_route(self, root, group, members, *a, **kw):
         d = tempfile.mkdtemp()
-        with mock.patch.object(design_store, "path", lambda n: os.path.join(d, n + ".json")), \
+        with mock.patch.object(design_store, "data_dir", lambda *parts: os.path.join(d, *parts)), \
                 mock.patch.object(S, "session", Session(FakeFusion(root))), \
                 mock.patch.object(S, "_v2_rules", lambda: (None, "none")):
             S.set_length_group("G", members, 0.1, 0.1, **group)
@@ -176,7 +176,7 @@ class TolerancePresetTest(unittest.TestCase):
 
     def test_preset_ddr4(self):
         d = tempfile.mkdtemp()
-        with mock.patch.object(design_store, "path", lambda n: os.path.join(d, n + ".json")), \
+        with mock.patch.object(design_store, "data_dir", lambda *parts: os.path.join(d, *parts)), \
                 mock.patch.object(S, "session", Session(FakeFusion(mdi()))):
             res = S.set_length_group("D", [["TP0_P", "TP0_N"]], preset="DDR4")
         self.assertEqual(res["preset"]["interface"], "DDR4")

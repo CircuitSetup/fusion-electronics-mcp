@@ -157,6 +157,35 @@ class CandidateImportTest(unittest.TestCase):
         self.assertIn("R1.MPN", result["error"])
         self.assertEqual(self.calls, [])
 
+    def test_contract_eight_report_is_readable_and_import_rechecks_saved_copper(self):
+        from fusion_offline.compiler.manifest import _identity, load_candidate_manifest
+
+        manifest = self.candidate.data
+        historical_id = _identity(manifest["inputs"], None, contract_version=8)
+        self.assertNotEqual(manifest["candidate_id"], historical_id)
+        manifest["candidate_id"] = historical_id
+        root = ET.fromstring(self.candidate.read_artifact("board"))
+        net = root.find(".//signal[@name='VCC']")
+        for x1, y1, x2, y2 in ((4, 10, 4, 14), (4, 14, 14.29, 20.32)):
+            ET.SubElement(net, "wire", x1=str(x1), y1=str(y1), x2=str(x2), y2=str(y2), layer="1", width="0.3")
+        short = ET.tostring(root)
+        net.remove(net.findall("wire")[1])
+        net.find("wire").attrib.update(x2="14.29", y2="20.32")
+        for board, status in ((short, "failed"), (ET.tostring(root), "pending")):
+            record = manifest["artifacts"]["board"]
+            (self.candidate.path.parent / record["path"]).write_bytes(board)
+            record["sha256"] = sha256(board).hexdigest()
+            raw = canonical_json_bytes(manifest)
+            self.candidate.path.write_bytes(raw)
+            pin = sha256(raw).hexdigest()
+            published = load_candidate_manifest(self.candidate.path, pin)
+            self.assertEqual(json.loads(published.read_artifact("report"))["status"], "pass")
+            result = self.import_(expected_manifest_sha256=pin)
+            self.assertEqual(result["status"], status, result)
+            if status == "failed":
+                self.assertIn("J1.2", result["error"])
+                self.assertFalse(self.calls)
+
     def test_import_uses_existing_pair_reader_before_start(self):
         with patch.object(eagle_import, "read_pair", side_effect=ValueError("signature refused")):
             self.assertEqual(self.import_()["status"], "failed")

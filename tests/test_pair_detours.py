@@ -94,7 +94,7 @@ class GroupTargetTest(unittest.TestCase):
               '<signal name="XN"><wire x1="0" y1="6" x2="22" y2="6" width="0.2" layer="1"/></signal>')
         root = board(extra_signals=xs)
         d = tempfile.mkdtemp()
-        with mock.patch.object(design_store, "path", lambda n: os.path.join(d, n + ".json")), \
+        with mock.patch.object(design_store, "data_dir", lambda *parts: os.path.join(d, *parts)), \
                 mock.patch.object(S, "session", Session(FakeFusion(root))), \
                 mock.patch.object(S, "_v2_rules", lambda: (None, "none")):
             S.set_length_group("G", [["DP", "DN"], ["XP", "XN"]], 0.1, 0.1)

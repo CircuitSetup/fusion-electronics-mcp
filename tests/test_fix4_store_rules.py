@@ -1,7 +1,9 @@
 """Design data files, rule-file plausibility clamps, lengths in rule files, CHANGE CLASS
 commands, the edge-clearance message, the add-in staleness remedy, open_design folders."""
 
+import json
 import os
+from pathlib import Path
 import re
 import tempfile
 import types
@@ -59,6 +61,77 @@ class DesignStoreTest(unittest.TestCase):
         with open(os.path.join(self.dir, "designs", "Old_Board.json"), "w", encoding="utf-8") as f:
             f.write('{"length_groups": {"x": 1}}')
         self.assertEqual(DS.load("Old Board"), {"length_groups": {"x": 1}})
+
+
+class RoutingStoreTest(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.object(DS, "data_dir", lambda *parts: os.path.join(directory, *parts)))
+        self.doc = {"kind": "board", "name": "Controller", "document_id": "session:one"}
+        self.saved = {**self.doc, "data_file_id": "file:board"}
+
+    def test_first_save_merges_proven_values_once_and_preserves_unrelated_data(self):
+        DS.update_routing_settings(self.doc, lambda d: d.update(
+            length_groups={"DDR": 1}, net_currents={"BUS": 0.1, "AUX": 0.3}))
+        DS.update("session:one", lambda d: d.update(unsaved_requirements="keep"))
+        DS.save("file:board", {"net_currents": {"BUS": 2}, "datasheet_requirements": "keep"})
+        self.assertEqual(DS.routing_settings(self.saved), {
+            "length_groups": {"DDR": 1}, "net_currents": {"BUS": 2, "AUX": 0.3}})
+        DS.update_routing_settings(self.saved, lambda d: d["net_currents"].pop("AUX"))
+        self.assertEqual(DS.routing_settings(self.saved)["net_currents"], {"BUS": 2})
+        self.assertEqual(DS.load("session:one"), {"unsaved_requirements": "keep"})
+        self.assertEqual(DS.load("file:board")["datasheet_requirements"], "keep")
+        self.assertNotIn("unsaved_requirements", DS.load("file:board"))
+
+    def test_interrupted_first_save_keeps_the_original_and_can_resume(self):
+        DS.update_routing_settings(self.doc, lambda d: d.update(net_currents={"BUS": 2}))
+        with mock.patch.object(DS.os, "replace", side_effect=OSError("disk busy")):
+            with self.assertRaises(DS.StoreError):
+                DS.routing_settings(self.saved)
+        self.assertEqual(DS.routing_settings(self.doc), {"net_currents": {"BUS": 2}})
+        self.assertEqual(DS.routing_settings(self.saved), {"net_currents": {"BUS": 2}})
+
+    def test_legacy_lookup_names_actual_file_and_never_assigns_a_same_named_board(self):
+        old_path = Path(DS._legacy_path("Controller"))
+        old_path.parent.mkdir(parents=True)
+        legacy = {"net_currents": {"BUS": 10}}
+        old_path.write_text(json.dumps(dict(legacy, unrelated=1)), encoding="utf-8")
+        self.assertEqual(DS.legacy_routing_settings("Controller"), [(legacy, str(old_path))])
+        hashed = DS.save("Controller", {"length_groups": {"MDI": 3}, "unrelated": 2})
+        self.assertEqual(DS.legacy_routing_settings("Controller"),
+                         [({"length_groups": {"MDI": 3}}, hashed), (legacy, str(old_path))])
+        for document in (self.doc, self.saved, {**self.saved, "data_file_id": "file:other"}):
+            self.assertEqual(DS.routing_settings(document), {})
+        self.assertEqual(DS.routing_documents(), [])
+        self.assertTrue(old_path.exists())
+
+    def test_interrupted_source_cleanup_cannot_restore_a_deleted_current(self):
+        DS.update_routing_settings(self.doc, lambda d: d.update(net_currents={"BUS": 2}))
+        actual_replace = os.replace
+
+        def fail_cleanup(src, dst):
+            if dst == DS.path("session:one"):
+                raise OSError("source busy")
+            return actual_replace(src, dst)
+
+        with mock.patch.object(DS.os, "replace", side_effect=fail_cleanup):
+            with self.assertRaises(DS.StoreError):
+                DS.routing_settings(self.saved)
+        reopened = {**self.saved, "document_id": "session:two"}
+        DS.update_routing_settings(reopened, lambda d: d["net_currents"].pop("BUS"))
+        self.assertEqual(DS.routing_settings(self.saved)["net_currents"], {})
+        self.assertNotIn("net_currents", DS.load("session:one"))
+
+    def test_closed_board_name_lookup_retains_identity_across_rename(self):
+        DS.update_routing_settings(self.saved, lambda d: d.update(net_currents={"BUS": 2}))
+        renamed = {**self.saved, "document_id": "session:second", "name": "Controller MK2"}
+        self.assertEqual(DS.routing_settings(renamed)["net_currents"], {"BUS": 2})
+        records = DS.routing_documents()
+        self.assertIn(("Controller MK2", "file:board"), [(d["name"], d["data_file_id"]) for d in records])
+        old = next(d for d in records if d["name"] == "Controller")
+        DS.routing_settings(old)
+        self.assertEqual(DS.load("file:board")["routing_document"]["name"], "Controller MK2")
+        self.assertEqual(DS.legacy_routing_settings("file:board"), [])
 
 
 class _Rec:

@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 
 from .design import _native_via_stitch
 from .eagle import parse_rot, Pad as LibraryPad, UnverifiedGeometry
+from .stitch import _inside_poly, segments_intersect
 
 
 @dataclass
@@ -328,6 +329,30 @@ def _files(path: str) -> list[str]:
     raise ValueError(f"{path} is neither a folder nor a zip file")
 
 
+def _source_outline_size(board: ET.Element) -> tuple[float, float]:
+    points = []
+    for node in board.findall("./plain/*[@layer='20']"):
+        if node.tag == "wire" and not _f(node, "curve"):
+            points.extend((_f(node, f"x{i}"), _f(node, f"y{i}")) for i in (1, 2))
+        elif node.tag == "circle" and (radius := _f(node, "radius")) > 0:
+            x, y = _f(node, "x"), _f(node, "y")
+            points.extend(((x - radius, y - radius), (x + radius, y + radius)))
+        elif node.tag == "rectangle":
+            x1, y1, x2, y2 = (_f(node, name) for name in ("x1", "y1", "x2", "y2"))
+            centre = (x1 + x2) / 2, (y1 + y2) / 2
+            angle, mirror = parse_rot(node.get("rot"))
+            points.extend(_xf(x - centre[0], y - centre[1], *centre, angle, mirror)
+                          for x in (x1, x2) for y in (y1, y2))
+        else:
+            raise UnverifiedGeometry(f"unsupported design outline geometry ({node.tag})")
+    if points and all(math.isfinite(axis) for point in points for axis in point):
+        xs, ys = zip(*points)
+        size = (round(max(xs) - min(xs), 3), round(max(ys) - min(ys), 3))
+        if min(size) > 0:
+            return size
+    raise UnverifiedGeometry("the design has no measurable Dimension outline")
+
+
 def check(path: str, root: ET.Element, copper_layers: int, tol_mm: float = 0.05) -> dict:
     tagged = classify_files(_files(path))
     layers: dict[tuple[str, str], list[str]] = {}
@@ -338,12 +363,11 @@ def check(path: str, root: ET.Element, copper_layers: int, tol_mm: float = 0.05)
     problems: list[str] = []
     info: dict = {}
     board = root.find("./drawing/board")
-    xs, ys = [], []
-    for w in board.iterfind("./plain/wire"):
-        if w.get("layer") == "20":
-            xs += [_f(w, "x1"), _f(w, "x2")]
-            ys += [_f(w, "y1"), _f(w, "y2")]
-    outline = (round(max(xs) - min(xs), 3), round(max(ys) - min(ys), 3)) if xs else None
+    outline, source_problem = None, None
+    try:
+        outline = _source_outline_size(board)
+    except (ValueError, UnverifiedGeometry) as exc:
+        source_problem = str(exc)
     try:
         holes, counts = design_holes(root)
     except UnverifiedGeometry as exc:
@@ -374,11 +398,20 @@ def check(path: str, root: ET.Element, copper_layers: int, tol_mm: float = 0.05)
     if not prof:
         problems.append("no board outline (profile) file")
     else:
-        st = parse_gerber(prof[0])
-        info["outline_mm"], info["design_outline_mm"] = st.size, outline
-        # the outline is stroked, so its bbox can exceed the board by the line width
-        if st.size and outline and (abs(st.size[0] - outline[0]) > 0.3 or abs(st.size[1] - outline[1]) > 0.3):
-            problems.append(f"outline is {st.size} mm, the board is {outline} mm")
+        info["outline_mm"], info["design_outline_mm"] = None, outline
+        try:
+            size = info["outline_mm"] = _profile_size(prof[0])
+        except UnverifiedGeometry as exc:
+            info["status"] = "unverified"
+            problems.append(f"Cannot measure board outline (profile): {exc}")
+        else:
+            if size is None or not min(size):
+                problems.append("board outline (profile) has no drawable geometry spanning both axes")
+            elif source_problem:
+                info["status"] = "unverified"
+                problems.append(f"Cannot compare the CAM profile against the design: {source_problem}")
+            elif any(not design - 0.3 <= cam <= design + 0.3 for cam, design in zip(size, outline)):
+                problems.append(f"outline is {size} mm, the board is {outline} mm")
 
     flashes = {}
     for s in ("top", "bottom"):
@@ -397,7 +430,12 @@ def check(path: str, root: ET.Element, copper_layers: int, tol_mm: float = 0.05)
             files = layers.get((kind, side), [])
             if not files:
                 continue
-            miss = uncovered_pads(files[0], pads)
+            try:
+                miss = uncovered_pads(files[0], pads)
+            except UnverifiedGeometry as exc:
+                info["status"] = "unverified"
+                problems.append(str(exc))
+                continue
             info[f"{kind}_{side}_pads_covered"] = f"{len(pads) - len(miss)} of {len(pads)}"
             if miss:
                 problems.append(f"{len(miss)} {side} SMD pads have no {kind} over them: {miss[:8]}")
@@ -435,46 +473,115 @@ def check(path: str, root: ET.Element, copper_layers: int, tol_mm: float = 0.05)
 # per-pad coverage (paste, mask)
 
 
-def gerber_ops(path: str) -> tuple[list, list, list]:
-    """(flashes [(x, y)], draws [(x1, y1, x2, y2)], regions [[(x, y), ...]]) in mm.
-    Fusion draws rounded pads as strokes and some shapes as regions, so pad
-    coverage cannot be judged from flash counts alone."""
+Point = tuple[float, float]
+_COMMAND_RE = re.compile(r"%[^%]*%|[^*%]+\*")
+_INTERPOLATION_RE = re.compile(r"G(0?[123])(?=[XYIJD]|$)")
+_OP_RE = re.compile(r"(?:X([+-]?\d+))?(?:Y([+-]?\d+))?(I[+-]?\d+)?(J[+-]?\d+)?D(0?[123])")
+
+
+def gerber_ops(path: str) -> tuple[list[Point], list[tuple[Point, Point]], list[list[list[Point]]]]:
+    """Read flash centers, straight draw segments and filled regions in mm.
+
+    Each region contains its closed contours. Each contour is filled independently,
+    with a cut-in path within a contour defining a hole.
+    """
     with open(path, encoding="utf-8", errors="replace") as f:
         text = f.read()
-    m = _FS_RE.search(text)
-    dec = int(m.group("xd")) if m else 4
-    k = (25.4 if "%MOIN*%" in text else 1.0) / 10.0 ** dec
+
+    fmt = _FS_RE.search(text)
+    trailing_omit = fmt is not None and fmt.group("zeros") == "T"
+    unit = 25.4 if "%MOIN*%" in text else 1.0
+
+    def coord(raw, axis):
+        dec = int(fmt.group(axis + "d")) if fmt else 4
+        if trailing_omit:
+            digits = raw.lstrip("+-").ljust(int(fmt.group(axis + "i")) + dec, "0")
+            raw = "-" + digits if raw.startswith("-") else digits
+        return int(raw) * unit / 10 ** dec
+
+    def unsupported(reason):
+        raise UnverifiedGeometry(f"Unverified Gerber geometry in {os.path.basename(path)}: {reason}")
+
+    def finish_contour(contour, region):
+        if not contour:
+            return
+        if (contour[0] != contour[-1] or len(set(contour)) < 3
+                or not math.fsum(a[0] * b[1] - a[1] * b[0] for a, b in zip(contour, contour[1:]))):
+            unsupported("open or degenerate region contour")
+        region.append(contour)
+
     flashes, draws, regions = [], [], []
-    x = y = 0.0
-    in_region, poly = False, []
-    for tok in re.finditer(r"G36\*|G37\*|(?:X(-?\d+))?(?:Y(-?\d+))?(?:I-?\d+)?(?:J-?\d+)?D0?([123])\*", text):
-        s = tok.group(0)
-        if s == "G36*":
-            in_region, poly = True, []
+    position = (0.0, 0.0)
+    region, contour = None, []
+    interpolation = 1
+    for token in _COMMAND_RE.finditer(text):
+        command = token.group().strip()
+        if command.startswith("%"):
+            if command.startswith(("%LPC*", "%IPNEG*")):
+                unsupported("clear or negative polarity")
+            if command.startswith(("%SRX", "%AB", "%AS", "%MI", "%OF", "%SF", "%IR")):
+                unsupported("repeated, blocked or transformed artwork")
+            if command.startswith("%FS") and not _FS_RE.fullmatch(command):
+                unsupported("coordinate format")
             continue
-        if s == "G37*":
-            in_region = False
-            if poly:
-                regions.append(poly)
+        command = command[:-1].strip()
+        if command == "M02":
+            break
+        if command.startswith("G04"):
             continue
-        px, py = x, y
-        if tok.group(1) is not None:
-            x = int(tok.group(1)) * k
-        if tok.group(2) is not None:
-            y = int(tok.group(2)) * k
-        op = tok.group(3)
-        if in_region:
-            if op == "2":
-                if poly:
-                    regions.append(poly)
-                poly = [(x, y)]
+        if command == "G36":
+            if region is not None:
+                unsupported("nested region")
+            region, contour = [], []
+            continue
+        if command == "G37":
+            if region is None or not contour:
+                unsupported("empty or unpaired region")
+            finish_contour(contour, region)
+            regions.append(region)
+            region = None
+            continue
+        mode = _INTERPOLATION_RE.match(command)
+        if mode:
+            interpolation = int(mode.group(1))
+            command = command[mode.end():]
+        op = _OP_RE.fullmatch(command)
+        if not op:
+            if re.search(r"[XYIJD][+-]?\d+", command) and not re.fullmatch(r"(?:G54)?D\d+", command):
+                unsupported(f"coordinate command {command}")
+            continue
+        x, y, i, j, operation = op.groups()
+        operation = int(operation)
+        previous = position
+        position = (coord(x, "x") if x is not None else previous[0],
+                    coord(y, "y") if y is not None else previous[1])
+        if operation == 1 and (interpolation != 1 or i is not None or j is not None):
+            unsupported("curved draw or region contour")
+        if region is not None:
+            if operation == 2:
+                finish_contour(contour, region)
+                contour = [position]
+            elif operation == 1 and contour:
+                contour.append(position)
             else:
-                poly.append((x, y))
-        elif op == "3":
-            flashes.append((x, y))
-        elif op == "1":
-            draws.append((px, py, x, y))
+                unsupported("invalid operation in a region contour")
+        elif operation == 3:
+            flashes.append(position)
+        elif operation == 1:
+            draws.append((previous, position))
+    if region is not None:
+        unsupported("unterminated region")
     return flashes, draws, regions
+
+
+def _profile_size(path: str) -> tuple[float, float] | None:
+    _, draws, regions = gerber_ops(path)
+    points = [point for a, b in draws if a != b for point in (a, b)]
+    points.extend(point for region in regions for contour in region for point in contour)
+    if not points:
+        return None
+    x, y = zip(*points)
+    return round(max(x) - min(x), 3), round(max(y) - min(y), 3)
 
 
 def _seg_hits_box(x1, y1, x2, y2, box) -> bool:
@@ -486,9 +593,8 @@ def _seg_hits_box(x1, y1, x2, y2, box) -> bool:
     return False
 
 
-def smd_pads(root: ET.Element, top: bool = True) -> list[tuple[str, tuple[float, float, float, float]]]:
-    """('REF.PAD', inner box) for every SMD pad on one side: the central 60% of
-    the pad, where paste and a mask opening must be."""
+def smd_pads(root: ET.Element, top: bool = True) -> list[tuple[str, list[Point]]]:
+    """The corners of the central 60% of each SMD pad on one side."""
     board = root.find("./drawing/board")
     pkgs = {(lib.get("name"), pk.get("name")): pk for lib in board.iterfind("./libraries/library")
             for pk in lib.iterfind("./packages/package")}
@@ -505,26 +611,40 @@ def smd_pads(root: ET.Element, top: bool = True) -> list[tuple[str, tuple[float,
                 continue
             cx, cy = _xf(_f(s, "x"), _f(s, "y"), _f(el, "x"), _f(el, "y"), ang, mir)
             prot, _ = parse_rot(s.get("rot"))
-            a = math.radians(ang + prot)
-            hw, hh = _f(s, "dx") * 0.3, _f(s, "dy") * 0.3
-            ex = abs(hw * math.cos(a)) + abs(hh * math.sin(a))
-            ey = abs(hw * math.sin(a)) + abs(hh * math.cos(a))
-            out.append((f"{el.get('name')}.{s.get('name')}", (cx - ex, cy - ey, cx + ex, cy + ey)))
+            dx, dy = _f(s, "dx") * 0.3, _f(s, "dy") * 0.3
+            corners = [_xf(x, y, cx, cy, ang + prot, mir)
+                       for x, y in ((-dx, -dy), (dx, -dy), (dx, dy), (-dx, dy))]
+            out.append((f"{el.get('name')}.{s.get('name')}", corners))
     return out
+
+
+def _contour_hits_pad(contour: list[Point], corners: list[Point]) -> bool:
+    # Even-odd containment cancels the two traversals of a hole's cut-in.
+    if _inside_poly(contour, *corners[0]) or _inside_poly(corners, *contour[0]):
+        return True
+    pad_edges = list(zip(corners, corners[1:] + corners[:1]))
+    return any(segments_intersect(a, b, c, d)
+               for a, b in zip(contour, contour[1:])
+               for c, d in pad_edges)
+
+
+def _bounds(points: list[Point]) -> tuple[float, float, float, float]:
+    xs, ys = zip(*points)
+    return min(xs), min(ys), max(xs), max(ys)
 
 
 def uncovered_pads(path: str, pads) -> list[str]:
     flashes, draws, regions = gerber_ops(path)
+    contours = [(contour, _bounds(contour)) for region in regions for contour in region]
     miss = []
-    for name, box in pads:
-        bx0, by0, bx1, by1 = box
+    for name, corners in pads:
+        bx0, by0, bx1, by1 = box = _bounds(corners)
         if any(bx0 <= x <= bx1 and by0 <= y <= by1 for x, y in flashes):
             continue
-        if any(_seg_hits_box(*d, box) for d in draws):
+        if any(_seg_hits_box(*a, *b, box) for a, b in draws):
             continue
-        if any(any(bx0 <= x <= bx1 and by0 <= y <= by1 for x, y in r) or
-               (min(p[0] for p in r) <= bx0 and max(p[0] for p in r) >= bx1 and
-                min(p[1] for p in r) <= by0 and max(p[1] for p in r) >= by1) for r in regions):
+        if any(x0 <= bx1 and bx0 <= x1 and y0 <= by1 and by0 <= y1 and _contour_hits_pad(contour, corners)
+               for contour, (x0, y0, x1, y1) in contours):
             continue
         miss.append(name)
     return miss

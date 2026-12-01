@@ -32,16 +32,20 @@ class FakeFusion:
     def _els(self, root):
         return {e.get("name"): e for e in root.iterfind("./drawing/board/elements/element")}
 
+    def _document(self, editor):
+        return {"name": self.design, "kind": editor, "document_id": f"{self.design}:{editor}"}
+
     def call(self, op, args=None, timeout=60, answers=None, forms=None):
+        args = args or {}
         if op == "activate":
             self.editor = args["kind"]
-            return {"active_document": {"name": self.design, "kind": self.editor},
+            return {"active_document": self._document(self.editor),
                     "active_editor": self.editor}
         if op == "context":
             if self.designs:
                 self.design = self.designs.pop(0)
-            return {"active_document": {"name": self.design, "kind": self.editor},
-                    "active_editor": self.editor}
+            return {"active_document": self._document(self.editor), "active_editor": self.editor,
+                    "target_document": self._document(args.get("target_editor", self.editor))}
         if op == "violation_mode":
             self.modes.append(args.get("set"))
             before = self.mode
