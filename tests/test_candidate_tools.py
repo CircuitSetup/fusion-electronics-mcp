@@ -49,6 +49,7 @@ class CandidateToolsTest(unittest.TestCase):
         for name, required in {
             "get_offline_compiler_workflow": (),
             "compile_eagle_candidate": ("spec_sha256", "output_directory"),
+            "repair_edited_fusion_pair": ("source_schematic", "source_board", "output_directory"),
             "plan_eagle_candidate_routing": ("manifest_sha256",),
             "promote_eagle_candidate_routing": ("manifest_sha256", "job_manifest_sha256", "output_directory"),
             "render_eagle_candidate": ("manifest_sha256",),

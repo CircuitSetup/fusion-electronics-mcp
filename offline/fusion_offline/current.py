@@ -121,6 +121,50 @@ def routing_width_mm(spec: dict, copper: dict[int, dict], layers) -> float:
     return math.ceil(width * 1000) / 1000
 
 
+def edit_trace_width(root: ET.Element, net: str, policy: dict, *, previous_width=0.0) -> float:
+    """Resolve a repair width from existing copper and documented electrical constraints.
+
+    Preserve the widest existing same-net copper so short pad escapes cannot size
+    the replacement trunk. Existing copper is inspected without modifying it.
+    """
+    from .compiler.model import _current_evidence, _layers, _number
+    from .router import route_minimums
+
+    if not isinstance(policy, dict):
+        raise ValueError("routing policy must be an object")
+    design = parse_board_design(root)
+    if net not in design.signals:
+        raise ValueError(f"unknown routing net {net}")
+    stack = design.copper_layers
+    allowed = policy.get("allowed_layers", stack)
+    _layers(allowed)
+    if not set(allowed) <= set(stack):
+        raise ValueError(f"{net}: policy names absent copper layers")
+    minimum = policy.get("min_width_mm", 0)
+    if "min_width_mm" in policy:
+        _number(minimum, "min_width_mm")
+        if minimum <= 0:
+            raise ValueError("min_width_mm must be positive")
+    board = root.find("./drawing/board")
+    signal = next(row for row in board.findall("./signals/signal") if row.get("name") == net)
+    class_number = signal.get("class", "0")
+    class_width = design.classes.get(int(class_number))
+    class_width = class_width.width if class_width is not None else 0
+    existing = [wire.width for wire in design.signals[net].wires if wire.layer in allowed]
+    if not existing and previous_width:
+        existing.append(previous_width)
+    for width in existing:
+        if not math.isfinite(width) or width <= 0:
+            raise ValueError(f"{net}: existing copper width must be positive and finite")
+    width = max(class_width or max(existing, default=0.25), minimum,
+                route_minimums(board, class_number, design.rules)[0], *existing)
+    if "current" in policy:
+        contacts = [{"part": part} for part, _ in design.signals[net].contacts]
+        _current_evidence(net, policy["current"], contacts)
+        width = max(width, routing_width_mm(policy["current"], copper_by_layer(root), allowed))
+    return width
+
+
 def check(board_root: ET.Element, currents: dict[str, dict], copper: dict[int, dict],
           via_current_a: float = 0.8) -> list[dict]:
     """For each net with a current: the width it needs per layer, its narrowest routed segment per

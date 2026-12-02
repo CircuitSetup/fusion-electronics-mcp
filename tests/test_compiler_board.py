@@ -82,6 +82,63 @@ class CompilerBoardTest(unittest.TestCase):
             "VCC": [("J1", "1"), ("R1", "1")],
         })
 
+    def test_opted_in_placement_improves_connections_and_preserves_bottom_side(self):
+        from fusion_offline import placement_check
+        from fusion_offline.edit_placement import place_changed_parts
+
+        for side in ("top", "bottom"):
+            with self.subTest(side=side):
+                self.data["parts"][1]["board"].update(side=side, rotation=90, optimize_placement=False)
+                _, before, _ = self.build()
+                self.data["parts"][1]["board"]["optimize_placement"] = True
+                _, after, _ = self.build()
+                old = before.find(".//element[@name='R1']")
+                new = after.find(".//element[@name='R1']")
+                self.assertNotEqual((old.get("x"), old.get("y")), (new.get("x"), new.get("y")))
+                self.assertEqual(new.get("rot").startswith("M"), side == "bottom")
+                self.assertEqual(new.find("attribute[@name='NAME']").get("layer"), "26" if side == "bottom" else "25")
+                self.assertEqual(new.find("attribute[@name='MPN']").get("value"), "TEST-RESISTOR")
+                self.assertEqual(place_changed_parts(after, ["R1"]), [])
+                self.assertEqual(placement_check.pad_gaps(placement_check.pads(after), {}), [])
+
+    def test_placement_opt_in_preserves_explicit_position_constraints(self):
+        for constraint in ("fixed", "off_grid", "allow_outside"):
+            with self.subTest(constraint=constraint):
+                self.data = minimal_design()
+                placement = self.data["parts"][1]["board"]
+                placement[constraint] = True
+                _, before, _ = self.build()
+                placement["optimize_placement"] = True
+                _, after, _ = self.build()
+                self.assertEqual(ET.tostring(before.find(".//element[@name='R1']")),
+                                 ET.tostring(after.find(".//element[@name='R1']")))
+
+    def test_compile_candidate_uses_opted_in_placement_and_validates_labels(self):
+        from fusion_offline.compiler.compile import compile_candidate
+
+        self.data["parts"][1]["board"].update(optimize_placement=True, side="bottom", rotation=90)
+        raw = json.dumps(self.data).encode()
+        source = self.root / "optimized.json"
+        source.write_bytes(raw)
+        candidate = compile_candidate(source, sha256(raw).hexdigest(), self.root / "optimized")
+        board = ET.fromstring(candidate.read_artifact("board"))
+        resistor = board.find(".//element[@name='R1']")
+        self.assertTrue(resistor.get("rot").startswith("M"))
+        self.assertNotEqual((float(resistor.get("x")), float(resistor.get("y"))), (15.24, 20.32))
+        report = json.loads(candidate.read_artifact("report"))
+        labels = next(finding for finding in report["findings"] if finding["check"] == "reference_labels")
+        self.assertEqual(labels["status"], "pass", labels)
+
+    def test_opt_in_preserves_explicit_preroutes_and_positions(self):
+        self.add_preroute()
+        _, before, _ = self.build()
+        self.data["parts"][1]["board"]["optimize_placement"] = True
+        _, after, _ = self.build()
+        self.assertEqual(ET.tostring(before.find(".//element[@name='R1']")),
+                         ET.tostring(after.find(".//element[@name='R1']")))
+        self.assertEqual(ET.tostring(before.find(".//signal[@name='VCC']")),
+                         ET.tostring(after.find(".//signal[@name='VCC']")))
+
     def test_template_outline_and_unused_library(self):
         self.data["board"]["outline"] = []
 

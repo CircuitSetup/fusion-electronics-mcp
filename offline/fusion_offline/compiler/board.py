@@ -391,6 +391,22 @@ def build_board(
             raise ValueError(f"{name}: pour uses absent copper layer {pour['layer']}")
         polygon = _polygon(board_signals[name], pour["vertices"], pour, ("net", "vertices"))
         _restrict_polygon(polygon, stack, f"{name} pour")
+    overrides = {row["ref"]: row for row in spec.board["placements"]}
+    prerouted = {pin["part"] for net in spec.nets if net.get("wires") or net.get("vias") for pin in net["pins"]}
+    optimize = []
+    for part in spec.parts:
+        placement = overrides.get(part["ref"], part["board"])
+        if (placement and placement.get("optimize_placement") and part["ref"] not in prerouted
+                and not any(placement.get(key) for key in ("fixed", "off_grid", "allow_outside"))):
+            optimize.append(part["ref"])
+    if optimize:
+        from ..edit_placement import place_changed_parts
+        moved = {move["ref"] for move in place_changed_parts(root, optimize)}
+        for index, plan in enumerate(placement_plans):
+            if plan["ref"] in moved:
+                element = elements.find(f"element[@name='{plan['ref']}']")
+                at = tuple(float(element.get(axis)) for axis in "xy")
+                placement_plans[index] = part_placement.plan(root, plan["ref"], at, exact=True)
     for plan in placement_plans:
         try:
             plan["label"] = part_placement.plan_label(root, plan["ref"], allow_outside=plan["allow_outside"])

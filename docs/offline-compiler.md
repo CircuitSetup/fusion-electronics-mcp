@@ -123,6 +123,12 @@ to `true` to explicitly configure a 50 mil (1.27 mm) grid in both exports and al
 symbols to it. Supply an explicit `ref` for a part named in nets or placement overrides. Use
 `ref: null` to allocate the library device prefix for a part without those references.
 
+Set `"optimize_placement": true` on an individual board placement to let the compiler translate
+and rotate that part after it knows the netlist. It scores actual pad distances on the assigned
+side, favors peers reachable on the same copper layer, and scores a bypass capacitor against
+the supply and return pads of the same IC when available. Fixed placements,
+off-grid overrides, outside-board exemptions and explicit preroutes take precedence.
+
 ## Export edits to an existing Fusion design
 
 Capture the design rules, stackup parameters, net classes, and source file hash from the exact saved
@@ -147,6 +153,60 @@ native rule set in its Design Rules Check.
 fusion-electronics-mcp export-edited-pair --source-schematic design.fsch --source-board design.fbrd `
   --edited-board edited.brd --drc-baseline before-edit/drc-baseline.json --output-directory revised-design
 ```
+
+### Repair a saved layout
+
+Use `repair_edited_fusion_pair` in MCP, or enable repair when exporting from the CLI.
+Supply the matching source archives and the edited board XML. Include the edited schematic
+XML when adding a component or changing the netlist.
+
+```powershell
+fusion-electronics-mcp export-edited-pair --source-schematic design.fsch --source-board design.fbrd `
+  --edited-board edited.brd --edited-schematic edited.sch --drc-baseline before-edit/drc-baseline.json `
+  --repair-layout --output-directory repaired-design
+```
+
+Repair compares the two revisions, identifies changed pad locations, net contacts and copper,
+then reconnects the affected nets. New parts can move or rotate on their assigned side.
+Existing parts and recognizable new connectors keep their positions unless named in `movable_parts`. Fixed, locked and
+already-routed parts have placement protections. Use `fixed_parts` for mechanical anchors
+or externally constrained placements. Use `protected_nets` for tuned or impedance-controlled
+routing. Recognized differential pairs are protected automatically.
+
+On a congested connection the editor compares a same-layer route, a local offset in a
+nearby straight trace, and a route through other permitted layers. The score charges for
+length, bends, vias and disturbing existing copper. A short offset keeps the neighbor's
+endpoints, layer and width. Straightforward connections can stay on one layer. This is a
+bounded local search and can report that it found no safe route.
+
+For fine control, pass a JSON file with `--repair-options` or supply the same object as the
+MCP tool's `options` argument. For example:
+
+```json
+{
+  "fixed_parts": ["J1"],
+  "protected_nets": ["RF_IN"],
+  "movable_nets": ["STATUS", "ENABLE"],
+  "policies": {"PWR_3V3": {"min_width_mm": 0.6, "allowed_layers": [1, 16]}}
+}
+```
+
+`movable_nets` names neighboring nets eligible for a trace shift. The default considers
+ordinary default-class traces without individual policies. `extra_nets` can include an
+existing open net in the repair. Per-net `current` evidence uses the same format as compiler
+routing. New copper respects the board and class minima, explicit width floor, widest
+existing same-net copper on permitted layers, and any documented current requirement.
+For a fresh net with no stronger input the fallback is 0.25 mm. Set
+`require_current_evidence` to require documented loading on all affected nets.
+For a positive declared load, repair tries vias only when `via_plating_mm` is supplied
+and one barrel at the board's routing drill can carry the design current at the specified
+temperature rise under the existing IPC-2221 estimate. A connection that needs parallel
+power vias requires an explicit via design.
+
+The output directory contains the paired archives and `layout-repair.json`. The report
+lists affected nets, placements, selected widths and route decisions. A failed repair
+publishes neither archive. Unsupported geometry, polygon refill and native DRC still
+require Fusion review.
 
 New vias written by the offline router use Auto for the outside diameter. The router uses the
 board's annular-ring rules to plan the actual copper size on every layer. An explicit diameter is

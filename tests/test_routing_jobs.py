@@ -1,6 +1,7 @@
 """Persisted routing candidates, pinned promotion and partial outcomes."""
 from hashlib import sha256
 from itertools import count
+from copy import deepcopy
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -99,6 +100,65 @@ class RoutingJobsTest(unittest.TestCase):
             old = self.plan(base, [])
         current = self.plan(base, [])
         self.assertNotEqual(current.path, old.path)
+
+    def test_historical_router_jobs_are_readable_and_promotable(self):
+        spec = minimal_design()
+        extra = deepcopy(spec["parts"][1])
+        extra["ref"] = "R2"
+        extra["board"].update(x=9, y=10)
+        extra["units"][0].update(x=30.48, y=40.64)
+        spec["parts"].append(extra)
+        spec["nets"][0]["pins"].append({"part": "R2", "gate": "G$1", "pin": "P$1"})
+        spec["nets"][0]["wires"] = [{"x1": 4, "y1": 10, "x2": 6, "y2": 10,
+                                     "width": 0.8, "layer": 1}]
+        spec["nets"][0]["vias"] = [{"x": 6, "y": 10, "drill": 0.3, "extent": "1-16"}]
+        source = self.root / "design.json"
+        raw = json.dumps(spec).encode()
+        source.write_bytes(raw)
+        base = compile_candidate(source, pin(raw), self.root / "base")
+        current = self.plan(base, ["VCC"])
+        current_request = json.loads(current.read_artifact("request"))
+        self.assertEqual({row["width"] for row in current_request["connections"]}, {0.8})
+        for version in (6, 7, 8):
+            with self.subTest(version=version):
+                with patch.object(self.service, "ROUTER_CONTRACT_VERSION", version):
+                    old = self.plan(base, ["VCC"])
+                loaded = self.service.load_routing_job(old.path, old.sha256)
+                self.assertEqual(loaded.data["router_contract_version"], version)
+                old_request = json.loads(old.read_artifact("request"))
+                self.assertEqual({row["width"] for row in old_request["connections"]}, {0.25})
+                self.assertNotEqual({row["id"] for row in old_request["connections"]},
+                                    {row["id"] for row in current_request["connections"]})
+                final = self.promote(base, loaded, f"historical-{version}")
+                self.assertEqual(final.read_artifact("board"), old.read_artifact("candidate_board"))
+
+    def test_nearest_contact_tree_avoids_long_reference_order_chain(self):
+        from fusion_offline.compiler.routing_job import nearest_contact_tree
+
+        centres = {("A", "1"): (0, 0), ("B", "1"): (10, 0),
+                   ("C", "1"): (1, 0), ("D", "1"): (9, 0)}
+        groups = [[contact] for contact in centres]
+        edges = nearest_contact_tree(groups, centres)
+        self.assertEqual(edges, [(("A", "1"), ("C", "1")),
+                                 (("C", "1"), ("D", "1")),
+                                 (("B", "1"), ("D", "1"))])
+        self.assertEqual(nearest_contact_tree(list(reversed(groups)), centres), edges)
+        self.assertEqual(len(edges), len(groups) - 1)
+
+    def test_nearest_contact_tree_uses_nearest_pad_in_existing_copper_group(self):
+        from fusion_offline.compiler.routing_job import nearest_contact_tree
+
+        centres = {("A", "1"): (0, 0), ("A", "2"): (20, 0),
+                   ("B", "1"): (19, 0), ("C", "1"): (21, 0)}
+        groups = [[("A", "1"), ("A", "2")], [("B", "1")], [("C", "1")]]
+        self.assertEqual(nearest_contact_tree(groups, centres),
+                         [(("A", "2"), ("B", "1")), (("A", "2"), ("C", "1"))])
+
+    def test_nearest_contact_tree_handles_empty_and_joined_nets(self):
+        from fusion_offline.compiler.routing_job import nearest_contact_tree
+
+        self.assertEqual(nearest_contact_tree([], {}), [])
+        self.assertEqual(nearest_contact_tree([[("A", "1")]], {("A", "1"): (0, 0)}), [])
 
     def test_same_request_in_two_directories_has_identical_bytes(self):
         base = self.compile()

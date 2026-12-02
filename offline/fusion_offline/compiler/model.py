@@ -111,7 +111,8 @@ def _vertices(value, field, minimum):
 
 
 def _placement(row, *, separate=False):
-    _object(row, "placement", "x y rotation side fixed" + (" ref" if separate else ""), "allow_outside off_grid")
+    _object(row, "placement", "x y rotation side fixed" + (" ref" if separate else ""),
+            "allow_outside off_grid optimize_placement")
     _xy(row)
     _number(row["rotation"], "board rotation")
     if not 0 <= row["rotation"] < 360:
@@ -123,6 +124,8 @@ def _placement(row, *, separate=False):
         _boolean(row["allow_outside"], "allow_outside")
     if "off_grid" in row:
         _boolean(row["off_grid"], "off_grid")
+    if "optimize_placement" in row:
+        _boolean(row["optimize_placement"], "optimize_placement")
 
 
 def _sheets(schematic):

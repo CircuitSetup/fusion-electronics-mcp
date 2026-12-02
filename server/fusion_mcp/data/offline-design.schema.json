@@ -87,7 +87,8 @@
         "side": {"enum":["top","bottom"]},
         "fixed": {"type":"boolean"},
           "allow_outside": {"type":"boolean","default":false},
-          "off_grid": {"type":"boolean","default":false}
+          "off_grid": {"type":"boolean","default":false},
+          "optimize_placement": {"type":"boolean","default":false}
       }
     },
     "part": {
@@ -183,7 +184,8 @@
               "side": {"enum":["top","bottom"]},
               "fixed": {"type":"boolean"},
           "allow_outside": {"type":"boolean","default":false},
-          "off_grid": {"type":"boolean","default":false}
+          "off_grid": {"type":"boolean","default":false},
+          "optimize_placement": {"type":"boolean","default":false}
             }
           }
         },

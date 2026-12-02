@@ -37,7 +37,8 @@ def capture_drc_baseline(source_board, output_directory):
 
 
 def export_edited_pair(source_schematic, source_board, output_directory, *,
-                       edited_schematic=None, edited_board=None, drc_baseline=None, allow_rule_changes=False):
+                       edited_schematic=None, edited_board=None, drc_baseline=None, allow_rule_changes=False,
+                       repair_options=None):
     """Validate the saved or edited XML, then export a same-basename `.fsch`/`.fbrd` pair."""
     sources = {"schematic": _local_path(source_schematic), "board": _local_path(source_board)}
     basename = sources["schematic"].stem
@@ -72,6 +73,22 @@ def export_edited_pair(source_schematic, source_board, output_directory, *,
         raise ValueError("DRC baseline changed: " + ", ".join(changes) + ". Use --allow-rule-changes for intentional edits.")
     baseline = {**source, "output_rules": output_rules, "changes": changes}
 
+    report = None
+    if repair_options is not None:
+        from .layout_repair import repair_layout
+
+        original_schematic = read_fusion_xml(templates["schematic"], "schematic")
+        _validate_source_xml(original_schematic, str(sources["schematic"]))
+        signature(ET.fromstring(original_schematic), ET.fromstring(original_board), verify_part_details=True)
+        payloads["board"], report = repair_layout(original_schematic, original_board, payloads["schematic"],
+                                                   payloads["board"], repair_options)
+        repaired = ET.fromstring(payloads["board"])
+        signature(roots["schematic"], repaired, verify_part_details=True)
+        if board_rule_snapshot(repaired) != output_rules:
+            raise ValueError("Layout repair changed the board rules")
+        report["source_board_sha256"] = source["source_sha256"]
+        report["output_board_xml_sha256"] = sha256(payloads["board"]).hexdigest()
+
     target = _local_path(output_directory)
     with atomic_directory(target) as staging:
         for kind, extension in NATIVE_FORMATS.items():
@@ -80,5 +97,8 @@ def export_edited_pair(source_schematic, source_board, output_directory, *,
             if read_fusion_xml(_read_local_file(path, _DOCUMENT_LIMIT), kind) != payloads[kind]:
                 raise ValueError(f"Fusion {kind} payload differs from the validated XML")
         atomic_write(staging / DRC_BASELINE_FILENAME, canonical_json_bytes(baseline))
+        if report is not None:
+            atomic_write(staging / "layout-repair.json", canonical_json_bytes(report))
     return {**{kind: target / f"{basename}{extension}" for kind, extension in NATIVE_FORMATS.items()},
-            "drc_baseline": target / DRC_BASELINE_FILENAME}
+            "drc_baseline": target / DRC_BASELINE_FILENAME,
+            **({"layout_repair": target / "layout-repair.json"} if report is not None else {})}

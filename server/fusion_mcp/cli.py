@@ -182,6 +182,9 @@ def _compiler_parsers(sub):
             parser.add_argument("--edited-board", help="optional replacement board XML")
             parser.add_argument("--drc-baseline", help="require the original board to match a saved DRC baseline")
             parser.add_argument("--allow-rule-changes", action="store_true", help="approve changes to the source board's DRC rules")
+            parser.add_argument("--repair-layout", action="store_true",
+                                help="place new parts and reconnect changes before exporting")
+            parser.add_argument("--repair-options", metavar="FILE", help="enable layout repair with a JSON policy")
             parser.add_argument("--output-directory", required=True, help="new or empty output directory")
             continue
         source = "spec" if command == "compile-candidate" else "manifest"
@@ -223,11 +226,17 @@ def _run_compiler(args):
             return _emit_compiler_result({"status": "pass", "drc_baseline": str(path)})
         if args.cmd == "export-edited-pair":
             from fusion_offline.compiler.export import export_edited_pair
+            from fusion_offline.compiler.paths import _local_path, _read_local_file
 
+            options = {} if args.repair_layout else None
+            if args.repair_options:
+                options = json.loads(_read_local_file(_local_path(args.repair_options), 4 * 1024 * 1024))
+                if not isinstance(options, dict):
+                    raise ValueError("repair options must be a JSON object")
             paths = export_edited_pair(
                 args.source_schematic, args.source_board, args.output_directory,
                 edited_schematic=args.edited_schematic, edited_board=args.edited_board,
-                drc_baseline=args.drc_baseline, allow_rule_changes=args.allow_rule_changes,
+                drc_baseline=args.drc_baseline, allow_rule_changes=args.allow_rule_changes, repair_options=options,
             )
             return _emit_compiler_result({"status": "pass", **{kind: str(path) for kind, path in paths.items()}})
         if args.cmd == "compile-candidate":

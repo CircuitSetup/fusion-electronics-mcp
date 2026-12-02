@@ -5,7 +5,7 @@ from itertools import pairwise
 import json
 import xml.etree.ElementTree as ET
 
-from ..current import copper_by_layer, routing_width_mm
+from ..current import copper_by_layer, edit_trace_width, routing_width_mm
 from ..design import parse_board_design, parse_schematic_design
 from ..route_all import Conn, _commit, canonicalize_routed_signals, route_all
 from ..router import Route, copper_layers, route_minimums, via_layers
@@ -60,7 +60,7 @@ def _verify_job(path, pin):
                         "input_board_sha256", "candidate_board_sha256", "policy_sha256", "artifacts"}
             or type(data["job_version"]) is not int or data["job_version"] != _JOB_VERSION
             or type(data["router_contract_version"]) is not int
-            or data["router_contract_version"] not in (6, 7, ROUTER_CONTRACT_VERSION)):
+            or data["router_contract_version"] not in (6, 7, 8, ROUTER_CONTRACT_VERSION)):
         raise ValueError("unsupported routing job manifest")
     entries = data["artifacts"]
     if not isinstance(entries, dict) or entries.keys() != _JOB_FILES.keys():
@@ -123,7 +123,35 @@ def load_routing_job(job_manifest_path, expected_sha256) -> RoutingJobManifest:
     return job
 
 
-def _request(base, board, selected_nets, prior):
+def nearest_contact_tree(groups, centres):
+    """Choose a deterministic minimum spanning tree between existing copper groups.
+
+    Prim updates compare each pair of groups once and retain one best edge per
+    unjoined group, avoiding storage of the complete contact graph.
+    """
+    groups = sorted(tuple(sorted(tuple(contact) for contact in group)) for group in groups)
+    if len(groups) < 2:
+        return []
+    remaining = set(range(1, len(groups)))
+    best, edges = {}, []
+    joined = 0
+    while remaining:
+        for target in remaining:
+            candidate = min(
+                (sum((a - b) ** 2 for a, b in zip(centres[start], centres[goal])),
+                 *sorted((start, goal)))
+                for start in groups[joined] for goal in groups[target]
+            )
+            if target not in best or candidate < best[target]:
+                best[target] = candidate
+        joined = min(remaining, key=lambda target: best[target])
+        edges.append(best.pop(joined)[1:])
+        remaining.remove(joined)
+    return edges
+
+
+def _request(base, board, selected_nets, prior, *, router_version=None):
+    router_version = ROUTER_CONTRACT_VERSION if router_version is None else router_version
     intent = json.loads(base.read_artifact("routing_intent"))
     policy = intent["routing"]
     if selected_nets is None:
@@ -146,9 +174,9 @@ def _request(base, board, selected_nets, prior):
     document = root.find("./drawing/board")
     stack = copper_layers(root)
     pads = _pad_centres(document, parse_schematic_design(ET.fromstring(schematic)), stack)
+    centres = {contact: points[0][:2] for contact, points in pads.items()}
     widths = {node.get("number"): float(node.get("width", "0")) for node in document.findall("./classes/class")}
     rules = parse_board_design(root).rules
-    copper = copper_by_layer(root) if any("current" in row for row in policy["policies"].values()) else {}
     classes = {node.get("name"): node.get("class", "0") for node in document.findall("./signals/signal")}
     signals = {node.attrib["name"]: node for node in document.findall("./signals/signal")}
     connections = []
@@ -158,10 +186,13 @@ def _request(base, board, selected_nets, prior):
             continue
         settings = policy["policies"].get(net, {})
         allowed = settings.get("allowed_layers", stack)
-        minimum_width, _ = route_minimums(document, classes[net], rules)
-        width = max(widths[classes[net]] or 0.25, minimum_width, settings.get("min_width_mm", 0))
-        if "current" in settings:
-            width = max(width, routing_width_mm(settings["current"], copper, allowed))
+        if router_version <= 8:
+            width = max(widths[classes[net]] or 0.25, settings.get("min_width_mm", 0),
+                        route_minimums(document, classes[net], rules)[0])
+            if router_version >= 7 and "current" in settings:
+                width = max(width, routing_width_mm(settings["current"], copper_by_layer(root), allowed))
+        else:
+            width = max(widths[classes[net]] or 0.25, edit_trace_width(root, net, settings))
         escapes = {}
         if net in signals and set(allowed).intersection(stack[1:-1]):
             for via in signals[net].findall("via"):
@@ -184,14 +215,16 @@ def _request(base, board, selected_nets, prior):
                 return min(connected, key=lambda row: (sum((a - b) ** 2 for a, b in zip(row[0], toward)), row))
             return pad[0][:2], tuple(point[2] for point in pad)
 
-        # One deterministic spanning path over proven copper components.
-        for first, second in pairwise(groups):
-            start, goal = min(
+        if router_version <= 8:
+            edges = [min(
                 ((tuple(a), tuple(b)) for a in first for b in second),
                 key=lambda edge: (
                     sum((a - b) ** 2 for a, b in zip(pads[edge[0]][0][:2], pads[edge[1]][0][:2])), edge,
                 ),
-            )
+            ) for first, second in pairwise(groups)]
+        else:
+            edges = nearest_contact_tree(groups, centres)
+        for start, goal in edges:
             source, source_layers = launch(pads[start], pads[goal][0][:2])
             target, target_layers = launch(pads[goal], source)
             conn = Conn(f"{net}:{canonical_digest([net, start, goal])}", net, source,
@@ -394,7 +427,8 @@ def promote_routing_job(candidate_manifest_path, expected_candidate_sha256, job_
     if request["base_manifest_sha256"] != base.sha256 or original != base.read_artifact("board"):
         raise ValueError("routing job does not match the pinned base candidate")
     prior = _prior_provenance(base)
-    expected, _, _ = _request(base, original, request["policy"]["selected_nets"], prior)
+    expected, _, _ = _request(base, original, request["policy"]["selected_nets"], prior,
+                              router_version=job.data["router_contract_version"])
     if canonical_json_bytes(expected) != job.read_artifact("request"):
         raise ValueError("routing job policy or connections do not match the pinned base candidate")
     outcome = _canonical_object(job.read_artifact("routes"))

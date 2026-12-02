@@ -50,6 +50,15 @@ class CompilerSchemaTest(unittest.TestCase):
     def test_minimal_design_passes(self):
         self.parse(self.data)
 
+    def test_placement_optimization_is_explicit_and_boolean(self):
+        self.data["parts"][1]["board"]["optimize_placement"] = True
+        self.parse(self.data)
+        self.reject_change(("parts", 1, "board", "optimize_placement"), "yes", "optimize_placement")
+        self.data["board"]["placements"] = [dict(self.data["parts"][1]["board"], ref="R1")]
+        self.data["parts"][1]["board"] = None
+        self.parse(self.data)
+        self.reject_change(("board", "placements", 0, "optimize_placement"), 1, "optimize_placement")
+
     def test_unintended_automatic_pairs_are_flagged_with_analog_alternative(self):
         self.data["nets"][0]["name"] = "CT1_P"
         self.data["nets"][1]["name"] = "ct1_n"

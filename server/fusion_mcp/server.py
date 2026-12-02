@@ -5707,6 +5707,23 @@ def compile_eagle_candidate(spec_path: str, spec_sha256: str, output_directory: 
 
 
 @mcp.tool(annotations=ADDITIVE)
+def repair_edited_fusion_pair(source_schematic: str, source_board: str, output_directory: str,
+                             edited_schematic: str | None = None, edited_board: str | None = None,
+                             drc_baseline: str | None = None,
+                             options: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Place and reconnect changes to a saved .fsch/.fbrd pair, publishing a new pair offline.
+
+    Supply the original Fusion archives and the edited EAGLE XML. Changes to pad contacts and
+    existing routes determine the affected nets. Options accept extra_nets, protected_nets,
+    movable_nets for local trace shifts, movable_parts, fixed_parts, compiler-style per-net
+    policies, require_current_evidence, via_plating_mm and budget. Returns output paths and measured routing choices.
+    """
+    from . import candidate_compiler
+    return candidate_compiler.repair_pair(source_schematic, source_board, output_directory,
+                                         edited_schematic, edited_board, drc_baseline, options)
+
+
+@mcp.tool(annotations=ADDITIVE)
 def plan_eagle_candidate_routing(manifest_path: str, manifest_sha256: str,
                                  selected_nets: list[str] | None = None,
                                  output_directory: str | None = None) -> dict[str, Any]:

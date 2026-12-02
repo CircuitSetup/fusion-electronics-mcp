@@ -96,6 +96,7 @@ def workflow() -> dict:
             "Paired Fusion archive output from matching .fsch and .fbrd templates",
             "Multiple sheets, multi-unit parts, explicit placements, nets, keepouts and pour declarations",
             "Bounded selected-net routing, immutable routing jobs, offline validation and SVG/HTML review",
+            "repair_edited_fusion_pair places new parts and reconnects changed pads on an existing saved pair",
             "Horizontal, vertical and 45-degree routing with trace widths sized at 120% of documented load current",
         ],
         "unsupported": [
@@ -163,6 +164,18 @@ def _candidate_receipt(candidate: CandidateManifest) -> dict:
 @_input_errors
 def compile_eagle(spec_path: str, spec_sha256: str, output_directory: str) -> dict:
     return _candidate_receipt(compile_candidate(spec_path, spec_sha256, _output_directory(output_directory)))
+
+
+@_input_errors
+def repair_pair(source_schematic, source_board, output_directory, edited_schematic, edited_board,
+                drc_baseline, options):
+    from fusion_offline.compiler.export import export_edited_pair
+
+    paths = export_edited_pair(source_schematic, source_board, _output_directory(output_directory),
+                               edited_schematic=edited_schematic, edited_board=edited_board,
+                               drc_baseline=drc_baseline, repair_options={} if options is None else options)
+    return {**{name: str(path) for name, path in paths.items()},
+            "report": json.loads(paths["layout_repair"].read_bytes())}
 
 
 @_input_errors

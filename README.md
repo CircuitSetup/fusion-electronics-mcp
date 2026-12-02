@@ -28,6 +28,7 @@ Build complete PCB candidates with an AI coding assistant using the **offline EA
 ## Features
 
 - **Offline PCB builder for AI tools:** Compile a JSON design spec, local templates, and libraries into paired `.sch` and `.brd` files. Plan and review routing, validate the candidate, and import the reviewed result into Fusion.
+- **Offline layout repair** reconnects moved or added parts on a saved Fusion board. It compares local trace shifts, same-layer detours and layer changes, and records the chosen widths, vias and moved parts. [Repair a saved layout](docs/offline-compiler.md#repair-a-saved-layout)
 - **Schematic design:** Place parts and multi-unit symbols, organize functional blocks and sheets, and connect pins with continuous right-angle wires. Preview batch edits and reusable circuit blocks before applying them.
 - **Placement and routing:** Arrange support components around ICs, align inline parts, and move components in batches. Route individual nets, differential pairs, parallel buses, and remaining connections; add copper pours, ground vias, and stitching.
 - **Keepouts:** Route around supported package and board restrictions, define explicitly authorized header connection corridors, and preflight library keepout changes. Corridors affect offline planning only and do not waive native DRC.
