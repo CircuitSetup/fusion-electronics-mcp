@@ -843,10 +843,9 @@ def check(d: Drawing, ctx_geo: dict, pad_net: dict, refs: set, supply_geo: dict)
     touch = []
     for net, a, b in segs:
         for (k, nets) in ends.items():
-            if net in nets:
-                continue
-            if _on_segment(k[0], k[1], a, b):
-                touch.append(f"{sorted(nets)} end at {k} lands on {net}")
+            others = nets - {net}
+            if others and _on_segment(k[0], k[1], a, b):
+                touch.append(f"{sorted(others)} end at {k} lands on {net}")
     cross = 0
     for i, (n1, a, b) in enumerate(segs):
         for n2, c, e in segs[i + 1:]:

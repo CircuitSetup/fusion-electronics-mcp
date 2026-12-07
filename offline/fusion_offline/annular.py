@@ -23,7 +23,7 @@ from collections import defaultdict
 
 from . import footprints as FP
 from . import placement_check as PC
-from .design import parse_board_design
+from .design import parse_board_design, via_span
 from .stitch import _mm
 
 DEFAULT_SIZES = {0.20: 0.35, 0.25: 0.43, 0.30: 0.55, 0.35: 0.70}      # drill: diameter (mm)
@@ -70,12 +70,20 @@ def copper(rules: dict, kind: str, drill: float, diameter: float, inner: bool = 
     return out
 
 
+def via_copper(rules, via, stack):
+    """Effective via diameter on each copper layer reached by this barrel."""
+    sizes = copper(rules, "Via", via.drill, via.diameter, len(stack) > 2)
+    return {layer: sizes["outer" if layer in (stack[0], stack[-1]) else "inner"]
+            for layer in via_span(stack, via.extent)}
+
+
 def check(root: ET.Element, min_ring: float = MIN_RING_MM, sizes: dict | None = None, examples: int = 5) -> dict:
     """Vias and through-hole pads whose copper is under the required diameter on any layer,
     grouped by size, and a table of every size on the board."""
     bd = parse_board_design(root)
     rules = bd.rules
-    inner = len(bd.copper_layers) > 2
+    stack = bd.copper_layers
+    inner = len(stack) > 2
     board = root.find("./drawing/board")
     smd = [p for p in PC.pads(root) if p.smd]          # to say when a via sits in an SMD pad
 
@@ -88,8 +96,9 @@ def check(root: ET.Element, min_ring: float = MIN_RING_MM, sizes: dict | None = 
 
     groups = defaultdict(lambda: {"count": 0, "nets": set(), "at": [], "in_pad": 0})
     for net, sig in bd.signals.items():
-        for v in sig.vias:
-            cu = copper(rules, "Via", v.drill, v.diameter, inner)
+        for v in sig.physical_vias(stack):
+            cu = {"outer" if layer in (stack[0], stack[-1]) else "inner": diameter
+                  for layer, diameter in via_copper(rules, v, stack).items()}
             g = groups[("via", v.drill, v.diameter, tuple(sorted(cu.items())))]
             g["count"] += 1
             g["nets"].add(net)

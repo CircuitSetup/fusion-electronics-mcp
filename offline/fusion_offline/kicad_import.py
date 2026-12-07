@@ -94,6 +94,8 @@ def footprint_to_part(text: str, *, part_id: str, deviceset: str, prefix: str, d
     nxt = (max(numeric) if numeric else 0) + 1
     for p in raw:
         num, kind, shape = str(p[1]), p[2], p[3]
+        if kind not in ("smd", "thru_hole", "np_thru_hole"):
+            raise ValueError(f"Unsupported KiCad pad type {kind!r} on pad {num}")
         layers = _one(p, "layers")
         if kind == "smd" and (not num or layers and set(layers[1:]) != {"F.Cu", "F.Paste", "F.Mask"}):
             raise ValueError("Unsupported SMD paste/mask aperture or layer selection; explicit copper, paste and mask geometry is required")
@@ -102,6 +104,9 @@ def footprint_to_part(text: str, *, part_id: str, deviceset: str, prefix: str, d
         rot = (-float(at[3])) % 360 if len(at) > 3 else 0.0
         size = _one(p, "size")
         w, h = float(size[1]), float(size[2])
+        if kind == "thru_hole" and (shape not in ("circle", "rect", "oval", "roundrect")
+                                    or shape == "rect" and abs(w - h) > .001):
+            raise ValueError(f"Unsupported KiCad plated pad shape {shape!r} on pad {num}")
         drill = _one(p, "drill")
         dval = float(drill[-1]) if drill and len(drill) > 1 else None
         oval = _oval_drill(drill)
@@ -136,8 +141,14 @@ def footprint_to_part(text: str, *, part_id: str, deviceset: str, prefix: str, d
             num = renames[num]
         if kind == "smd":
             rr = _one(p, "roundrect_rratio")
+            if (shape not in ("rect", "roundrect", "circle", "oval")
+                    or _one(p, "chamfer") or _one(p, "chamfer_ratio")):
+                raise ValueError(f"Unsupported KiCad SMD pad shape {shape!r} on pad {num}")
+            roundness = int(round(float(rr[1]) * 200)) if rr else 0
+            if shape in ("circle", "oval"):
+                roundness = 100
             smds.append({"name": num, "x": _r(x), "y": _r(y), "dx": _r(w), "dy": _r(h),
-                         "roundness": int(round(float(rr[1]) * 200)) if rr else 0, "rot": rot})
+                         "roundness": roundness, "rot": rot})
         elif oval:
             # a plated slot: Fusion's SLOT pad is `diameter` wide around a slot_length x drill
             # slot (copper length = slot_length + diameter - drill). Verified on 2706.1.14:

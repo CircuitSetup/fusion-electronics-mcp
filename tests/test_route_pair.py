@@ -12,6 +12,10 @@ from test_move_parts import FakeFusion
 
 RULES = ('<param name="mdWireWire" value="0.12mm"/><param name="mdWirePad" value="0.1mm"/>'
          '<param name="mdWireVia" value="0.1mm"/><param name="mdViaVia" value="0.15mm"/>')
+OUTLINE = ('<plain><wire x1="-5" y1="-5" x2="30" y2="-5" width="0" layer="20"/>'
+           '<wire x1="30" y1="-5" x2="30" y2="20" width="0" layer="20"/>'
+           '<wire x1="30" y1="20" x2="-5" y2="20" width="0" layer="20"/>'
+           '<wire x1="-5" y1="20" x2="-5" y2="-5" width="0" layer="20"/></plain>')
 
 
 def board(p_end=(20, 0.25), n_end=(20, -0.25), extra_signals="", classes="", sig_class=""):
@@ -19,7 +23,7 @@ def board(p_end=(20, 0.25), n_end=(20, -0.25), extra_signals="", classes="", sig
     els = "".join(f'<element name="{n}" library="L" package="SMD1" value="" x="{x}" y="{y}"/>'
                   for n, (x, y) in (("P1", (0, 0.25)), ("P2", p_end), ("N1", (0, -0.25)), ("N2", n_end)))
     cls = f' class="{sig_class}"' if sig_class else ""
-    return ET.fromstring(f"""<eagle><drawing><board><plain/>
+    return ET.fromstring(f"""<eagle><drawing><board>{OUTLINE}
 <libraries><library name="L"><packages><package name="SMD1"><smd name="1" x="0" y="0" dx="0.3" dy="0.3" layer="1"/></package></packages></library></libraries>
 <designrules name="t">{RULES}</designrules><classes>{classes}</classes><elements>{els}</elements><signals>
 <signal name="DP"{cls}><contactref element="P1" pad="1"/><contactref element="P2" pad="1"/></signal>
@@ -132,6 +136,68 @@ class TuningTest(unittest.TestCase):
 
 
 class ClearanceTest(unittest.TestCase):
+    def outline(self, pts):
+        root = board()
+        plain = root.find(".//plain")
+        plain.clear()
+        for (x, y), (xx, yy) in zip(pts, pts[1:] + pts[:1]):
+            ET.SubElement(plain, "wire", x1=str(x), y1=str(y), x2=str(xx), y2=str(yy), width="0", layer="20")
+        return root
+
+    def test_pair_and_bus_refuse_crossing_notch(self):
+        from fusion_offline.bus import plan_bus
+        root = self.outline([(-2, -2), (22, -2), (22, 2), (11, 2), (11, -1), (9, -1), (9, 2), (-2, 2)])
+        self.assertFalse(plan(root)["ok"])
+        bus = plan_bus(root, ["A"], CL, 0.5, 0.2, 16, {"A": CL})
+        self.assertTrue(any("edge" in problem for problem in bus["problems"]), bus)
+        fake = FakeFusion(root)
+        with mock.patch.object(S, "session", Session(fake)), mock.patch.object(S, "_v2_rules", return_value=(None, "test")):
+            self.assertFalse(S.route_pair("DP", "DN", CL, 0.2, 0.3)["written"])
+            self.assertFalse(S.lay_bus(["DP"], CL, layer="bottom", dry_run=False)["written"])
+        self.assertFalse(fake.ran)
+
+    def test_bus_swept_width_and_edge_rule(self):
+        from fusion_offline.bus import plan_bus
+        root = self.outline([(-2, -2), (22, -2), (22, 0.25), (-2, 0.25)])
+        ET.SubElement(root.find(".//designrules"), "param", name="mdCopperDimension", value="0.2mm")
+        self.assertTrue(plan_bus(root, ["A"], CL, 0.5, 0.2, 16, {"A": CL})["problems"])
+
+    def test_pair_via_annulus_and_edge_rule(self):
+        root = self.outline([(-2, -2), (22, -2), (22, 0.72), (-2, 0.72)])
+        ET.SubElement(root.find(".//designrules"), "param", name="mdCopperDimension", value="0.1mm")
+        result = plan(root, layer_changes=[{"at": [7, 0]}, {"at": [13, 0]}])
+        self.assertFalse(result["ok"])
+        self.assertTrue(plan(root)["ok"])
+
+    def test_major_arc_copper_beyond_the_outline(self):
+        # The 270 degree CCW sweep is centred at (1,-1) and dips below -2.
+        outline = [(-1, -2), (3, -2), (3, 4), (-1, 4)]
+        self.assertIsNotNone(PR.edge_conflict(outline, [(0, 0), (2, 0, 270)], 0.1))
+        self.assertIsNone(PR.edge_conflict(outline, [(0, 0), (2, 0)], 0.1))
+
+    def test_missing_curved_or_multiple_contours_refuse_planning(self):
+        from fusion_offline.bus import plan_bus
+        for kind in ("missing", "arc", "cutout"):
+            root = board()
+            plain = root.find(".//plain")
+            if kind == "missing":
+                plain.clear()
+            elif kind == "arc":
+                plain[0].set("curve", "60")
+            else:
+                plain.extend(self.outline([(8, -1), (11, -1), (11, 1), (8, 1)]).find(".//plain"))
+            for planner in (lambda: plan(root), lambda: plan_bus(root, ["A"], CL, 0.5, 0.2, 16, {"A": CL})):
+                with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "outline"):
+                    planner()
+
+    def test_smd_endpoints_must_meet_copper_on_their_side(self):
+        root = board()
+        self.assertFalse(plan(root, layer=16, other_layer=1)["ok"])
+        self.assertFalse(plan(root, layer_changes=[{"at": [7, 0]}])["ok"])
+        for ref in ("P2", "N2"):
+            root.find(f".//element[@name='{ref}']").set("rot", "MR0")
+        self.assertTrue(plan(root, layer_changes=[{"at": [7, 0]}])["ok"])
+
     NEIGHBOUR = '<signal name="X"><wire x1="5" y1="0.67" x2="15" y2="0.67" width="0.2" layer="1"/></signal>'
 
     def test_neighbour_net_class_clearance_is_enforced(self):

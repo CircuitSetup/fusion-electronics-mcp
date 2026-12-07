@@ -407,6 +407,29 @@ def _seg_dist(p1, p2, p3, p4) -> float:
     return min(pd(p1, p3, p4), pd(p2, p3, p4), pd(p3, p1, p2), pd(p4, p1, p2))
 
 
+def edge_conflict(outline, points, radius):
+    """First route span whose swept copper and clearance cannot fit inside the outline."""
+    from .part_placement import _edge_clear
+
+    if len(points) == 1:
+        return None if _edge_clear(points, outline, radius) else points[0]
+    for a, b in zip(points, points[1:]):
+        sweep = abs(math.radians(_curve(b)))
+        if not sweep:
+            if not _edge_clear([a[:2], b[:2]], outline, radius):
+                return a[:2]
+            continue
+        # Enclose each short arc with a chord widened by its maximum deviation.
+        count = max(1, math.ceil(_seg_len(a, b) / 0.1), math.ceil(sweep / (math.pi / 4)))
+        arc_radius = math.dist(a[:2], b[:2]) / (2 * math.sin(sweep / 2))
+        sagitta = 2 * arc_radius * math.sin(sweep / (4 * count)) ** 2
+        arc = _arc_points(a, b, count)
+        for start, end in zip(arc, arc[1:]):
+            if not _edge_clear([start, end], outline, radius + sagitta):
+                return start
+    return None
+
+
 def _check(net, traces, vias, width, via_d, obstacles, clearance, step=0.05):
     """Planned copper against other nets' copper, holes and keepouts. clearance: mm, or a
     function of the obstacle (per-net class clearances)."""
@@ -844,7 +867,10 @@ def plan_pair(root: ET.Element, p_net: str, n_net: str, centreline, width: float
     if layer not in layer_depths or other_layer not in layer_depths:
         raise ValueError(f"layer {layer} or {other_layer} is not a copper layer of the board's stack")
     barrel = abs(layer_depths[layer] - layer_depths[other_layer])
-    obs, rules, outline = board_obstacles(root)
+    from .compiler.validate import _outline
+    outline = _outline(root.find("./drawing/board"))
+    obs, rules, _ = board_obstacles(root)
+    edge_gap = _mm(rules.get("mdCopperDimension"), 0.3)
     changes = list(layer_changes or [])
     uses_vias = changes or any(isinstance(q, dict) for path in (p_head, n_head, p_tail, n_tail) for q in path or [])
     if uses_vias:
@@ -894,10 +920,14 @@ def plan_pair(root: ET.Element, p_net: str, n_net: str, centreline, width: float
         change_at = {}
 
     def ends(net):
-        a, b = [(x, y) for x, y, _ in pads[net]]
+        a, b = pads[net]
         c0, c1 = c[0][:2], c[-1][:2]
-        return (a, b) if math.dist(a, c0) + math.dist(b, c1) <= math.dist(b, c0) + math.dist(a, c1) else (b, a)
-    (ps, pe), (ns, ne) = ends(p_net), ends(n_net)
+        forward = math.dist(a[:2], c0) + math.dist(b[:2], c1)
+        reverse = math.dist(b[:2], c0) + math.dist(a[:2], c1)
+        return (a, b) if forward <= reverse else (b, a)
+    p_pads, n_pads = ends(p_net), ends(n_net)
+    ps, pe = (pad[:2] for pad in p_pads)
+    ns, ne = (pad[:2] for pad in n_pads)
     left, right = offset_path(c, half), offset_path(c, -half)
     p_left = math.dist(left[0], ps) + math.dist(right[0], ns) <= math.dist(right[0], ps) + math.dist(left[0], ns)
     pt, nt = (left, right) if p_left else (right, left)
@@ -1047,6 +1077,26 @@ def plan_pair(root: ET.Element, p_net: str, n_net: str, centreline, width: float
             sq = explain_squeeze(x, y, cf["net"], cf["layer"], obs, width, need, min_width, partner, gap, neck_down)
             if sq:
                 cf["squeeze"] = sq
+    for net, tw, vs, endpoints in ((p_net, p_tw, p_v, p_pads), (n_net, n_tw, n_v, n_pads)):
+        for index, (x, y, pad) in zip((0, -1), endpoints):
+            endpoint_layer = layer if index == 0 or len(vs) % 2 == 0 else other_layer
+            if pad.layers is not None and endpoint_layer not in pad.layers:
+                # A via on the pad itself connects it to the opposite surface.
+                if not (pad.layers.intersection((layer, other_layer)) and
+                        any(math.dist((x, y), v) < 1e-4 for v in vs)):
+                    conflicts.append({"net": net, "at": [x, y], "layer": endpoint_layer, "with": "pad layer",
+                                      "note": f"route ends on layer {endpoint_layer}, pad is on {sorted(pad.layers)}"})
+        for route_layer, points, trace_width in tw:
+            emitted = [tuple(round(v, 4) for v in p) for p in points]
+            at = edge_conflict(outline, emitted, round(trace_width, 4) / 2 + edge_gap)
+            if at is not None:
+                conflicts.append({"net": net, "at": list(at), "layer": route_layer, "with": "board edge",
+                                  "note": "trace violates the board outline or copper-to-edge clearance"})
+        for x, y in vs:
+            at = (round(x, 4), round(y, 4))
+            if edge_conflict(outline, [at], via_diameter / 2 + edge_gap) is not None:
+                conflicts.append({"net": net, "at": list(at), "with": "board edge",
+                                  "note": "via violates the board outline or copper-to-edge clearance"})
     if same_net_gap:
         conflicts += same_net_spacing(p_net, p_tr, width, same_net_gap)
         conflicts += same_net_spacing(n_net, n_tr, width, same_net_gap)

@@ -25,6 +25,10 @@ def evidence():
 
 
 class EditWidthsTest(unittest.TestCase):
+    def test_removed_trunk_survives_remaining_narrow_pad_escape(self):
+        root = board(wires='<wire x1="8" y1="0" x2="8.3" y2="0" width="0.15" layer="1"/>')
+        self.assertEqual(edit_trace_width(root, "VCC", {}, previous_width=0.8), 0.8)
+
     def test_existing_signal_width_is_preserved_below_default(self):
         root = board(wires='<wire x1="0" y1="0" x2="8" y2="0" width="0.2" layer="1"/>')
         self.assertEqual(edit_trace_width(root, "VCC", {}), 0.2)

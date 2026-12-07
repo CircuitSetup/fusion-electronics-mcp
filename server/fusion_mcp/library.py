@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 from .commands import n, q
 from fusion_offline.kicad_import import validate_pad_names
-from fusion_offline.eagle import Pad
+from fusion_offline.eagle import Pad, parse_rot
 
 from . import data_dir
 
@@ -94,7 +94,7 @@ class Library:
 
 
 def same_package(el, pkg: dict, tol: float = 0.02) -> bool:
-    """Compare declared pad parameters for reuse, including SLOT shape, length and axis.
+    """Compare pad geometry for reuse, including SMD side and SLOT shape, length and axis.
     Matching XML fields do not certify native SLOT extents or manufactured cuts."""
     def key(name, x, y, a, b):
         return (str(name).upper(), round(float(x) / tol), round(float(y) / tol), round(float(a) / tol), round(float(b) / tol))
@@ -102,13 +102,23 @@ def same_package(el, pkg: dict, tol: float = 0.02) -> bool:
         period = {"round": 1, "square": 90, "octagon": 45, "slot": 180, "long": 180}.get(p.shape, 360)
         return key(p.name, p.x, p.y, p.drill, p.diameter) + (p.shape, round((p.rot % period) / tol),
                                                          round(p.slot_length / tol) if p.slot_length is not None else None)
+    def smd_key(name, x, y, dx, dy, layer, roundness, angle, mirrored=False):
+        square = abs(float(dx) - float(dy)) <= tol
+        period = 90 if square else 180
+        orientation = 0 if square and roundness == 100 else round((angle % period) / tol) % round(period / tol)
+        return key(name, x, y, dx, dy) + (layer, roundness, orientation, mirrored)
+
     got_pads = [Pad.from_xml(p) for p in el.findall("pad")]
     want_pads = [Pad(p["name"], p["x"], p["y"], p["drill"], p.get("diameter", 0),
                      p.get("shape", "round"), p.get("rot", 0), p.get("slot_length")) for p in pkg.get("pads", [])]
     if any(p.shape == "slot" and p.slot_length is None for p in got_pads + want_pads):
         return False
-    got = sorted(key(s.get("name"), s.get("x"), s.get("y"), s.get("dx"), s.get("dy")) for s in el.findall("smd"))
-    want = sorted(key(s["name"], s["x"], s["y"], s["dx"], s["dy"]) for s in pkg.get("smds", []))
+    got = sorted(smd_key(s.get("name"), s.get("x"), s.get("y"), s.get("dx"), s.get("dy"),
+                         int(s.get("layer", "1")), float(s.get("roundness", "0")), *parse_rot(s.get("rot")))
+                 for s in el.findall("smd"))
+    # Package scripts draw these pads unmirrored on layer 1.
+    want = sorted(smd_key(s["name"], s["x"], s["y"], s["dx"], s["dy"], 1, s.get("roundness", 0), s.get("rot", 0))
+                  for s in pkg.get("smds", []))
     return got == want and sorted(map(pad_key, got_pads)) == sorted(map(pad_key, want_pads))
 
 

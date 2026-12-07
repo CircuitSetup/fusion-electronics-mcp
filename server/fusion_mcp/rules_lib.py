@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
+from pathlib import Path
 
 from fusion_offline import stackup as SU
 
@@ -26,7 +26,7 @@ def catalog() -> list[dict]:
         if not f.endswith(".edru"):
             continue
         path = os.path.join(rdir, f)
-        raw = open(path, "rb").read()
+        raw = Path(path).read_bytes()
         text = raw.decode("utf-8", "replace")
         st = SU.parse_stackup(raw)
         name = (re.search(r'<designrules name="([^"]*)"', text) or [None, f[:-5]])[1]
@@ -47,10 +47,22 @@ def catalog() -> list[dict]:
 
 
 def copy_to(folder: str) -> list[str]:
-    os.makedirs(folder, exist_ok=True)
-    done = []
-    for sub in ("rules", "stackups"):
-        for f in os.listdir(os.path.join(DATA, sub)):
-            shutil.copy2(os.path.join(DATA, sub, f), os.path.join(folder, f))
-            done.append(os.path.join(folder, f))
-    return done
+    """Copy bundled presets without replacing user presets with the same name."""
+    destination = Path(folder)
+    destination.mkdir(parents=True, exist_ok=True)
+    sources = [p for sub in ("rules", "stackups") for p in sorted(Path(DATA, sub).iterdir())]
+    pending = []
+    for source in sources:
+        target = destination / source.name
+        content = source.read_bytes()
+        try:
+            existing = target.read_bytes()
+        except FileNotFoundError:
+            pending.append((target, content))
+        else:
+            if existing != content:
+                raise ValueError(f"Preset already exists with different contents: {target}")
+    for target, content in pending:
+        with target.open("xb") as output:
+            output.write(content)
+    return [str(destination / source.name) for source in sources]

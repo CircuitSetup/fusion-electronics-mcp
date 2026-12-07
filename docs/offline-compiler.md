@@ -196,6 +196,7 @@ ordinary default-class traces without individual policies. `extra_nets` can incl
 existing open net in the repair. Per-net `current` evidence uses the same format as compiler
 routing. New copper respects the board and class minima, explicit width floor, widest
 existing same-net copper on permitted layers, and any documented current requirement.
+Repair also considers the source trunk width when a narrow pad escape is all that remains.
 For a fresh net with no stronger input the fallback is 0.25 mm. Set
 `require_current_evidence` to require documented loading on all affected nets.
 For a positive declared load, repair tries vias only when `via_plating_mm` is supplied

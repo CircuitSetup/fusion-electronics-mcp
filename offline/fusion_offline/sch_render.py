@@ -89,7 +89,7 @@ def render_svg(d, geo: dict, values: dict, supply_geo: dict, scale: float = 4.0,
         pin = next(iter(g.pins.values()))
         from .symbols import solve
         sx, sy, rot, mir = solve(g, pin.name, (x, y), (-facing[0], -facing[1]))
-        draw_geo(g, sx, sy, rot, mir, {">VALUE": "GND" if kind == "gnd" else net}, PWR)
+        draw_geo(g, sx, sy, rot, mir, {">VALUE": net}, PWR)
     count = Counter()
     for _, pts in d.wires:
         o.append(f'<polyline points="{" ".join(f"{X(p[0])},{Y(p[1])}" for p in pts)}" fill="none" stroke="{WIRE}" '

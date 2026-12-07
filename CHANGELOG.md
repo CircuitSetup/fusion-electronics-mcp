@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Routing and verification safeguards
+
+- Bind native autorouting and staged schematic and library scripts to their intended Fusion documents. Add-in 0.14.27 also validates the exact document family before guarded close.
+- Validate board-edge clearance for pair and bus routes. Preserve source trunk width during offline repairs, check actual pad layers, and keep component sides consistent with placement previews.
+- Include native via stitching in copper checks. Confirm parallel current paths before combining via capacity and report unverified fill or current evidence explicitly.
+- Reject ambiguous KiCad net mapping and unsupported pad or via geometry. Verify imported routes and schematic component values against their source.
+- Align bundled JLC drill and pad-clearance minimums across classic and native rule files.
+
 ### Server-only compiler workflow (0.4.0)
 
 - Compile hash-pinned EAGLE designs into deterministic schematic, board and review artifacts.

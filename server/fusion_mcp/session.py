@@ -95,6 +95,12 @@ class Session:
             raise BridgeOpError("wrong_document", "The linked target document changed")
         return result
 
+    def activate_target(self, editor: str) -> dict:
+        source, target = self.edit_target(editor)
+        if source["document_id"] != target["document_id"]:
+            self.activate(editor, expected_document_id=source["document_id"], target_document_id=target["document_id"])
+        return target
+
     def export(self, kind: str, *, expected_document_id: str | None = None,
                target_document_id: str | None = None) -> bytes:
         args = _document_args(kind, expected_document_id)
@@ -203,8 +209,19 @@ class Session:
                               + f". Check the design; commands sent: {commands}")
         return res
 
-    def run_script(self, script: str, editor: str) -> dict:
-        return self.bridge.call("run_script", {"script": script, "editor": editor}, timeout=180)
+    def run_script(self, script: str, editor: str, *, expected_document_id: str | None = None,
+                   timeout: float = 180, answers=None, forms=None) -> dict:
+        if expected_document_id is None:
+            expected_document_id = self.activate_target(editor)["document_id"]
+        self.require_active(expected_document_id)
+        result = self.bridge.call("run_script", {"script": script, "editor": editor,
+                                  "expected_document_id": expected_document_id}, timeout=timeout,
+                                  answers=answers, forms=forms)
+        self.require_active(expected_document_id)
+        if (not isinstance(result, dict) or result.get("editor") != editor or result.get("raw") != ""
+                or result.get("messages") or any(not d.get("expected") for d in result.get("dialogs", ()))):
+            raise WriteUncertain(f"Fusion did not confirm the script on {editor} {expected_document_id}: {result}")
+        return result
 
     def undo(self, editor: str, *, expected_document_id: str | None = None) -> None:
         self.run("UNDO;", editor, expected_document_id=expected_document_id)

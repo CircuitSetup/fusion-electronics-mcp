@@ -23,9 +23,9 @@ from __future__ import annotations
 import math
 import re
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from .eagle import parse_rot, read_board_xml
+from .eagle import UnverifiedGeometry, parse_rot, read_board_xml
 
 _NUM = re.compile(r"-?\d+(?:\.\d+)?")
 
@@ -92,6 +92,21 @@ class Via:
     drill: float
     extent: str
     diameter: float = 0.0     # 0 = automatic from restring design rules
+    always_stop: bool = False
+
+
+def via_span(stack, extent):
+    """Copper layers the barrel actually traverses, in stack order."""
+    if not extent:
+        return tuple(stack)
+    try:
+        first, last = map(int, extent.split("-"))
+        i, j = stack.index(first), stack.index(last)
+        if i < j:
+            return tuple(stack[i:j + 1])
+    except ValueError:
+        pass
+    raise UnverifiedGeometry(f"Via extent {extent} is not in copper stack order")
 
 
 @dataclass
@@ -114,6 +129,21 @@ class Signal:
     vias: list[Via] = field(default_factory=list)
     polygons: int = 0
     native_stitches: list[NativeViaStitch] = field(default_factory=list)
+
+    def physical_vias(self, stack):
+        """Manual barrels and generated positions, excluding the stitch template itself."""
+        from itertools import chain
+        generated = (replace(stitch.template, x=x, y=y)
+                     for stitch in self.native_stitches for x, y in stitch.positions)
+        seen = {}
+        for via in chain(self.vias, generated):
+            key = via.x, via.y, via_span(stack, via.extent)
+            geometry = via.drill, via.diameter, via.always_stop
+            if key not in seen:
+                seen[key] = geometry
+                yield via
+            elif seen[key] != geometry:
+                raise UnverifiedGeometry(f"Conflicting via definitions at {via.x}, {via.y} on {self.name}")
 
     def length_by_layer(self) -> dict[int, float]:
         out: dict[int, float] = {}
@@ -208,7 +238,8 @@ def _wire(el: ET.Element) -> Wire:
 
 
 def _via(el: ET.Element) -> Via:
-    return Via(_f(el, "x"), _f(el, "y"), _f(el, "drill"), el.get("extent", ""), _f(el, "diameter"))
+    return Via(_f(el, "x"), _f(el, "y"), _f(el, "drill"), el.get("extent", ""), _f(el, "diameter"),
+               el.get("alwaysstop") == "yes")
 
 
 def _native_via_stitch(el: ET.Element) -> NativeViaStitch:

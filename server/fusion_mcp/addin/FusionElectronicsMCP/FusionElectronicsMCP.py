@@ -37,7 +37,7 @@ import uuid
 import adsk.core  # type: ignore
 import adsk.electron  # type: ignore
 
-ADDIN_VERSION = "0.14.26"
+ADDIN_VERSION = "0.14.27"
 PROTOCOL = 1
 EVENT_ID = "fusion_electronics_mcp_bridge"
 DEFAULT_TIMEOUT = 60.0
@@ -367,6 +367,9 @@ def _editor_document(active, kind):
         return None
     if _kind_of(active) == kind:
         return active
+    if kind == "library":
+        libraries = [d for d in _docs() if _kind_of(d) == "library"]
+        return libraries[0] if len(libraries) == 1 else None
     if _kind_of(active) not in _DESIGN_PRODUCTS or kind not in _DESIGN_PRODUCTS:
         return None
     docs = _docs()
@@ -549,6 +552,9 @@ def op_run(args):
 
 
 def op_run_script(args):
+    if not args.get("expected_document_id"):
+        raise BridgeError("bad_args", "A script requires the intended document ID")
+    _check_active_document(args)
     text = args.get("script") or ""
     cmds = validate(text)
     expect = args.get("editor")
@@ -562,7 +568,11 @@ def op_run_script(args):
         f.write(text)
     t0 = time.perf_counter()
     try:
-        raw = _grouped(_product_kind(), lambda: _app.executeTextCommand(f'Electron.runScript "{path}"'))
+        def execute():
+            _check_active_document(args)
+            return _app.executeTextCommand(f'Electron.runScript "{path}"')
+        raw = _grouped(_product_kind(), execute)
+        _check_active_document(args)
     finally:
         with contextlib.suppress(Exception):
             os.remove(path)
@@ -1690,6 +1700,10 @@ def op_close_design(args):
     if len(roots) != 1:
         raise BridgeError("ambiguous", f"more than one open Electronics design matches {name!r}")
     docs = [doc for doc, key in families if _same_family(key, roots[0])]
+    if "expected_document_ids" in args:
+        expected = args["expected_document_ids"]
+        if not isinstance(expected, list) or sorted(_document_id(d) for d in docs) != sorted(expected):
+            raise BridgeError("wrong_document", "The family to close differs from the documents opened for validation")
     design = roots[0][1]
     kinds = {_kind_of(doc) for doc in docs}
     if len(kinds) != len(docs):

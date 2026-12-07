@@ -33,7 +33,7 @@ def _f(el, k, d=0.0):
 def _mm(v: str | None, default: float) -> float:
     if not v:
         return default
-    m = re.match(r"\s*(-?\d+(?:\.\d+)?)\s*([a-z]*)", v)
+    m = re.match(r"\s*(-?(?:\d+(?:\.\d*)?|\.\d+))\s*([a-z]*)", v)
     if not m:
         return default
     x, unit = float(m.group(1)), m.group(2)
@@ -225,7 +225,7 @@ def _restrict_shape(shape, stack, source_ref=None, transform=lambda x, y: (x, y)
 def board_obstacles(root: ET.Element, *, checkpoint=None) -> tuple[list[Obstacle], dict, list[tuple[float, float, float, float]]]:
     """(obstacles, rules, outline segments) from a board XML root."""
     board = root.find("./drawing/board")
-    from .annular import copper as annular_copper
+    from .annular import copper as annular_copper, via_copper
     from .design import parse_board_design
     design = parse_board_design(root)
     stack = design.copper_layers
@@ -252,20 +252,18 @@ def board_obstacles(root: ET.Element, *, checkpoint=None) -> tuple[list[Obstacle
             obs.append(Obstacle("seg", s.get("name"), False,
                                 (_f(w, "x1"), _f(w, "y1"), _f(w, "x2"), _f(w, "y2"), _f(w, "width") / 2 + sag),
                                 frozenset({int(w.get("layer"))}), w.get("mcp_conn")))
-        via_rows = [(_f(v, "x"), _f(v, "y"), _f(v, "drill"), _f(v, "diameter"), v.get("mcp_conn"))
-                    for v in s.iterfind("via")]
-        for native in design.signals[s.get("name", "")].native_stitches:
-            via_rows.extend((x, y, native.template.drill, native.template.diameter, None)
-                            for x, y in native.positions)
-        for x, y, drill, diameter, tag in via_rows:
+        signal = design.signals[s.get("name", "")]
+        tags = {id(via): node.get("mcp_conn") for via, node in zip(signal.vias, s.iterfind("via"))}
+        for via in signal.physical_vias(stack):
             if checkpoint:
                 checkpoint()
-            diameters = annular_copper(rules, "Via", drill, diameter, len(stack) > 2)
-            for side, layers in (("outer", (stack[0], stack[-1])), ("inner", stack[1:-1])):
+            diameters = via_copper(rules, via, stack)
+            for side in ((stack[0], stack[-1]), stack[1:-1]):
+                layers = tuple(layer for layer in side if layer in diameters)
                 if layers:
                     obs.append(Obstacle("circle", s.get("name"), False,
-                                        (x, y, diameters[side] / 2),
-                                        frozenset(layers), tag, is_via=True))
+                                        (via.x, via.y, diameters[layers[0]] / 2),
+                                        frozenset(layers), tags.get(id(via)), is_via=True))
     pkgs = {}
     for lib in board.iterfind("./libraries/library"):
         if checkpoint:

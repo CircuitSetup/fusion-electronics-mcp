@@ -82,6 +82,10 @@ class FreePartsTest(unittest.TestCase):
 
 
 class CriticalTest(unittest.TestCase):
+    def test_ground_to_ground_capacitor(self):
+        root = board(el("C1", 10, 10), {"AGND": [("C1", "1")], "DGND": [("C1", "2")]})
+        self.assertEqual(PP.tidy(root)["critical_count"], 0)
+
     def test_pair_group_moves_as_one(self):
         # R28/R29 series on USB_P/USB_N and D1 (TVS) from USB_P to GND, all 0.05 mm off the grid in x
         parts = el("R28", 10.05, 10) + el("R29", 10.05, 11) + el("D1", 13.05, 10)

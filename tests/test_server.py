@@ -116,7 +116,9 @@ class LibraryTest(unittest.TestCase):
         self.assertIn(f"PACKAGE '{pkg['name']}'", s)       # but the device still uses it
         el = ET.Element("package", name=pkg["name"].upper())
         for d in pkg["smds"]:
-            ET.SubElement(el, "smd", name=d["name"], x=str(d["x"]), y=str(d["y"]), dx=str(d["dx"]), dy=str(d["dy"]))
+            ET.SubElement(el, "smd", name=d["name"], x=str(d["x"]), y=str(d["y"]),
+                          dx=str(d["dx"]), dy=str(d["dy"]), layer="1",
+                          roundness=str(d.get("roundness", 0)), rot=f"R{d.get('rot', 0)}")
         self.assertTrue(same_package(el, pkg))
         el.find("smd").set("x", str(float(pkg["smds"][0]["x"]) + 0.5))
         self.assertFalse(same_package(el, pkg))            # different pads under the same name
@@ -505,6 +507,42 @@ class TransportTest(unittest.TestCase):
 
 
 class RuleLibraryTest(unittest.TestCase):
+    def test_copy_refuses_to_replace_a_local_preset(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from fusion_mcp import rules_lib
+
+        with TemporaryDirectory() as directory:
+            destination = Path(directory)
+            customized = destination / "JLC 2-layer 1.6mm.edru"
+            customized.write_text("local rules", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Preset already exists"):
+                rules_lib.copy_to(directory)
+            self.assertEqual(customized.read_text(encoding="utf-8"), "local rules")
+            self.assertEqual(list(destination.iterdir()), [customized])
+
+        with TemporaryDirectory() as directory:
+            copied = rules_lib.copy_to(directory)
+            self.assertTrue(copied)
+            self.assertEqual(rules_lib.copy_to(directory), copied)
+
+    def test_bundled_classic_and_native_fabrication_minimums_agree(self):
+        from pathlib import Path
+        import xml.etree.ElementTree as ET
+        from fusion_mcp import rules_lib
+
+        presets = sorted(Path(rules_lib.DATA, "rules").glob("*.edru"))
+        self.assertTrue(presets)
+        for path in presets:
+            with self.subTest(preset=path.name):
+                rules = ET.parse(path).getroot().find("designrules")
+                for param, rule, expected in (("msDrill", "minimum-drill-size-1", "0.3mm"),
+                                              ("mdPadPad", "copper-clearance-4", "0.15mm")):
+                    self.assertEqual(rules.find(f"param[@name='{param}']").get("value"), expected)
+                    active = rules.find(f"rules/rule[@name='{rule}']")
+                    self.assertEqual(active.get("enabled"), "yes")
+                    self.assertEqual(active.get("value"), expected)
+
     def test_bundled_rule_sets(self):
         from fusion_mcp import rules_lib
         sets = {r["name"]: r for r in rules_lib.catalog()}

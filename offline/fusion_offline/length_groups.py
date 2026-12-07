@@ -16,7 +16,7 @@ import re
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 
-from .design import parse_board_design
+from .design import parse_board_design, via_span
 
 SERIES = ("R", "C", "L", "FB")
 DEFAULT_THICKNESS_MM = 1.6
@@ -55,16 +55,19 @@ def via_barrels(root: ET.Element, net: str, depths: dict[int, float], board=None
     from . import footprints as FP
     b = board or parse_board_design(root)
     s = b.signals[net]
+    stack = b.copper_layers
+    vias = list(s.physical_vias(stack))
     mine = set(s.contacts)
-    smd = [(x, y, 16 if side == "bottom" else 1) for ref, pad, x, y, side in FP.pad_names(root)
-           if side != "both" and (ref, pad) in mine] if s.vias else []
+    smd = [(x, y, stack[-1] if side == "bottom" else stack[0]) for ref, pad, x, y, side in FP.pad_names(root)
+           if side != "both" and (ref, pad) in mine] if vias else []
     out = []
-    for v in s.vias:
+    for v in vias:
+        supported = set(via_span(stack, v.extent)) & depths.keys()
         tol = max(v.drill / 2, 0.05)
-        lays = {w.layer for w in s.wires if w.layer in depths and
+        lays = {w.layer for w in s.wires if w.layer in supported and
                 min(math.dist((v.x, v.y), (w.x1, w.y1)), math.dist((v.x, v.y), (w.x2, w.y2))) <= tol}
-        lays |= {l for x, y, l in smd if math.dist((v.x, v.y), (x, y)) <= tol}
-        zs = [depths[l] for l in lays if l in depths]
+        lays |= {l for x, y, l in smd if l in supported and math.dist((v.x, v.y), (x, y)) <= tol}
+        zs = [depths[l] for l in lays]
         out.append({"at": [v.x, v.y], "layers": sorted(lays),
                     "barrel_mm": round(max(zs) - min(zs), 4) if len(zs) >= 2 else 0.0})
     return out
@@ -107,7 +110,8 @@ def path(root: ET.Element, net: str, follow: bool = True, depths: dict[int, floa
     nets, parts = [net], []
     if follow:
         for direction in (0, 1):
-            cur, came = net, None
+            cur = net
+            came = parts[0] if direction and parts else None
             while True:
                 step = through(cur, came)
                 if step is None or step[1] in nets:
