@@ -179,6 +179,25 @@ class StackupTest(unittest.TestCase):
         self.assertIn("Core", r["reference"])
         self.assertTrue(50 < r["zdiff_ohm"] < 150)
 
+    def test_pair_gap_uses_each_segment_width_and_the_measured_layer(self):
+        from fusion_offline import stackup as ST
+        b = D.parse_board_design(load("mini.brd"))
+        p, n = b.signals["D_P"], b.signals["D_N"]
+        p.wires = [D.Wire(0, 0, 8, 0, 0.2, 1)]
+        n.wires = [D.Wire(0, 3, 8, 3, 0.1, 1), D.Wire(0, 1, 8, 1, 0.6, 1)]
+        self.assertEqual(si.pair_report(b, "D_P", "D_N")["gap_mm"], 0.6)
+        # Airwires on both nets are much longer than the entire top-layer route.
+        p.wires.append(D.Wire(0, 0, 100, 0, 0, 19))
+        n.wires.append(D.Wire(0, 2, 100, 2, 0, 19))
+        result = si.pair_impedance(b, ST.parse_stackup(self.XML), "D_P", "D_N")
+        self.assertEqual(result["gap_mm"], 0.6)
+        # Top is the dominant layer, but its two equally long gap values each
+        # have fewer samples than the bottom layer's single gap.
+        p.wires = [D.Wire(0, 0, 10, 0, 0.2, 1), D.Wire(0, 0, 8, 0, 0.2, 16)]
+        n.wires = [D.Wire(0, 1, 5, 1, 0.2, 1), D.Wire(5, 2, 10, 2, 0.2, 1),
+                   D.Wire(0, 0.5, 8, 0.5, 0.2, 16)]
+        self.assertEqual(si.pair_impedance(b, ST.parse_stackup(self.XML), "D_P", "D_N")["gap_mm"], 0.8)
+
 
 class StubTest(unittest.TestCase):
     def test_find_stubs(self):
@@ -879,3 +898,16 @@ class ClusterPlaceTest(unittest.TestCase):
         self.assertAlmostEqual(near[1], 16.0, places=3)        # on U1.1's row
         self.assertLess(near[0], 17.5)                          # left of the IC (pin 1 escapes left)
         self.assertLess(far[0], near[0])                        # rail end further out
+
+    def test_place_clusters_preserves_bottom_side_on_write(self):
+        from unittest import mock
+        from fusion_mcp import server
+        from fusion_mcp.session import Session
+        from test_move_parts import FakeFusion
+        root = ET.fromstring(self.BOARD)
+        root.find(".//element[@name='R1']").set("rot", "MR0")
+        fake = FakeFusion(root)
+        with mock.patch.object(server, "session", Session(fake)):
+            result = server.place_clusters(dry_run=False)
+        self.assertIn("R1", result["moves"])
+        self.assertTrue(ET.fromstring(fake.xml).find(".//element[@name='R1']").get("rot").startswith("M"))

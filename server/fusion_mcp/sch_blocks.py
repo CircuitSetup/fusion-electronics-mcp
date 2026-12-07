@@ -16,17 +16,12 @@ Steps, each verified:
 from __future__ import annotations
 
 import os
-import re
 
 from fusion_offline import design as D, sch_layout as L, sch_plan as SP, sch_render as R, sch_wiring as W, symbols as S
 
 from . import commands as C
 
 STAGE_X, STAGE_Y = 600.0, -150.0
-
-
-def safe_net(name: str) -> str:
-    return name if not name.startswith("Net-(") else re.sub(r"[^A-Za-z0-9_+-]", "_", name)[:40]
 
 
 def library_geometry(root) -> dict:
@@ -43,6 +38,30 @@ def split(spec: str) -> tuple[str, str]:
     if not lib:
         raise ValueError(f"{spec!r}: expected DEVICE@LIBRARY")
     return dev, lib
+
+
+def supply_value(sch, ref):
+    part = sch.parts.get(ref)
+    if part is None:
+        return None
+    if part.value:
+        return part.value
+    pins = [p.pin.split("@", 1)[0] for p in sch.pins if p.part == ref and p.direction == "sup"]
+    return pins[0] if len(pins) == 1 else None
+
+
+def supply_mismatches(sch, names):
+    attached = {ref: set() for ref in names}
+    for net, signal in sch.nets.items():
+        for pin in signal.pins:
+            if pin.part in attached:
+                attached[pin.part].add(net)
+    wrong = {}
+    for ref, wanted in names.items():
+        value = supply_value(sch, ref)
+        if value != wanted or attached[ref] != {wanted}:
+            wrong[ref] = {"expected": wanted, "value": value, "nets": sorted(attached[ref])}
+    return wrong
 
 
 def _orient(rot: int, mir: bool) -> str:
@@ -70,9 +89,12 @@ def normalise(d: L.Drawing, geo: dict) -> None:
 
 class BlockSchematic:
     def __init__(self, netlist: dict, part_map: dict, pad_map: dict | None = None, skip=None):
+        from fusion_offline.kicad_pcb import fusion_net_names
+
+        names = fusion_net_names(netlist["nets"])
         self.parts = {r: p for r, p in netlist["parts"].items() if p["pads"] and r not in set(skip or [])}
         self.netlist = {"parts": self.parts,
-                        "nets": {safe_net(n): [x for x in v if x[0] in self.parts] for n, v in netlist["nets"].items()}}
+                        "nets": {names[n]: [x for x in v if x[0] in self.parts] for n, v in netlist["nets"].items()}}
         self.part_map = part_map
         self.pad_map = pad_map or {}
         self.spec = {}
@@ -88,20 +110,25 @@ class BlockSchematic:
         self.plan = SP.plan(self.netlist)
 
     # -- step 1 ------------------------------------------------------------
-    def stage_script(self, existing: set, supplies: list[tuple[str, str]]) -> tuple[str, list[str]]:
-        cmds, staged = [C.GRID, "EDIT .s1;"], []
-        i = 0
+    def stage_script(self, existing: set, supplies: list[tuple[str, str]]) -> tuple[str, dict]:
+        cmds, staged = [C.GRID, "EDIT .s1;"], {}
+        occupied = {r.upper() for r in existing}
         for r in sorted(self.parts):
-            if r in existing:
+            if r.upper() in occupied:
                 continue
             dev, lib = self.spec[r]
-            cmds.append(f"ADD {C.q(dev + '@' + lib)} {C.q(r)} R0 {C.pt(STAGE_X + 40 * (i % 10), STAGE_Y - 40 * (i // 10))};")
-            staged.append(r)
-            i += 1
+            i = len(staged)
+            staged[r] = (dev, lib, STAGE_X + 40 * (i % 10), STAGE_Y - 40 * (i // 10))
+            occupied.add(r.upper())
+        number = 1
         for k, (dev, lib) in enumerate(supplies):
-            name = f"MCPSTAGE{k + 1}"
-            cmds.append(f"ADD {C.q(dev + '@' + lib)} {C.q(name)} R0 {C.pt(STAGE_X - 40, STAGE_Y - 40 * k)};")
-            staged.append(name)
+            while f"MCPSTAGE{number}" in occupied:
+                number += 1
+            name = f"MCPSTAGE{number}"
+            staged[name] = (dev, lib, STAGE_X - 40, STAGE_Y - 40 * k)
+            number += 1
+        for name, (dev, lib, x, y) in staged.items():
+            cmds.append(f"ADD {C.q(dev + '@' + lib)} {C.q(name)} R0 {C.pt(x, y)};")
         return " ".join(cmds), staged
 
     def pad_nets(self, geo: dict) -> tuple[dict, list[str]]:
@@ -147,8 +174,10 @@ class BlockSchematic:
         sheets: dict[int, L.Drawing] = {}
         for (name, d), (sh, dx, dy) in zip(blocks, spots):
             sheets.setdefault(sh, L.Drawing()).merge(d.moved(dx, dy))
+        for drawing in sheets.values():
+            drawing.wires = split_at_ends(_snap_to_pins(drawing, geo))
         checks = {sh: L.check(d, geo, pad_net, set(d.parts), supply_geo) for sh, d in sheets.items()}
-        self.pad_net, self.values, self.geo = pad_net, values, geo
+        self.pad_net, self.values = pad_net, values
         return sheets, checks, notes, [(n, sh) for (n, _), (sh, _, _) in zip(blocks, spots)]
 
     def preview(self, sheets: dict, geo: dict, supply_geo: dict, path: str) -> str:
@@ -164,7 +193,7 @@ class BlockSchematic:
 
     # -- steps 3 and 4 -----------------------------------------------------
     def place_script(self, sheets: dict, existing_sheets: int, frame: str | None, power: dict,
-                     first_supply: int) -> tuple[list[tuple[int, str]], dict]:
+                     first_supply: int, *, staged_parts: dict) -> tuple[list[tuple[int, str]], dict]:
         """Per-sheet ADD scripts (parts, power symbols + values). power: {'gnd': (dev, lib),
         'bar': (dev, lib), 'rails': {net: (dev, lib)}}. Returns scripts and supply names."""
         out, names = [], {}
@@ -178,6 +207,12 @@ class BlockSchematic:
             for ref, (x, y, rot, mir) in sorted(d.parts.items()):
                 dev, lib = self.spec[ref]
                 cmds.append(f"ADD {C.q(dev + '@' + lib)} {C.q(ref)} {_orient(rot, mir)} {C.pt(x, y)};")
+                authored = self.parts[ref]["value"]
+                observed = staged_parts[ref]
+                if authored and authored != observed.value:
+                    if not observed.user_value:
+                        raise ValueError(f"{ref} has fixed library value {observed.value!r}; the netlist requests {authored!r}")
+                    values.append(f"VALUE {C.q(ref)} {C.q(authored)};")
             for net, kind, x, y, facing in d.supplies:
                 dev, lib = power["rails"].get(net) or power[kind]
                 g = power["geo"][kind]
@@ -186,8 +221,7 @@ class BlockSchematic:
                 name = f"SUPPLY{k}"
                 k += 1
                 cmds.append(f"ADD {C.q(dev + '@' + lib)} {C.q(name)} {_orient(rot, mir)} {C.pt(ox, oy)};")
-                default_value = "GND" if kind == "gnd" else dev
-                if net not in power["rails"] and net != default_value:
+                if net != power["defaults"].get((dev, lib)):
                     values.append(f"VALUE {C.q(name)} {C.q(net)};")
                 names[name] = net
             out.append((sh, " ".join(cmds)))
@@ -197,14 +231,12 @@ class BlockSchematic:
                 out.append((sh, " ".join(values)))
         return out, names
 
-    def wire_scripts(self, sheets: dict, geo: dict | None = None) -> list[tuple[int, str]]:
-        geo = geo if geo is not None else getattr(self, "geo", None)
+    def wire_scripts(self, sheets: dict) -> list[tuple[int, str]]:
         out = []
         for sh, d in sorted(sheets.items()):
             cmds = [C.GRID, f"EDIT .s{sh};"]
             count: dict = {}
-            wires = _snap_to_pins(d, geo) if geo else d.wires
-            for net, pts in split_at_ends(wires):
+            for net, pts in split_at_ends(d.wires):
                 if len(pts) < 2 or all(abs(p[0] - pts[0][0]) < 1e-6 and abs(p[1] - pts[0][1]) < 1e-6 for p in pts):
                     continue
                 # one NET per segment: a NET stops where it meets an existing wire (EAGLE),
@@ -244,7 +276,7 @@ class BlockSchematic:
         actual = root.findall('./drawing/schematic/sheets/sheet')
         for sh, drawing in sorted(sheets.items()):
             nets = {n.get('name'): W.edges(n) for n in actual[sh-1].findall('./nets/net')} if sh <= len(actual) else {}
-            for net, points in _snap_to_pins(drawing, self.geo):
+            for net, points in drawing.wires:
                 if any(not W.covered(a, b, nets.get(net, [])) for a, b in zip(points, points[1:])):
                     wire_mismatch.append(f'sheet {sh}: {net} wire geometry differs from the preview')
         return {"ok": not wrong and not missing and not wire_mismatch,

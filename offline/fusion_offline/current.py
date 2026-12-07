@@ -20,11 +20,11 @@ from __future__ import annotations
 import math
 import xml.etree.ElementTree as ET
 
-from .design import parse_board_design
+from .design import parse_board_design, via_span
+from .pour_clearance import _seg_dist
 
 K_OUTER, K_INNER = 0.048, 0.024
-TRANSITION_RADIUS_MM = 2.0     # vias of a net this close together share one layer change
-SHORT_LINK_MM = 5.0            # or joined by one same-layer segment no longer than this
+TRANSITION_RADIUS_MM = 2.0     # maximum separation within a local parallel bank
 
 
 def ipc2221_width(current_a: float, delta_t_c: float, copper_mm: float, outer: bool) -> float:
@@ -45,41 +45,62 @@ def ipc2221_via_current(drill_mm: float = 0.3, plating_mm: float = 0.025, delta_
     return K_INNER * delta_t_c ** 0.44 * (area_mm2 / 0.0254 ** 2) ** 0.725
 
 
-def via_transitions(vias: list, wires: list) -> list[list]:
-    """Group a net's vias into layer changes: vias within TRANSITION_RADIUS_MM of each other, or
-    joined end to end by one same-layer segment no longer than SHORT_LINK_MM, count as one
-    transition (vias side by side sharing the current). Returns the groups, largest first."""
-    n = len(vias)
-    parent = list(range(n))
+def via_transitions(vias: list, wires: list, stack=(1, 16), poured=()) -> list[list]:
+    """Credit nearby barrels only when straight copper joins them on both transition layers."""
+    groups, _ = _via_topology(vias, wires, stack, poured)
+    return groups
 
-    def find(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
 
-    def join(i, j):
-        parent[find(i)] = find(j)
+def _via_topology(vias, wires, stack, poured):
+    parent = {}
 
-    def at(v, x, y):
-        return math.hypot(v.x - x, v.y - y) <= max(v.drill, v.diameter or 0.0) / 2 + 0.05
+    def component(node):
+        parent.setdefault(node, node)
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
 
-    for i in range(n):
-        for j in range(i + 1, n):
-            if math.hypot(vias[i].x - vias[j].x, vias[i].y - vias[j].y) <= TRANSITION_RADIUS_MM + 1e-9:
-                join(i, j)
+    spans = [via_span(stack, v.extent) for v in vias]
+    contacts = [set() for v in vias]
     for w in wires:
-        if w.layer == 19 or w.length > SHORT_LINK_MM:
+        if w.layer not in stack or w.width <= 0 or w.curve:
             continue
-        a = [i for i in range(n) if at(vias[i], w.x1, w.y1)]
-        b = [i for i in range(n) if at(vias[i], w.x2, w.y2)]
-        for i in a:
-            for j in b:
-                join(i, j)
-    groups: dict[int, list] = {}
-    for i in range(n):
-        groups.setdefault(find(i), []).append(vias[i])
-    return sorted(groups.values(), key=len, reverse=True)
+        a, b = (w.x1, w.y1), (w.x2, w.y2)
+        start = (w.layer, *a)
+        parent[component((w.layer, *b))] = component(start)
+        for i, v in enumerate(vias):
+            if w.layer in spans[i] and _seg_dist((v.x, v.y), a, b) <= 1e-7:
+                contacts[i].add(w.layer)
+                parent[component((w.layer, v.x, v.y))] = component(start)
+
+    banks = {}
+    single = []
+    verified = True
+    for i, via in enumerate(vias):
+        layers = contacts[i]
+        # Additional possible plane connections or missing trace evidence leave sharing unproven.
+        if len(layers) != 2 or (set(spans[i]) & set(poured)) - layers:
+            verified = False
+            single.append([via])
+            continue
+        key = (spans[i], tuple(component((l, via.x, via.y)) for l in sorted(layers)))
+        groups = banks.setdefault(key, [])
+        group = next((g for g in groups if all(
+            0 < math.hypot(v.x - via.x, v.y - via.y) <= TRANSITION_RADIUS_MM for v in g)), None)
+        if group is None:
+            groups.append([via])
+        else:
+            group.append(via)
+    # After determining parallel banks, join only the copper islands touched by each barrel.
+    for via, layers in zip(vias, contacts):
+        nodes = [(layer, via.x, via.y) for layer in layers]
+        for node in nodes[1:]:
+            parent[component(node)] = component(nodes[0])
+    islands = {component((w.layer, x, y)) for w in wires if w.layer in stack
+               for x, y in ((w.x1, w.y1), (w.x2, w.y2))}
+    verified = verified and len(islands) == 1
+    return sorted(single + [g for groups in banks.values() for g in groups], key=len, reverse=True), verified
 
 
 def copper_by_layer(board_root: ET.Element, stack_copper_mm: list[float] | None = None) -> dict[int, dict]:
@@ -151,7 +172,7 @@ def edit_trace_width(root: ET.Element, net: str, policy: dict, *, previous_width
     class_width = design.classes.get(int(class_number))
     class_width = class_width.width if class_width is not None else 0
     existing = [wire.width for wire in design.signals[net].wires if wire.layer in allowed]
-    if not existing and previous_width:
+    if previous_width:
         existing.append(previous_width)
     for width in existing:
         if not math.isfinite(width) or width <= 0:
@@ -171,9 +192,8 @@ def check(board_root: ET.Element, currents: dict[str, dict], copper: dict[int, d
     layer, undersized segments (where), and its vias. Vias are grouped into layer changes
     (via_transitions) and each change must have ceil(current / via_current_a) vias, since the
     whole current passes through each one (conservative where the net branches). via_current_a
-    defaults to 1 A: IPC-2221 on a 0.3 mm, 25 um barrel at 10 degC, rounded up from about 0.9 A
-    (see the module notes and ipc2221_via_current). Layers where the net has a pour are not
-    judged by trace width."""
+    defaults to 0.8 A (see ipc2221_via_current). A polygon outline alone does not establish
+    a conducting bypass around an undersized trace."""
     b = parse_board_design(board_root)
     out = []
     for net, spec in sorted(currents.items()):
@@ -185,9 +205,11 @@ def check(board_root: ET.Element, currents: dict[str, dict], copper: dict[int, d
         need = required(amps, dt, copper)
         poured = {int(pg.get("layer")) for sg in board_root.iter("signal") if sg.get("name") == net
                   for pg in sg.iter("polygon")}
-        if not s.vias and not poured and not any(w.layer != 19 for w in s.wires):
+        vias = list(s.physical_vias(b.copper_layers))
+        if not vias and not any(w.layer in need for w in s.wires):
             out.append({"net": net, "current_a": amps, "delta_t_c": dt, "required_width_mm": need, "ok": None,
-                        "status": "not routed: nothing checked", "problems": [], "unrouted": True})
+                        "status": "pour current path unverified" if poured else "not routed: nothing checked",
+                        "problems": [], "unrouted": True})
             continue
         problems, narrowest = [], {}
         for w in s.wires:
@@ -196,27 +218,40 @@ def check(board_root: ET.Element, currents: dict[str, dict], copper: dict[int, d
             if w.layer not in narrowest or w.width < narrowest[w.layer]["width_mm"]:
                 narrowest[w.layer] = {"width_mm": round(w.width, 3), "at": [round(w.x1, 3), round(w.y1, 3)]}
         for lay, nw in sorted(narrowest.items()):
-            if lay in poured:
-                continue
             if nw["width_mm"] < need[lay] - 1e-4:
                 n_bad = sum(1 for w in s.wires if w.layer == lay and w.width < need[lay] - 1e-4)
                 problems.append(f"{n_bad} segment(s) on {copper[lay]['name']} narrower than {need[lay]} mm "
                                 f"(narrowest {nw['width_mm']} mm at {nw['at']})")
-        layers_used = {w.layer for w in s.wires if w.layer != 19}
+        layers_used = {w.layer for w in s.wires if w.layer in need}
         vias_needed = math.ceil(amps / via_current_a - 1e-9)
-        transitions = via_transitions(s.vias, s.wires) if s.vias else []
+        transitions, connected = _via_topology(vias, s.wires, b.copper_layers, poured) if vias else ([], True)
         short = [g for g in transitions if len(g) < vias_needed]
+        unrouted = any(w.layer == 19 for w in s.wires)
+        unknown = "unrouted connections remain" if unrouted else None
+        if not connected:
+            unknown = "via connections between routed copper layers unverified"
         if short:
             where = "; ".join(f"{len(g)} at {[round(g[0].x, 3), round(g[0].y, 3)]}" for g in short)
             problems.append(f"{len(short)} of {len(transitions)} layer change(s) have too few vias for {amps} A: "
                             f"about {vias_needed} needed at each, {via_current_a} A per via ({where}); "
                             "put them side by side where it changes layer")
-        elif not s.vias and len(layers_used) > 1 and not poured:
-            problems.append("routed on more than one layer but has no via of its own")
+        elif not vias and len(layers_used) > 1:
+            from .placement_check import pads
+            for p in pads(board_root):
+                if p.smd or p.net != net:
+                    continue
+                attached = {w.layer for w in s.wires if not w.curve and w.layer in need and
+                            _seg_dist((p.x, p.y), (w.x1, w.y1), (w.x2, w.y2)) <= 1e-7}
+                if layers_used <= attached:
+                    unknown = "current capacity of plated pad layer transition unverified"
+                    break
+            if not unknown:
+                problems.append("routed on more than one layer but has no verified transition")
         out.append({"net": net, "current_a": amps, "delta_t_c": dt, "required_width_mm": need,
                     "narrowest_mm": {copper[k]["name"]: v["width_mm"] for k, v in narrowest.items()},
-                    "vias": len(s.vias), "via_transitions": [len(g) for g in transitions],
+                    "vias": len(vias), "via_transitions": [len(g) for g in transitions],
                     "vias_needed_per_transition": vias_needed, "poured_layers": sorted(poured),
-                    "ok": not problems, "problems": problems,
-                    "unrouted": any(w.layer == 19 for w in s.wires)})
+                    "ok": False if problems else None if unknown else True, "problems": problems,
+                    **({"status": unknown} if unknown and not problems else {}),
+                    "unrouted": unrouted})
     return out

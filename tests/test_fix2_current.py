@@ -42,16 +42,34 @@ class ViaTransitionTest(unittest.TestCase):
         self.assertIn("3 of 3 layer change(s) have too few vias for 3.0 A: about 3 needed at each", res["problems"][0])
 
     def test_vias_side_by_side_are_one_transition(self):
-        res = CU.check(board(via(5, 1) + via(5.8, 1) + via(6.6, 1)), {"VIN": {"a": 3.0}}, COPPER, 1.0)[0]
+        bottom = '<wire x1="5" y1="1" x2="6.6" y2="1" width="2.0" layer="16"/>'
+        root = board(via(5, 1) + via(5.8, 1) + via(6.6, 1), bottom)
+        sig = root.find(".//signal")
+        sig.remove(sig.find("wire[@y1='3']"))
+        res = CU.check(root, {"VIN": {"a": 3.0}}, COPPER, 1.0)[0]
         self.assertEqual(res["via_transitions"], [3])
         self.assertTrue(res["ok"])
 
-    def test_short_segment_joins_vias(self):
-        # 3 mm apart (beyond the 2 mm radius) but joined by a 3 mm Top segment
+    def test_one_sided_links_and_proximity_do_not_establish_parallel_barrels(self):
         link = '<wire x1="5" y1="1" x2="8" y2="1" width="2.0" layer="1"/>'
         vias = via(5, 1) + via(8, 1)
-        self.assertEqual(CU.check(board(vias, link), {"VIN": {"a": 2.0}}, COPPER)[0]["via_transitions"], [2])
+        self.assertEqual(CU.check(board(vias, link), {"VIN": {"a": 2.0}}, COPPER)[0]["via_transitions"], [1, 1])
+        close = CU.check(board(via(5, 1) + via(5.8, 1), link), {"VIN": {"a": 2.0}}, COPPER)[0]
+        self.assertEqual(close["via_transitions"], [1, 1])
         self.assertEqual(CU.check(board(vias), {"VIN": {"a": 2.0}}, COPPER)[0]["via_transitions"], [1, 1])
+
+    def test_series_transitions_need_a_joined_intermediate_copper_island(self):
+        root = board()
+        ET.SubElement(root.find(".//designrules"), "param", name="layerSetup", value="(1*2*16)")
+        sig = root.find(".//signal")
+        ET.SubElement(sig, "via", x="5", y="1", drill=".3", extent="1-2")
+        ET.SubElement(sig, "via", x="8", y="3", drill=".3", extent="2-16")
+        ET.SubElement(sig, "wire", layer="2", width="1", x1="5", y1="1", x2="6", y2="1")
+        ET.SubElement(sig, "wire", layer="2", width="1", x1="7", y1="3", x2="8", y2="3")
+        copper = COPPER | {2: {"name": "Inner", "outer": False, "copper_mm": .035}}
+        self.assertIsNone(CU.check(root, {"VIN": {"a": .2}}, copper)[0]["ok"])
+        ET.SubElement(sig, "wire", layer="2", width="1", x1="6", y1="1", x2="7", y2="3")
+        self.assertTrue(CU.check(root, {"VIN": {"a": .2}}, copper)[0]["ok"])
 
     def test_via_current_from_ipc2221(self):
         # 0.3 mm drill, 25 um plating, 10 degC: about 0.84 A; thinner plating carries less
@@ -94,6 +112,19 @@ class InPathTest(unittest.TestCase):
         for n in ("VIN", "VOUT", "+5V", "VBUS"):
             self.assertFalse(part_ratings.is_ground(n), n)
 
+    def test_explicit_mp_overrides_a_different_rated_display_value(self):
+        root = board(elements=el("F1", "FUSE"), contacts='<contactref element="F1" pad="1"/>')
+        attr = root.find(".//element/attribute")
+        attr.attrib.update(name="MP", value="SENSE")
+        self.assertEqual(part_ratings.ratings_on(root, "VIN", self.RATED)[0]["part"], "SENSE")
+        attr.set("value", "NO-KNOWN-RATING")
+        self.assertEqual(part_ratings.ratings_on(root, "VIN", self.RATED), [])
+        ET.SubElement(root.find(".//element"), "attribute", name="LCSC", value="C1234")
+        data = self.RATED | {"C1234": {"part": "C1234", "current_a": .5}}
+        self.assertEqual(part_ratings.ratings_on(root, "VIN", data)[0]["part"], "C1234")
+        attr.set("value", "SENSE")
+        self.assertEqual(part_ratings.ratings_on(root, "VIN", data)[0]["part"], "SENSE")
+
 
 class SizingTest(unittest.TestCase):
     def setUp(self):
@@ -110,6 +141,14 @@ class SizingTest(unittest.TestCase):
     def tearDown(self):
         for p in self.patches:
             p.stop()
+
+    def test_malformed_ratings_survive_a_failed_update(self):
+        from pathlib import Path
+        ratings = Path(part_ratings.path())
+        ratings.write_bytes(b'{"incomplete"')
+        with self.assertRaises(ValueError):
+            part_ratings.set_rating("F1", 1, "datasheet")
+        self.assertEqual(ratings.read_bytes(), b'{"incomplete"')
 
     def test_sized_for_full_current_with_a_warning(self):
         S.set_net_current({"VIN": 3.0})

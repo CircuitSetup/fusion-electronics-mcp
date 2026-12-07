@@ -2,6 +2,7 @@
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import patch
 
 from fusion_offline import design as D, sch_layout as L, symbols as S
 from fusion_mcp import sch_blocks as B
@@ -123,6 +124,35 @@ class BlockWiringTest(unittest.TestCase):
 
 
 class BlockReadbackTest(unittest.TestCase):
+    def test_layout_normalizes_the_junction_before_preview_and_write(self):
+        from fusion_offline.sch_render import render_svg
+
+        block = B.BlockSchematic({"parts": {"U1": {"footprint": "X", "value": "", "pads": ["1"]}},
+                                 "nets": {"SIG": [("U1", "1")]}}, {"U1": "TEST@LIB"})
+        crossing = L.Drawing(wires=[("SIG", [(0, 0), (20, 0)]),
+                                    ("SIG", [(10, -10), (10, 0), (10, 10)])])
+        with (patch.object(L, "layout_block", return_value=crossing),
+              patch.object(L, "pack", return_value=[(1, 0, 0)])):
+            sheets, _, _, _ = block.layout({"U1": symbol("U", [("1", "left")])}, {})
+        drawing = sheets[1]
+        self.assertIn("<circle", render_svg(drawing, {}, {}, {}))
+        self.assertIn("JUNCTION (10 0);", block.wire_scripts(sheets)[0][1])
+
+    def test_distinct_nets_cannot_share_a_wire_endpoint(self):
+        drawing = L.Drawing(wires=[("A", [(0, 0), (2, 0)]), ("B", [(2, 0), (2, 3)])])
+        self.assertTrue(L.check(drawing, {}, {}, set(), {})["wire_touch"])
+
+    def test_preview_labels_ground_symbols_with_their_actual_nets(self):
+        from fusion_offline.sch_render import render_svg
+
+        ground = symbol("GND", [("1", "left")])
+        ground.prims.append(("text", 0, -2, 1.3, ">VALUE", 0, "bottom-left"))
+        drawing = L.Drawing(supplies=[("AGND", "gnd", 0, 0, (-1, 0)),
+                                      ("DGND", "gnd", 15, 0, (-1, 0))])
+        svg = render_svg(drawing, {}, {}, {"gnd": ground})
+        self.assertIn(">AGND</text>", svg)
+        self.assertIn(">DGND</text>", svg)
+
     def test_routed_crossing_is_split_and_gets_a_visible_junction(self):
         block = object.__new__(B.BlockSchematic)
         drawing = L.Drawing(wires=[('SIGNAL', [(0, 0), (20, 0)]),
@@ -141,7 +171,6 @@ class BlockReadbackTest(unittest.TestCase):
             ET.SubElement(seg, 'pinref', part=ref, gate='G$1', pin='P$1')
         block = object.__new__(B.BlockSchematic)
         block.pad_net = {('R1', '1'): 'SIGNAL', ('R2', '1'): 'SIGNAL'}
-        block.geo = {}
         sheets = {1: L.Drawing(wires=[('SIGNAL', [(0, 0), (20, 0)])])}
         for layer in ('94', '91'):
             with self.subTest(layer=layer):

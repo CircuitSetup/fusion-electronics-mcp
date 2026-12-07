@@ -9,7 +9,7 @@ from fusion_mcp.session import Session
 from fusion_offline import pairs as PR
 
 from test_move_parts import FakeFusion
-from test_route_pair import RULES
+from test_route_pair import OUTLINE, RULES
 
 CL = [[1, 0], [19, 0]]
 
@@ -26,7 +26,7 @@ def pinned(above=True, below=True):
                   for n, x, y in [("P1", 0, 0.25), ("P2", 20, 0.25), ("N1", 0, -0.25), ("N2", 20, -0.25)]
                   + [(n, x, y) for n, x, y, _ in pins])
     sig = "".join(f'<signal name="{net}"><contactref element="{n}" pad="1"/></signal>' for n, _, _, net in pins)
-    return ET.fromstring(f"""<eagle><drawing><board><plain/>
+    return ET.fromstring(f"""<eagle><drawing><board>{OUTLINE}
 <libraries><library name="L"><packages><package name="SMD1"><smd name="1" x="0" y="0" dx="0.3" dy="0.3" layer="1"/></package></packages></library></libraries>
 <designrules name="t">{RULES}</designrules><classes/><elements>{els}</elements><signals>
 <signal name="DP"><contactref element="P1" pad="1"/><contactref element="P2" pad="1"/></signal>
@@ -40,7 +40,7 @@ def j2_pins():
     els = [("P1", "SMD2", 0, 0.2), ("N1", "SMD2", 0, -0.2), ("P2", "THT1", 10.14, 0.855), ("N2", "THT1", 11.92, -0.165),
            ("X1", "THT1", 10.14, -1.185)]
     e = "".join(f'<element name="{n}" library="L" package="{pk}" value="" x="{x}" y="{y}"/>' for n, pk, x, y in els)
-    return ET.fromstring(f"""<eagle><drawing><board><plain/>
+    return ET.fromstring(f"""<eagle><drawing><board>{OUTLINE}
 <libraries><library name="L"><packages><package name="SMD2"><smd name="1" x="0" y="0" dx="0.2" dy="0.2" layer="1"/></package>
 <package name="THT1"><pad name="1" x="0" y="0" drill="0.9" diameter="1.53"/></package></packages></library></libraries>
 <designrules name="t">{RULES}</designrules><classes/><elements>{e}</elements><signals>

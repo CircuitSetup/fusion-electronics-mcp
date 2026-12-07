@@ -109,6 +109,15 @@ class LifecycleTest(unittest.TestCase):
         self.addin.op_close_design({"name": "Layout", "discard_changes": True})
         self.assertEqual(self.addin._docs(), [unrelated])
 
+    def test_guarded_discard_refuses_family_that_includes_a_preexisting_document(self):
+        design, schematic, board = family()
+        self.addin._docs = lambda: [design, schematic, board]
+        owned_ids = [self.addin._document_id(d) for d in (design, board)]
+        with self.assertRaisesRegex(self.addin.BridgeError, "family"):
+            self.addin.op_close_design({"name": design.name, "discard_changes": True,
+                                        "expected_document_ids": owned_ids})
+        self.assertFalse(any(d.closed for d in (design, schematic, board)))
+
     def test_close_preserves_changes_made_while_settling_previous_tab(self):
         design, schematic, board = family()
         schematic.isModified = False

@@ -186,7 +186,7 @@ def critical_parts(root: ET.Element, pad_list=None, extra=()) -> tuple[dict, dic
             why[ref] = f"net {classed[0]} has net class {classes[classed[0]]}"
         elif pre in ("Y", "X", "XTAL", "OSC") or re.search(r"\d\s*[kM]Hz", values.get(ref, ""), re.I):
             why[ref] = "crystal"
-        elif two and pre == "C" and len(nets) == 2 and any(GROUND.match(n) for n in nets):
+        elif two and pre == "C" and len(nets) == 2 and sum(bool(GROUND.match(n)) for n in nets) == 1:
             rail = next(n for n in nets if not GROUND.match(n))
             ic = next((q.ref for q in by_net[rail] if q.ref != ref and len(by_ref[q.ref]) >= 4 and
                        min(math.hypot(q.x - p.x, q.y - p.y) for p in ps) <= 3.0), None)

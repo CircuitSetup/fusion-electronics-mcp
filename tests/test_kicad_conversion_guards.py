@@ -1,6 +1,7 @@
 import copy
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import patch
 
@@ -38,6 +39,37 @@ class ConversionGuardsTest(unittest.TestCase):
         part,_=self.convert(PAD+THERMAL.replace('"41"','"42"'))
         self.assertEqual({p['name'] for p in part['package']['smds']+part['package']['pads']},{'41','42'})
         self.assertEqual({p['pad'] for p in part['symbol']['pins']},{'41','42'})
+
+    def test_round_surface_mount_pads_keep_their_copper_shape(self):
+        for shape, width, height in (("circle", "1", "1"), ("oval", "2", "1")):
+            with self.subTest(shape=shape):
+                part, _ = self.convert(PAD.replace("rect", shape).replace("size 3 3", f"size {width} {height}"))
+                pad, = part["package"]["smds"]
+                self.assertEqual((pad["dx"], pad["dy"], pad["roundness"]),
+                                 (float(width), float(height), 100))
+
+    def test_unrepresentable_surface_mount_pad_shapes_are_rejected(self):
+        for shape in ("custom", "trapezoid"):
+            with self.subTest(shape=shape), self.assertRaisesRegex(ValueError, "Unsupported.*pad shape"):
+                self.convert(PAD.replace("rect", shape))
+
+    def test_unrepresentable_plated_pads_are_rejected_before_round_fallback(self):
+        for pad in (THERMAL.replace("circle", "custom"),
+                    THERMAL.replace("circle", "trapezoid"),
+                    THERMAL.replace("circle", "rect").replace("size 0.6 0.6", "size 1.2 0.6"),
+                    PAD.replace("smd", "connect")):
+            with self.subTest(pad=pad), self.assertRaisesRegex(ValueError, "Unsupported.*pad"):
+                self.convert(pad)
+
+    def test_package_reuse_checks_side_roundness_and_rotation(self):
+        package = {"smds": [{"name": "1", "x": 0, "y": 0, "dx": 2, "dy": 1, "roundness": 20}]}
+        exported = ET.fromstring('<package><smd name="1" x="0" y="0" dx="2" dy="1" layer="1" roundness="20"/></package>')
+        self.assertTrue(L.same_package(exported, package))
+        for attr, value in (("layer", "16"), ("roundness", "80"), ("rot", "R90")):
+            with self.subTest(attr=attr):
+                different = copy.deepcopy(exported)
+                different.find("smd").set(attr, value)
+                self.assertFalse(L.same_package(different, package))
 
     def test_unnumbered_mounting_pad_stays_package_only(self):
         peg = THERMAL.replace('"41"', '""')

@@ -13,6 +13,19 @@ from fusion_mcp.fusion_lock import FusionLock
 
 
 class AutorouteLockTest(unittest.TestCase):
+    def test_existing_routing_dialog_is_never_claimed_or_applied(self):
+        bridge = mock.Mock()
+        bridge._info.return_value = {"pid": 1}
+        dialog = SimpleNamespace(title="Routing Variants", is_toast=False)
+        with (mock.patch.object(AR.dg, "supported", return_value=True),
+              mock.patch.object(AR, "Bridge", return_value=bridge),
+              mock.patch.object(AR.dg, "windows", return_value=[dialog]),
+              mock.patch.object(AR.dg, "act") as action):
+            with self.assertRaisesRegex(RuntimeError, "dialog"):
+                AR.run(bridge, timeout_s=0.01, expected_document_id="original")
+        bridge.call.assert_not_called()
+        action.assert_not_called()
+
     def test_dispatch_and_dialog_handling_while_transaction_holds_real_lock(self):
         with tempfile.TemporaryDirectory() as tmp:
             bridge = Bridge(watch_dialogs=False)
@@ -41,7 +54,7 @@ class AutorouteLockTest(unittest.TestCase):
                     mock.patch.object(AR.dg, "read", return_value={"items": ["1 completed Optimize4: 100.0% Vias: 0"]}), \
                     mock.patch.object(AR.dg, "act", side_effect=action):
                 with bridge.lock.hold("autoroute"):
-                    result = AR.run(bridge, timeout_s=0.5, poll_s=0.01)
+                    result = AR.run(bridge, timeout_s=0.5, poll_s=0.01, expected_document_id="board")
                     self.assertEqual(dispatch_threads, [owner])
                     self.assertTrue(applied.is_set())
                     self.assertEqual(result["applied"]["percent"], 100.0)
@@ -70,7 +83,7 @@ class AutorouteLockTest(unittest.TestCase):
                         mock.patch.object(AR.dg, "windows", return_value=[]), \
                         mock.patch.object(AR.threading, "Thread", side_effect=track_thread):
                     with bridge.lock.hold("autoroute"), self.assertRaisesRegex(error, message.split(" (")[0]):
-                        AR.run(bridge, timeout_s=0.01, poll_s=0.005)
+                        AR.run(bridge, timeout_s=0.01, poll_s=0.005, expected_document_id="board")
                     transport.assert_called_once()
                     self.assertEqual(len(watchers), 1)
                     self.assertFalse(watchers[0].is_alive())
@@ -80,6 +93,7 @@ class AutorouteLockTest(unittest.TestCase):
             bridge = Bridge(watch_dialogs=False)
             bridge.lock = FusionLock(os.path.join(tmp, "fusion.lock"))
             attempted = threading.Event()
+            dispatched = threading.Event()
             label = "1 completed Optimize4: 100.0% Vias: 0"
 
             def action(*args, **kwargs):
@@ -88,13 +102,14 @@ class AutorouteLockTest(unittest.TestCase):
 
             with mock.patch.object(AR, "Bridge", return_value=bridge), \
                     mock.patch.object(bridge, "_info", return_value={"pid": 1}), \
-                    mock.patch.object(bridge, "_call", side_effect=lambda *args: attempted.wait(1)), \
+                    mock.patch.object(bridge, "_call", side_effect=lambda *args: (dispatched.set(), attempted.wait(1))), \
                     mock.patch.object(AR.dg, "supported", return_value=True), \
-                    mock.patch.object(AR.dg, "windows", return_value=[SimpleNamespace(title="Routing Variants", is_toast=False)]), \
+                    mock.patch.object(AR.dg, "windows", side_effect=lambda pid: [
+                        SimpleNamespace(title="Routing Variants", is_toast=False)] if dispatched.is_set() else []), \
                     mock.patch.object(AR.dg, "read", return_value={"items": [label]}), \
                     mock.patch.object(AR.dg, "act", side_effect=action):
                 with bridge.lock.hold("autoroute"), self.assertRaisesRegex(AR.AutorouteStateUnknown, "missing"):
-                    AR.run(bridge, timeout_s=1, poll_s=0.01)
+                    AR.run(bridge, timeout_s=1, poll_s=0.01, expected_document_id="board")
 
     def test_dialog_read_that_outlasts_watcher_does_not_click(self):
         stop = threading.Event()

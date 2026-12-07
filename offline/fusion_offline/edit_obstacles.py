@@ -237,10 +237,11 @@ def obstructed_runs(source_root, edited_root, *, nets=None):
             if len(extent) != 2 or any(layer not in stack for layer in extent) or extent[0] >= extent[1]:
                 raise UnverifiedGeometry(f"{net}: unsupported via span during obstacle repair")
             layers = stack[stack.index(extent[0]):stack.index(extent[1]) + 1]
+            touches_inner = any(layer in stack[1:-1] for layer in layers)
             diameters = annular_copper(context.rules, "Via", float(via.get("drill")),
-                                       float(via.get("diameter", "0")), inner=len(layers) > 2)
+                                       float(via.get("diameter", "0")), inner=touches_inner)
             old_diameters = annular_copper(old_context.rules, "Via", float(via.get("drill")),
-                                           float(via.get("diameter", "0")), inner=len(layers) > 2)
+                                           float(via.get("diameter", "0")), inner=touches_inner)
             for layer in layers:
                 side = "outer" if layer in (design.copper_layers[0], design.copper_layers[-1]) else "inner"
                 radius = diameters[side] / 2

@@ -15,6 +15,7 @@ from hashlib import sha256
 import json
 from math import isclose, isfinite
 import os
+import re
 from pathlib import Path
 import sys
 from tempfile import mkdtemp
@@ -324,13 +325,27 @@ def native_check(server, kind, command, saved):
     result = server.session.bridge.call("run", {
         "commands": command, "editor": kind, "expected_document_id": doc["document_id"],
     })
-    if kind == "schematic":
-        unexpected = [row for row in result.get("dialogs", ()) if not row.get("expected")]
-        require(not unexpected, f"Unexpected native ERC dialog: {unexpected}")
-
     operation = command.rstrip(";")
+    require(isinstance(result, dict), f"Missing native {operation} command result")
+    unexpected = [row for row in result.get("dialogs", ()) if not row.get("expected")]
+    require(not unexpected, f"Unexpected native {operation} dialog: {unexpected}")
+    if kind == "board":
+        # Fusion can return an empty raw string, including after a failed command.
+        # Its errors collection alone may still describe the preceding DRC run.
+        require(isinstance(result.get("raw"), str), "Missing native DRC command result")
+        messages = [text.strip() for text in [result["raw"], *result.get("messages", ())] if text.strip()]
+        clean_result = re.compile(
+            r"(?:(?:Design Rule Check(?: \(DRC\))?|DRC)\s*[:\-]?\s*)?"
+            r"(?:(?:completed|finished)(?: successfully)?[.:,\s-]*)?"
+            r"(?:no|0)\s+(?:DRC\s+)?errors?(?:\s+(?:found|detected))?"
+            r"(?:[,;\s]+(?:and\s+)?(?:no|0)\s+warnings?)?[.!]?", re.I)
+        require(messages and all(clean_result.fullmatch(text) for text in messages),
+                f"Native DRC completion unverified: {messages}")
     verify_active(server, kind, doc, operation)
-    findings = server.session.errors(kind)
+    findings = server.session.errors(kind, expected_document_id=doc["document_id"])
+    require(findings.get("kind") == kind and isinstance(findings.get("errors"), list)
+            and type(findings.get("count")) is int and findings["count"] == len(findings["errors"]),
+            f"Incomplete native {operation} findings")
     verify_active(server, kind, doc, operation)
     return {"command": result, "findings": findings}
 

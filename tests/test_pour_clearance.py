@@ -40,6 +40,31 @@ ABOVE = ring(-1, 0.4, 11, 3, "polygonoutlinesegments")                    # fill
 
 
 class FillTest(unittest.TestCase):
+    def test_breakout_cannot_hide_measured_foreign_copper_overlap(self):
+        board = classic()
+        board.find(".//signal[@name='USB_P']/wire").set("x2", "0.4")
+        outer = ring(-2, -2, 2, 2, "polygonoutlinesegments")
+        result = PCL.check(board, ["USB_P"], PCL.fills(v2([outer]), measured_only=True),
+                           pad_reach={"USB_P": [(0, 0, .2)]})
+        self.assertIs(result["ok"], False)
+        self.assertLess(result["violations"][0]["gap_mm"], 0)
+
+    def test_foreign_fill_contains_entire_trace_beyond_the_edge_search(self):
+        outer = ring(-3, -3, 13, 3, "polygonoutlinesegments")
+        result = PCL.check(classic(), ["USB_P"], PCL.fills(v2([outer])))
+        self.assertFalse(result["ok"])
+        self.assertLess(result["violations"][0]["gap_mm"], 0)
+        cutout = ring(-2, -2, 12, 2, "polygonholesegments")
+        self.assertTrue(PCL.check(classic(), ["USB_P"], PCL.fills(v2([outer + cutout])))["ok"])
+
+    def test_curved_foreign_fill_on_trace_layer_requires_verified_geometry(self):
+        contour = ring(-3, 2, 13, 5, "polygonoutlinesegments").replace('y="2"', 'y="2" curve="-90"', 1)
+        fill = PCL.fills(v2([contour]), measured_only=True)
+        self.assertIsNone(PCL.check(classic(), ["USB_P"], fill)["ok"])
+        self.assertTrue(PCL.check(classic(), ["USB_P"], [{**fill[0], "layer": 16}])["ok"])
+        mixed = fill + PCL.fills(v2([ABOVE]))
+        self.assertFalse(PCL.check(classic(), ["USB_P"], mixed)["ok"])
+
     def test_measured_contours_exclude_authored_outlines_and_mark_arcs(self):
         root = v2([ABOVE.replace('x="-1" y="0.4"', 'x="-1" y="0.4" curve="10"', 1)], layer=303)
         authored = ET.SubElement(root.find(".//polygonpour"), "polygonshape", layer="303")
@@ -111,6 +136,16 @@ class Bridge(FakeFusion):
 
 
 class ToolTest(unittest.TestCase):
+    def test_unfilled_working_copy_uses_classic_outline_estimate(self):
+        polygon = ring(-3, -2, 13, 2, "polygon").replace("<polygon>", '<polygon layer="1" isolate="0.2" width=".1">')
+        working = v2([])
+        authored = ET.SubElement(working.find(".//polygonpour"), "polygonshape", layer="1")
+        authored.append(ET.fromstring(ring(-3, -2, 13, 2, "polygonoutlineobjects")))
+        with mock.patch.object(S, "session", Session(Bridge(classic(polygon), working))):
+            result = S.check_pour_clearance(nets=["USB_P"])
+        self.assertIn("estimated", result["fill"])
+        self.assertTrue(result["violations"][0]["estimated"])
+
     def test_finds_the_usb_class_and_uses_the_fill(self):
         with mock.patch.object(S, "session", Session(Bridge(classic(), v2([ABOVE])))):
             res = S.check_pour_clearance()

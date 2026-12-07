@@ -9,6 +9,17 @@ from test_placement_check import board, el
 
 
 class EditObstacleTest(unittest.TestCase):
+    def test_blind_via_during_unrelated_pad_move(self):
+        source = self.fixture()
+        ET.SubElement(source.find(".//designrules"), "param", name="layerSetup", value="(1*2+15*16)")
+        ET.SubElement(source.find(".//signal[@name='A']"), "via", x="6", y="7", drill="0.3", extent="1-2")
+        from fusion_offline.stitch import board_obstacles
+        vias = [obs for obs in board_obstacles(source)[0] if obs.is_via]
+        self.assertEqual(set().union(*(obs.layers for obs in vias)), {1, 2})
+        edited = deepcopy(source)
+        edited.find(".//element").set("x", "26")
+        self.assertEqual(obstructed_runs(source, edited), {})
+
     def fixture(self):
         root = board(el("R1", 25, 25), {"A": [], "B": [("R1", "1"), ("R1", "2")]},
                      rules='<param name="mdWireWire" value="0.2mm"/><param name="mdWirePad" value="0.2mm"/>')

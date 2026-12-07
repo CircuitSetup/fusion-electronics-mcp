@@ -14,7 +14,41 @@ Frame mapping, verified against a real board built both ways:
 
 from __future__ import annotations
 
+import re
+
 from .kicad_import import _find, _one, sexp
+
+
+def _footprint_text(footprint, key):
+    value = next((row[2] for row in _find(footprint, "property") if len(row) > 2 and row[1] == key), None)
+    if value is not None:
+        return value
+    return next((row[2] for row in _find(footprint, "fp_text") if len(row) > 2 and row[1] == key.lower()), None)
+
+
+def _declared_nets(root):
+    return {str(row[1]): row[2] for row in _find(root, "net") if len(row) > 2}
+
+
+def _net_of(item, names):
+    row = _one(item, "net")
+    if row is None or len(row) < 2 or str(row[1]) == "0":
+        return None
+    return (row[2] if len(row) > 2 else names.get(str(row[1]), row[1])) or None
+
+
+def fusion_net_names(names) -> dict[str, str]:
+    """Map source names consistently and reject collisions before importing either editor."""
+    mapping = {}
+    sources = {}
+    for name in sorted(set(names)):
+        target = re.sub(r"[^A-Za-z0-9_+-]", "_", name)[:40] if name.startswith("Net-(") else name
+        target = target.upper()
+        if target in sources:
+            raise ValueError(f"KiCad net names {sources[target]!r} and {name!r} collide as Fusion net {target!r}")
+        mapping[name] = target
+        sources[target] = name
+    return mapping
 
 
 def read_placement(text: str) -> dict:
@@ -34,10 +68,7 @@ def read_placement(text: str) -> dict:
     height = y1 - y0
     parts = {}
     for fp in _find(root, "footprint"):
-        ref = next((p[2] for p in _find(fp, "property") if len(p) > 2 and p[1] == "Reference"), None)
-        if ref is None:
-            fpt = next((t[2] for t in _find(fp, "fp_text") if len(t) > 2 and t[1] == "reference"), None)
-            ref = fpt
+        ref = _footprint_text(fp, "Reference")
         if not ref:
             continue
         at = _one(fp, "at")
@@ -55,10 +86,10 @@ def read_netlist(text: str) -> dict:
     holes) and net-less pads are skipped; KiCad's auto names (Net-(...)) are
     kept, so connectivity is exact even where nets are unnamed."""
     root = sexp(text)
+    names = _declared_nets(root)
     parts, nets = {}, {}
     for fp in _find(root, "footprint"):
-        props = {p[1]: p[2] for p in _find(fp, "property") if len(p) > 2}
-        ref = props.get("Reference")
+        ref = _footprint_text(fp, "Reference")
         if not ref:
             continue
         import math
@@ -68,15 +99,15 @@ def read_netlist(text: str) -> dict:
         pads, pad_xy = [], {}
         for p in _find(fp, "pad"):
             name = str(p[1])
-            n = _one(p, "net")
-            if not name or n is None or len(n) < 3:
+            net = _net_of(p, names)
+            if not name or not net:
                 continue
             pads.append(name)
-            nets.setdefault(n[2], []).append((ref, name))
+            nets.setdefault(net, []).append((ref, name))
             pa = _one(p, "at")
             px, py = float(pa[1]), float(pa[2])
             pad_xy[name] = (fx + px * math.cos(a) + py * math.sin(a), fy - px * math.sin(a) + py * math.cos(a))
-        parts[ref] = {"footprint": str(fp[1]).split(":")[-1], "value": props.get("Value", ""), "pads": pads,
+        parts[ref] = {"footprint": str(fp[1]).split(":")[-1], "value": _footprint_text(fp, "Value") or "", "pads": pads,
                       "xy": (fx, fy), "pad_xy": pad_xy}
     return {"parts": parts, "nets": {k: sorted(set(v)) for k, v in nets.items()}}
 
@@ -100,33 +131,28 @@ def _frame(root):
 def read_routing(text: str) -> dict:
     """Tracks, arcs and vias of a KiCad board in Fusion's frame (see read_placement):
     {'segments': [(net, 'top'|'bottom'|layer, width, (x1, y1), (x2, y2))],
-     'arcs': [(net, layer, width, start, end, angle_deg)], 'vias': [(net, x, y, drill, size)]}.
+     'arcs': [(net, layer, width, start, end, angle_deg)],
+     'vias': [(net, x, y, drill, size, layers, kind)], 'net_names': [net, ...]}.
     Arc angles are + for counter-clockwise as seen from the top in Fusion's frame."""
     import math
     root = sexp(text)
     T = _frame(root)
-    names = {str(n[1]): n[2] for n in _find(root, "net") if len(n) > 2}
-
-    def net_of(item):
-        n = _one(item, "net")
-        if n is None or len(n) < 2:
-            return None
-        v = str(n[1])
-        return names.get(v, v) or None
+    names = _declared_nets(root)
 
     def layer(item):
         lay = _one(item, "layer")[1]
+        inner = re.fullmatch(r"In([1-9][0-9]*)\.Cu", lay)
+        if inner:
+            return f"inner{inner[1]}"
         return {"F.Cu": "top", "B.Cu": "bottom"}.get(lay, lay)
 
     segs, arcs, vias = [], [], []
     for s in _find(root, "segment"):
-        segs.append((net_of(s), layer(s), float(_one(s, "width")[1]),
+        segs.append((_net_of(s, names), layer(s), float(_one(s, "width")[1]),
                      T(*_one(s, "start")[1:3]), T(*_one(s, "end")[1:3])))
     for a in _find(root, "arc"):
         p1, pm, p2 = T(*_one(a, "start")[1:3]), T(*_one(a, "mid")[1:3]), T(*_one(a, "end")[1:3])
         # signed sweep from start through mid to end
-        ax, ay = p1[0] - pm[0], p1[1] - pm[1]
-        bx, by = p2[0] - pm[0], p2[1] - pm[1]
         d = 2 * (p1[0] * (pm[1] - p2[1]) + pm[0] * (p2[1] - p1[1]) + p2[0] * (p1[1] - pm[1]))
         ux = ((p1[0] ** 2 + p1[1] ** 2) * (pm[1] - p2[1]) + (pm[0] ** 2 + pm[1] ** 2) * (p2[1] - p1[1]) + (p2[0] ** 2 + p2[1] ** 2) * (p1[1] - pm[1])) / d
         uy = ((p1[0] ** 2 + p1[1] ** 2) * (p2[0] - pm[0]) + (pm[0] ** 2 + pm[1] ** 2) * (p1[0] - p2[0]) + (p2[0] ** 2 + p2[1] ** 2) * (pm[0] - p1[0])) / d
@@ -135,11 +161,16 @@ def read_routing(text: str) -> dict:
         a2 = math.atan2(p2[1] - uy, p2[0] - ux)
         ccw = (am - a1) % (2 * math.pi) < (a2 - a1) % (2 * math.pi)
         sweep = (a2 - a1) % (2 * math.pi) if ccw else -((a1 - a2) % (2 * math.pi))
-        arcs.append((net_of(a), layer(a), float(_one(a, "width")[1]), p1, p2, round(math.degrees(sweep), 3)))
+        arcs.append((_net_of(a, names), layer(a), float(_one(a, "width")[1]), p1, p2, round(math.degrees(sweep), 3)))
     for v in _find(root, "via"):
         x, y = T(*_one(v, "at")[1:3])
-        vias.append((net_of(v), x, y, float(_one(v, "drill")[1]), float(_one(v, "size")[1])))
-    return {"segments": segs, "arcs": arcs, "vias": vias}
+        span = tuple((_one(v, "layers") or [])[1:])
+        kind = next((flag for flag in v[1:] if flag in ("blind", "buried", "micro")), "through")
+        vias.append((_net_of(v, names), x, y, float(_one(v, "drill")[1]), float(_one(v, "size")[1]), span, kind))
+    net_names = set(names.values())
+    net_names.update(_net_of(pad, names) for fp in _find(root, "footprint") for pad in _find(fp, "pad"))
+    net_names.update(row[0] for row in segs + arcs + vias)
+    return {"segments": segs, "arcs": arcs, "vias": vias, "net_names": sorted(n for n in net_names if n)}
 
 
 def read_pads(text: str) -> dict:
@@ -153,7 +184,7 @@ def read_pads(text: str) -> dict:
     T = _frame(root)
     out = {}
     for fp in _find(root, "footprint"):
-        ref = next((p[2] for p in _find(fp, "property") if len(p) > 2 and p[1] == "Reference"), None)
+        ref = _footprint_text(fp, "Reference")
         if not ref:
             continue
         at = _one(fp, "at")

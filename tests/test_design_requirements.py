@@ -43,6 +43,60 @@ def req(kind, **kw):
 
 
 class RequirementsTest(unittest.TestCase):
+    def test_keepout_accounts_for_foreign_pour_outline_stroke_and_curves(self):
+        root, spec, evidence = fixture()
+        spec["requirements"] = [req("keepout", region_mm=[24, 14, 28, 18], layers=[1])]
+        foreign = ET.SubElement(root.find(".//signals"), "signal", name="FOREIGN")
+        polygon = ET.SubElement(foreign, "polygon", layer="1", width=".4")
+        first = ET.SubElement(polygon, "vertex", x="20", y="18.1")
+        ET.SubElement(polygon, "vertex", x="30", y="18.1")
+        ET.SubElement(polygon, "vertex", x="30", y="23")
+        self.assertEqual(R.check(root, spec, evidence)["status"], "unverified")
+        polygon.set("width", ".1")
+        self.assertEqual(R.check(root, spec, evidence)["status"], "pass")
+        first.set("curve", "90")
+        self.assertEqual(R.check(root, spec, evidence)["status"], "unverified")
+
+    def test_keepout_includes_plain_and_mirrored_package_copper_artwork(self):
+        root, spec, evidence = fixture()
+        spec['requirements'] = [req('keepout', region_mm=[19, 9, 21, 11], layers=[1])]
+        plain = root.find('.//plain')
+        rect = ET.SubElement(plain, 'rectangle', layer='1', x1='18', y1='8', x2='22', y2='12')
+        self.assertNotEqual(R.check(root, spec, evidence)['status'], 'pass')
+        plain.remove(rect)
+        element = root.find(".//element[@name='U1']")
+        element.set('rot', 'MR90')
+        pkg = root.find(".//package[@name='QFN']")
+        ET.SubElement(pkg, 'wire', layer='1', x1='0', y1='9', x2='0', y2='11', width='0.5')
+        self.assertEqual(R.check(root, spec, evidence)['status'], 'pass')
+        spec['requirements'][0]['layers'] = [16]
+        self.assertNotEqual(R.check(root, spec, evidence)['status'], 'pass')
+
+    def test_native_stitches_checked_for_permission_and_effective_copper_size(self):
+        root, spec, evidence = fixture()
+        sig = root.find(".//signal[@name='GND']")
+        sig.remove(sig.find('via'))
+        native = ET.fromstring('<viastitch><template><via extent="1-16" drill=".3"/></template>'
+                               '<vias><pos x="12" y="10"/></vias></viastitch>')
+        sig.append(native)
+        for name, value in [('rlMinViaOuter', '.15mm'), ('rlMinViaInner', '.10mm')]:
+            ET.SubElement(root.find('.//designrules'), 'param', name=name, value=value)
+        spec['requirements'] = [req('routing', net='GND', allow_vias=False)]
+        self.assertEqual(R.check(root, spec, evidence)['status'], 'fail')
+        spec['requirements'] = [req('thermal_vias', net='GND', pad='U1.EP', radius_mm=.5, min_count=1,
+                                    min_diameter_mm=.49)]
+        self.assertEqual(R.check(root, spec, evidence)['status'], 'pass')
+        spec['requirements'][0]['min_diameter_mm'] = .51
+        self.assertEqual(R.check(root, spec, evidence)['status'], 'fail')
+        ET.SubElement(sig, 'via', x='12', y='10', drill='.3', extent='1-16')
+        spec['requirements'][0].update(min_count=2, min_diameter_mm=.49)
+        self.assertEqual(R.check(root, spec, evidence)['status'], 'fail')
+        sig.append(ET.fromstring('<wire x1="12" y1="10" x2="14" y2="10" width=".5" layer="1"/>'))
+        spec['requirements'] = [req('routing', net='GND', min_diameter_mm=.49)]
+        self.assertEqual(R.check(root, spec, evidence)['status'], 'pass')
+        spec['requirements'][0]['min_diameter_mm'] = .51
+        self.assertEqual(R.check(root, spec, evidence)['status'], 'fail')
+
     def test_foreign_pour_on_disjoint_layer_preserves_clearance_pass(self):
         root, spec, evidence = fixture()
         spec['requirements'] = [req('routing', net='VIN', layers=[1], clearance_mm=.2)]

@@ -290,7 +290,8 @@ class CompilerEndToEndTest(unittest.TestCase):
             with self.subTest(error_reads=error_reads):
                 server = Mock()
                 server.session.activate.return_value = current
-                server.session.bridge.call.return_value = {}
+                server.session.bridge.call.return_value = {"raw": "", "messages": ["DRC: No errors."]}
+                server.session.errors.return_value = {"kind": "board", "count": 0, "errors": []}
                 server.get_context.side_effect = [before, after]
                 with self.assertRaisesRegex(RuntimeError, "Active document changed during native DRC"):
                     native_check(server, "board", "DRC;", {"board": doc})

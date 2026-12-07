@@ -57,13 +57,46 @@ class CheckTest(unittest.TestCase):
         self.assertIn("narrower than 0.3 mm (narrowest 0.2 mm", res["problems"][0])
         self.assertTrue(CU.check(vin_board(0.35), {"VIN": {"a": 1.0}}, self.COPPER)[0]["ok"])
 
-    def test_pour_layer_is_not_judged_by_width(self):
-        self.assertTrue(CU.check(vin_board(0.2, pour=True), {"VIN": {"a": 1.0}}, self.COPPER)[0]["ok"])
+    def test_pour_outline_does_not_certify_a_parallel_current_path(self):
+        root = vin_board(0.2, pour=True)
+        for vertex in root.findall(".//polygon/vertex"):
+            vertex.set("x", str(float(vertex.get("x")) + 100))
+        check = lambda: CU.check(root, {"VIN": {"a": 1.0}}, self.COPPER)[0]
+        self.assertFalse(check()["ok"])
+        sig = root.find(".//signal")
+        sig.remove(sig.find("wire"))
+        self.assertIsNone(check()["ok"])
 
     def test_vias_against_current(self):
         res = CU.check(vin_board(1.6, vias=1), {"VIN": {"a": 2.0}}, self.COPPER, 1.0)[0]
         self.assertIn("1 of 1 layer change(s) have too few vias for 2.0 A: about 2 needed at each", res["problems"][0])
-        self.assertTrue(CU.check(vin_board(1.6, vias=2), {"VIN": {"a": 2.0}}, self.COPPER, 1.0)[0]["ok"])
+        self.assertFalse(CU.check(vin_board(1.6, vias=2), {"VIN": {"a": 2.0}}, self.COPPER, 1.0)[0]["ok"])
+
+    def test_plated_pin_connecting_layers_does_not_report_a_missing_via(self):
+        root = vin_board(1.6, parts=True)
+        lib = ET.fromstring('<library name="L"><packages><package name="X">'
+                            '<pad name="1" x="5" y="1" drill=".5"/></package></packages></library>')
+        root.find(".//libraries").append(lib)
+        ET.SubElement(root.find(".//signal"), "wire", x1="5", y1="1", x2="7", y2="1", width="1.6", layer="16")
+        row = CU.check(root, {"VIN": {"a": 2.0}}, self.COPPER, 1.0)[0]
+        self.assertIsNone(row["ok"])
+        self.assertIn("plated", row["status"])
+
+    def test_fully_sized_barrel_needs_attached_copper_on_both_layers(self):
+        root = vin_board(1.6, vias=1)
+        sig = root.find(".//signal")
+        via = sig.find("via")
+        for x in ("50", "0"):
+            via.set("x", x)
+            self.assertIsNone(CU.check(root, {"VIN": {"a": .2}}, self.COPPER)[0]["ok"])
+        via.set("x", "5")
+        self.assertTrue(CU.check(root, {"VIN": {"a": .2}}, self.COPPER)[0]["ok"])
+        airwire = ET.SubElement(sig, "wire", x1="0", y1="1", x2="8", y2="8", width="0", layer="19")
+        self.assertIsNone(CU.check(root, {"VIN": {"a": .2}}, self.COPPER)[0]["ok"])
+        sig.remove(airwire)
+        for w in sig.findall("wire"):
+            sig.remove(w)
+        self.assertIsNone(CU.check(root, {"VIN": {"a": .2}}, self.COPPER)[0]["ok"])
 
 
 class ToolTest(unittest.TestCase):
@@ -224,6 +257,14 @@ class ToolTest(unittest.TestCase):
         self.assertEqual(chk["nets"][0]["status"], "not routed: nothing checked")
         S.set_net_current({"VIN": 1.0})                                  # routed and too narrow: judged
         self.assertFalse(S.check_current()["ok"])
+
+    def test_mixed_pass_and_unverified_current_preserves_the_unknown(self):
+        with mock.patch.object(S, "session", Session(FakeFusion(vin_board(1.6)))):
+            S.set_net_current({"VIN": 1.0, "GND": 1.0})
+            report = S.check_current()
+        self.assertIsNone(report["ok"])
+        self.assertEqual(report["status"], "unverified")
+        self.assertEqual(report["not_routed"], ["GND"])
 
     def test_one_off_sizing_and_refusals(self):
         res = S.size_for_current(nets=["GND"], current_a=3.0)

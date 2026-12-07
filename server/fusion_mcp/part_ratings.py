@@ -18,7 +18,7 @@ SERIES_PREFIXES = ("J", "P", "CN", "CON", "X", "USB", "F", "FB", "FU", "PTC", "L
                    "SW", "S", "K", "RLY")
 GROUND = re.compile(r"GND|GROUND|EARTH|^VSS|^0V$|^PE$", re.I)
 
-ATTRS = ("MPN", "MFR_PN", "MANUFACTURER_PART_NUMBER", "PART_NUMBER", "PARTNO", "LCSC", "JLCPCB", "VALUE")
+MPN_ATTRS = ("MPN", "MP", "MFR_PN", "MANUFACTURER_PART_NUMBER", "PART_NUMBER", "PARTNO")
 
 
 def path() -> str:
@@ -29,7 +29,7 @@ def load() -> dict:
     try:
         with open(path(), encoding="utf-8") as f:
             return json.load(f)
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
 
 
@@ -109,7 +109,12 @@ def ratings_on(board_root, net: str, data: dict | None = None) -> list[dict]:
         e = els.get(ref)
         if e is None:
             continue
-        keys = [e.get("value") or ""] + [a.get("value") or "" for a in e.iter("attribute") if (a.get("name") or "").upper() in ATTRS]
+        attrs = {(a.get("name") or "").upper(): (a.get("value") or "").strip() for a in e.findall("attribute")}
+        keys = [attrs[name] for name in MPN_ATTRS if attrs.get(name)]
+        has_mpn = bool(keys)
+        keys.extend(attrs.get(name, "") for name in ("LCSC", "JLCPCB"))
+        if not has_mpn:
+            keys.extend((attrs.get("VALUE", ""), e.get("value") or ""))
         hit = next((data[k.strip().upper()] for k in keys if k.strip() and k.strip().upper() in data), None)
         if not hit:
             continue

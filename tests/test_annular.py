@@ -57,6 +57,19 @@ class CopperTest(unittest.TestCase):
 
 
 class CheckTest(unittest.TestCase):
+    def test_native_positions_count_once_and_only_on_their_span(self):
+        root = board("(1*2*15*16)")
+        sig = root.find(".//signal[@name='SIG']")
+        sig.append(ET.fromstring('<viastitch><template><via drill=".2" extent="2-15"/></template>'
+                                 '<vias><pos x="8" y="5"/><pos x="9" y="5"/></vias></viastitch>'))
+        result = AR.check(root)
+        self.assertEqual(result["checked"], 7)
+        row = next(f for f in result["failures"] if f["kind"] == "via" and f["drill_mm"] == .2)
+        self.assertEqual(row["count"], 2)
+        self.assertEqual(row["copper_mm"], {"inner": .3})
+        ET.SubElement(sig, "via", x="8", y="5", drill=".2", extent="2-15")
+        self.assertEqual(AR.check(root)["checked"], 7)
+
     def test_flags_the_small_via_and_the_thin_pad(self):
         res = AR.check(board())
         self.assertFalse(res["ok"])

@@ -36,6 +36,7 @@ TWO_LAYER = os.path.join(DATA, "rules", "JLC 2-layer 1.6mm.edru")
 RULES = {
     "msDrill": "0.3mm",          # JLC allows 0.15-0.2 mm but charges more below 0.3 mm; go smaller by hand
     "mdDrill": "0.2mm",          # via hole to via hole 0.2 mm (pad holes want 0.45 mm)
+    "mdPadPad": "0.15mm",        # JLC standard different-net SMD clearance
     # mdSmd* are SAME-signal clearances (different nets use mdPadPad etc.): each must stay at or
     # under the smallest different-signal value (0.1 mm), or Fusion's DRC plausibility check stops it
     "mdSmdSmd": "0.1mm", "mdSmdPad": "0.1mm",
@@ -54,7 +55,24 @@ def apply_rules(text: str) -> str:
         text, n = re.subn(rf'(<param name="{name}" value=")[^"]*(")', rf"\g<1>{value}\g<2>", text)
         if n != 1:
             raise ValueError(f"rule {name} found {n} times")
+    # Fusion V2 uses these active rules, while classic EAGLE uses the params above.
+    text = _set_rule_size(text, "minimum-drill-size-1", "value", RULES["msDrill"])
+    for attr in ("value", "preferredvalue"):
+        text = _set_rule_size(text, "copper-clearance-4", attr, RULES["mdPadPad"])
     return clamp_same_signal_text(text)
+
+
+def _set_rule_size(text: str, name: str, attr: str, value: str) -> str:
+    def update(match):
+        line, count = re.subn(rf'( {attr}=")[^"]*(")', rf'\g<1>{value}\g<2>', match[0])
+        if count != 1:
+            raise ValueError(f"attribute {attr} of rule {name} found {count} times")
+        return line
+
+    text, count = re.subn(rf'<rule [^>]* name="{re.escape(name)}"[^>]*>', update, text)
+    if count != 1:
+        raise ValueError(f"rule {name} found {count} times")
+    return text
 
 
 def clamp_same_signal_text(text: str) -> str:
@@ -75,8 +93,7 @@ def clamp_same_signal_text(text: str) -> str:
         old = rules_before.get(r.get("name"), {})
         for attr in ("value", "preferredvalue"):
             if r.get(attr) != old.get(attr):
-                text = re.sub(rf'(<rule [^>]*name="{re.escape(r.get("name"))}"[^>]*)', lambda m, a=attr, v=r.get(attr):
-                              re.sub(rf'( {a}=")[^"]*(")', lambda q: q.group(1) + v + q.group(2), m.group(1)), text)
+                text = _set_rule_size(text, r.get("name"), attr, r.get(attr))
     return text
 
 

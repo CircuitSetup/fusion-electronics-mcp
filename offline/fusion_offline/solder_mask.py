@@ -21,6 +21,7 @@ from collections import defaultdict
 
 from . import footprints as FP
 from . import placement_check as PC
+from .annular import via_copper
 from .design import parse_board_design
 from .stitch import _mm
 
@@ -43,12 +44,17 @@ def check(root: ET.Element, min_dam_mm: float = MIN_DAM_MM, refs=None, examples:
     rules = bd.rules
     items = [p for p in PC.pads(root) if p.stop]
     limit = _mm(rules.get("mlViaStopLimit"), 999.0)
+    stack = bd.copper_layers
     for net, sig in bd.signals.items():
-        for v in sig.vias:
-            if v.drill >= limit - 1e-9:
-                d = v.diameter or v.drill * 1.5
+        for v in sig.physical_vias(stack):
+            if v.always_stop or v.drill >= limit - 1e-9:
+                diameters = via_copper(rules, v, stack)
+                sides = {side for layer, side in ((stack[0], "top"), (stack[-1], "bottom")) if layer in diameters}
+                if not sides:
+                    continue
+                d = diameters[stack[0] if "top" in sides else stack[-1]]
                 poly = PC._circle(v.x, v.y, d / 2)
-                items.append(PC.Pad("via", f"({v.x:g} {v.y:g})", net, False, frozenset({"top", "bottom"}),
+                items.append(PC.Pad("via", f"({v.x:g} {v.y:g})", net, False, frozenset(sides),
                                     v.x, v.y, poly, PC._bbox(poly), d, True))
     fr = {id(p): frame(rules, p.size) if stop_frame_mm is None else stop_frame_mm for p in items}
     reach = 2 * max(fr.values(), default=0.0) + min_dam_mm

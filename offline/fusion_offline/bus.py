@@ -13,7 +13,7 @@ import math
 import re
 import xml.etree.ElementTree as ET
 
-from .pairs import offset_path
+from .pairs import edge_conflict, offset_path
 from .stitch import board_obstacles, _inside_poly, _mm
 
 
@@ -56,8 +56,11 @@ def plan_bus(root: ET.Element, nets: list[str], path, pitch: float, width: float
     against other nets' copper on the layer, holes and keepouts."""
     path = [tuple(p) for p in path]
     total = sum(math.dist(a, b) for a, b in zip(path, path[1:]))
+    from .compiler.validate import _outline
+    outline = _outline(root.find("./drawing/board"))
     obs, rules, _ = board_obstacles(root)
     clr = _mm(rules.get("mdWireWire"), 0.2)
+    edge_gap = _mm(rules.get("mdCopperDimension"), 0.3)
     lanes, problems = [], []
     power = []
     for sg in root.iterfind("./drawing/board/signals/signal"):
@@ -81,6 +84,9 @@ def plan_bus(root: ET.Element, nets: list[str], path, pitch: float, width: float
             problems.append(f"{net}: its pins do not span the path")
             continue
         lanes.append({"net": net, "points": pts})
+        at = edge_conflict(outline, pts, width / 2 + edge_gap)
+        if at is not None:
+            problems.append(f"{net} lane at ({at[0]:.2f}, {at[1]:.2f}) violates the board edge clearance")
         # where each pin's tap meets the lane: not inside another net's outer power pour, or the
         # tap (and its via) would cut that pour (seen on a test board: four taps cut a 12 V pour)
         for pin, sp in zip(pins.get(net, []), ss):

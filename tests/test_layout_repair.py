@@ -88,6 +88,16 @@ class LayoutRepairTest(unittest.TestCase):
         wires = board.findall(".//signal[@name='LED_A']/wire")
         self.assertEqual({float(w.get("width")) for w in wires}, {0.45})
 
+    def test_repair_replaces_the_trunk_at_source_width_beside_a_narrow_escape(self):
+        wire = self.edit.find(".//signal[@name='LED_A']/wire")
+        wire.attrib.update(x1="22.05", width="0.2")
+        files = self.repair({})
+        report = json.loads(files["layout_repair"].read_bytes())
+        self.assertEqual(report["trace_widths_mm"]["LED_A"], 0.45)
+        board = ET.fromstring(read_fusion_xml(files["board"].read_bytes(), "board"))
+        widths = {float(w.get("width")) for w in board.findall(".//signal[@name='LED_A']/wire")}
+        self.assertEqual(widths, {0.2, 0.45})
+
     def test_forced_layer_change_checks_barrel_capacity_before_publish(self):
         ET.SubElement(self.edit.find(".//board/plain"), "rectangle",
                       x1="18", y1="0", x2="20", y2="30", layer="41")

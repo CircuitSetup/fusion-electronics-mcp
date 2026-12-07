@@ -42,6 +42,20 @@ class FrameTest(unittest.TestCase):
 
 
 class CheckTest(unittest.TestCase):
+    def test_untented_native_via_opens_mask_at_position_with_rule_sized_copper(self):
+        root = board()
+        root.find(".//param[@name='mlViaStopLimit']").set('value', '.2mm')
+        ET.SubElement(root.find('.//designrules'), 'param', name='rlMinViaOuter', value='.3mm')
+        sig = root.find(".//signal[@name='B']")
+        sig.append(ET.fromstring('<viastitch><template><via drill=".2" extent="1-16"/></template>'
+                                 '<vias><pos x="2" y=".79"/></vias></viastitch>'))
+        result = SM.check(root, refs=['R1'])
+        self.assertIn('R1 / via', [p['parts'] for p in result['problems']])
+        root.find(".//param[@name='mlViaStopLimit']").set('value', '1mm')
+        self.assertNotIn('R1 / via', [p['parts'] for p in SM.check(root, refs=['R1'])['problems']])
+        sig.find(".//template/via").set('alwaysstop', 'yes')
+        self.assertIn('R1 / via', [p['parts'] for p in SM.check(root, refs=['R1'])['problems']])
+
     def test_merged_and_thin(self):
         res = SM.check(board())
         self.assertFalse(res["ok"])

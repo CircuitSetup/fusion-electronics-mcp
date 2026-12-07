@@ -143,15 +143,19 @@ class Bridge:
                                 "from Utilities > Add-Ins.")
         info = self._info()
         guarded = ((op == "context" and (args or {}).get("target_editor"))
-                   or (op in {"activate", "export", "errors", "layers", "violation_mode", "design_rules", "save"}
+                   or (op in {"activate", "export", "errors", "layers", "violation_mode", "design_rules", "save", "run", "run_script"}
                        and (args or {}).get("expected_document_id")))
+        guarded_close = op == "close_design" and "expected_document_ids" in (args or {})
+        guarded = guarded or guarded_close
         if mode == "addin" and guarded:
             try:
                 version = tuple(int(part) for part in info.get("addin_version", "").split("."))
             except ValueError:
                 version = ()
-            if version < (0, 14, 26):
-                raise BridgeOpError("needs_addin", "Document-bound CAD operations require add-in 0.14.26+; install and reload it first")
+            minimum = (0, 14, 27) if op == "run_script" or guarded_close else (0, 14, 26)
+            if version < minimum:
+                required = ".".join(map(str, minimum))
+                raise BridgeOpError("needs_addin", f"Document-bound CAD operations require add-in {required}+; install and reload it first")
         if op == "native_board_command":
             try:
                 version = tuple(int(part) for part in info.get("addin_version", "").split("."))
@@ -204,6 +208,10 @@ class Bridge:
                         or op in MANAGEMENT_OPS or op in INSPECTION_OPS or op in PAIR_IMPORT_OPS
                         or op in ('native_board_command', 'ping'))
         watch = self.watch_dialogs and not unmanaged_ui and dialogs.supported() and pid
+        if watch and op == "run" and (args or {}).get("commands", "").strip().upper() == "DRC;":
+            # A visible notification may belong to the previous DRC, even on a
+            # new bridge client. Only new or changed text is completion evidence.
+            self._toasts = {w.hwnd: dialogs._text(dialogs.read(w)) for w in dialogs.windows(pid) if w.is_toast}
         deadline = time.monotonic() + timeout + 20
         prev_fg = dialogs.foreground() if (self.keep_focus and pid and not unmanaged_ui) else 0
         if prev_fg and dialogs.window_pid(prev_fg) == pid:

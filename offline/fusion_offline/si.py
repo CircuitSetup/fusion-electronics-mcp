@@ -48,7 +48,7 @@ def arc_centre(x1, y1, x2, y2, curve_deg):
     L = math.hypot(x2 - x1, y2 - y1)
     r = L / (2 * abs(math.sin(c / 2)))
     nx, ny = -(y2 - y1) / L, (x2 - x1) / L
-    k = math.copysign(r * math.cos(abs(c) / 2), c)
+    k = L / (2 * math.tan(c / 2))
     return (x1 + x2) / 2 + nx * k, (y1 + y2) / 2 + ny * k, r
 
 
@@ -70,13 +70,15 @@ def _copper_signal(signal: Signal) -> Signal:
     return replace(signal, wires=[w for w in signal.wires if 1 <= w.layer <= 16])
 
 
-def pair_gap(p: Signal, n: Signal, step: float = 0.1) -> float | None:
+def pair_gap(p: Signal, n: Signal, step: float = 0.1, *, layer: int | None = None) -> float | None:
     """The coupled edge-to-edge gap: P is sampled every `step` mm (arcs
     followed) against the nearest N copper on the same layer, and the gap
     value covering the most length wins (0.002 mm bins). A median over
     segments was skewed by short fan-in and chamfer segments."""
     bins: dict[int, int] = {}
     for w in p.wires:
+        if not 1 <= w.layer <= 16 or (layer is not None and w.layer != layer):
+            continue
         same = [v for v in n.wires if v.layer == w.layer]
         if not same or w.length < 1e-6:
             continue
@@ -89,7 +91,7 @@ def pair_gap(p: Signal, n: Signal, step: float = 0.1) -> float | None:
         else:
             pts = [(w.x1 + (w.x2 - w.x1) * i / k, w.y1 + (w.y2 - w.y1) * i / k) for i in range(k)]
         for x, y in pts:
-            d = min(_seg_point_dist(x, y, v) for v in same) - (w.width + same[0].width) / 2
+            d = min(_seg_point_dist(x, y, v) - (w.width + v.width) / 2 for v in same)
             if d > 0:
                 key = round(d / 0.002)
                 bins[key] = bins.get(key, 0) + 1
@@ -195,7 +197,7 @@ def pair_impedance(board: BoardDesign, stack, p_name: str, n_name: str) -> dict:
     up, down = stack.neighbours(idx)
     widths = [w.width for w in p.wires + n.wires if w.layer == layer and w.length > 0.2]
     width = statistics.mode([round(w, 4) for w in widths]) if widths else None
-    gap = pair_gap(p, n)
+    gap = pair_gap(p, n, layer=layer)
     t = cu.thickness_mm or 0.035
     if not width:
         return {"p": p_name, "n": n_name, "error": "no routed segments to measure"}

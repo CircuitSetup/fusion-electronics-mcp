@@ -64,13 +64,16 @@ class AutorouteStateUnknown(RuntimeError):
 
 
 def run(bridge: Bridge, commands: str = "AUTO;", timeout_s: float = 600.0, poll_s: float = 1.0,
-        answers: list[tuple[str, str]] | None = None, stall_s: float = 45.0) -> dict:
+        answers: list[tuple[str, str]] | None = None, stall_s: float = 45.0, *,
+        expected_document_id: str) -> dict:
     """stall_s: when at least one variant has completed at 100% and the still-running ones
     have not progressed for this long, stop waiting and apply the best completed one
     (a TopRouter variant was seen to hang at 68% indefinitely)."""
     if not dg.supported():
         raise RuntimeError("the Fusion autorouter flow needs Windows UI Automation (not available on this OS)")
     pid = int(bridge._info().get("pid") or 0)
+    if any(not window.is_toast for window in dg.windows(pid)):
+        raise AutorouteStateUnknown("A Fusion dialog was already open. Inspect it before starting another routing job.")
     quiet = Bridge(bridge.info_path, watch_dialogs=False)
     quiet.lock = bridge.lock
     stop = threading.Event()
@@ -120,7 +123,8 @@ def run(bridge: Bridge, commands: str = "AUTO;", timeout_s: float = 600.0, poll_
     watcher.start()
     try:
         # Bridge.call re-enters the transaction lock only on its owning thread.
-        quiet.call("run", {"commands": commands, "editor": "board"}, timeout=timeout_s)
+        quiet.call("run", {"commands": commands, "editor": "board",
+                          "expected_document_id": expected_document_id}, timeout=timeout_s)
     except Exception as ex:
         if isinstance(ex, BridgeOpError) and ex.code == "timeout" and "before Fusion started it" in ex.message:
             raise

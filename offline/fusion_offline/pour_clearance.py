@@ -31,7 +31,7 @@ def _pts(e):
     return [(float(v.get("x")), float(v.get("y"))) for v in e.iterfind("vertex")]
 
 
-def fills(root: ET.Element, *, measured_only=False) -> list[dict]:
+def fills(root: ET.Element, *, measured_only=True) -> list[dict]:
     """Poured copper from a V2 board file: [{net, layer, rings: [[(x, y), ...], ...]}] (outer
     contours and holes alike: each ring is a copper edge). Empty when the file has no fill."""
     out = []
@@ -77,7 +77,8 @@ def outlines(root: ET.Element) -> list[dict]:
             pts = _pts(pg)
             if len(pts) >= 3:
                 out.append({"net": sig.get("name"), "layer": int(pg.get("layer")), "width": float(pg.get("width") or 0),
-                            "isolate": float(pg.get("isolate") or 0), "outline": pts})
+                            "isolate": float(pg.get("isolate") or 0), "outline": pts,
+                            "curved": any(float(v.get("curve", 0)) for v in pg.findall("vertex"))})
     return out
 
 
@@ -138,14 +139,18 @@ def check(root: ET.Element, nets: list[str], fill: list[dict] | None = None, hei
     fill: fills() of the V2 working copy, or None to estimate from the export's outlines.
     min_gap_mm: one fixed gap instead of max(w_factor * W, h_factor * H).
     pad_reach: {net: [(x, y, r), ...]} the net's own pads and vias (centre, copper radius):
-    trace within the required gap of them is the breakout, where the pour has to come close to
-    the pad anyway, so it is counted as skipped, not judged."""
+    the breakout spacing exemption applies near those pads and vias. Measured copper
+    overlaps are still reported there."""
     bd = parse_board_design(root)
     heights = heights or {}
     edges = _Edges()
     owners = []
+    curved = defaultdict(set)
     if fill is not None:
         for f in fill:
+            if f.get("curved"):
+                curved[f["layer"]].add(f["net"])
+                continue
             k = len(owners)
             owners.append({"net": f["net"], "layer": f["layer"], "rings": f["rings"], "estimated": False})
             for r in f["rings"]:
@@ -153,29 +158,40 @@ def check(root: ET.Element, nets: list[str], fill: list[dict] | None = None, hei
                     edges.add(f["layer"], f["net"], a, b, k)
     else:
         for o in outlines(root):
+            if o["curved"]:
+                curved[o["layer"]].add(o["net"])
+                continue
             k = len(owners)
             owners.append({"net": o["net"], "layer": o["layer"], "rings": [o["outline"]], "estimated": True,
                            "half_width": o["width"] / 2, "pour_gap": max(o["isolate"], clearance_mm)})
             r = o["outline"]
             for a, b in zip(r, r[1:] + r[:1]):
                 edges.add(o["layer"], o["net"], a, b, k)
+    by_layer = defaultdict(list)
+    for k, o in enumerate(owners):
+        xs, ys = zip(*o["rings"][0])
+        by_layer[o["layer"]].append((k, min(xs), min(ys), max(xs), max(ys)))
     hits = {}
     skipped = defaultdict(float)
     checked = defaultdict(float)
+    unverified = set()
     for net in nets:
         sig = bd.signals.get(net)
         if sig is None:
             continue
         own = (pad_reach or {}).get(net, [])
         for w in sig.wires:
+            unverified.update((net, w.layer, other) for other in curved[w.layer] if other != net)
             h = heights.get(w.layer, {}).get("h_mm")
             need = min_gap_mm if min_gap_mm is not None else max(w_factor * w.width, h_factor * h if h else 0.0)
             pts = flatten([(w.x1, w.y1), (w.x2, w.y2, w.curve)] if w.curve else [(w.x1, w.y1), (w.x2, w.y2)], step)
             for x, y in pts:
                 checked[(net, w.layer)] += step
-                if any(math.hypot(x - px, y - py) - r < need for px, py, r in own):
+                breakout = any(math.hypot(x - px, y - py) - r < need for px, py, r in own)
+                if breakout:
                     skipped[net] += step
-                    continue
+                    if fill is None:
+                        continue
                 best = {}
                 for pnet, a, b, k in edges.near(w.layer, x, y, need + w.width):
                     if pnet == net:
@@ -183,16 +199,26 @@ def check(root: ET.Element, nets: list[str], fill: list[dict] | None = None, hei
                     d = _seg_dist((x, y), a, b)
                     if d < best.get(k, (math.inf,))[0]:
                         best[k] = (d, a, b)
+                inside = set()
+                for k, left, bottom, right, top in by_layer[w.layer]:
+                    o = owners[k]
+                    if o["net"] == net or not (left <= x <= right and bottom <= y <= top):
+                        continue
+                    outer, *holes = o["rings"]
+                    if _inside(outer, x, y) and not any(_inside(r, x, y) for r in holes):
+                        inside.add(k)
+                        if k not in best:
+                            # Deep inside the copper, the nearest edge may be outside the search grid.
+                            best[k] = min((_seg_dist((x, y), a, b), a, b) for r in o["rings"]
+                                          for a, b in zip(r, r[1:] + r[:1]))
                 for k, (d, a, b) in best.items():
                     o = owners[k]
                     if o["estimated"]:
-                        inside = _inside(o["rings"][0], x, y)
-                        gap = o["pour_gap"] if inside else d - w.width / 2 - o["half_width"]
+                        gap = o["pour_gap"] if k in inside else d - w.width / 2 - o["half_width"]
                     else:
-                        gap = d - w.width / 2
-                        # a trace in pour copper (not in a hole) overlaps it
-                        if gap < need and _inside(o["rings"][0], x, y) and not any(_inside(r, x, y) for r in o["rings"][1:]):
-                            gap = -gap
+                        gap = (-d if k in inside else d) - w.width / 2
+                    if breakout and gap >= -1e-4:
+                        continue
                     if gap < need - 1e-4:
                         key = (net, w.layer, o["net"])
                         cur = hits.get(key)
@@ -215,7 +241,9 @@ def check(root: ET.Element, nets: list[str], fill: list[dict] | None = None, hei
         if v["gap_mm"] < 0:
             v["note"] = "the trace runs through pour copper: a short, or the fill is older than the trace"
         out.append(v)
-    return {"ok": not out, "violations": out,
+    return {"ok": False if out else None if unverified else True, "violations": out,
+            "unverified": [{"net": n, "layer": l, "pour_net": other, "reason": "curved copper contour"}
+                           for n, l, other in sorted(unverified)],
             "checked_mm": {f"{n}@{l}": round(v, 2) for (n, l), v in sorted(checked.items())},
             "skipped_breakout_mm": {n: round(v, 2) for n, v in sorted(skipped.items())}}
 

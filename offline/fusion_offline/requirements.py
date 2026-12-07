@@ -4,6 +4,8 @@ import math
 from . import router as RT
 from . import design as D
 from . import stitch
+from . import footprints as FP
+from .annular import via_copper
 from .eagle import UnverifiedGeometry
 
 PLACEMENT = {'distance', 'separation', 'keepout'}
@@ -127,7 +129,8 @@ def path_length(root, pads, net):
     if sig is None:
         return None
     wires = RT._net_traces(root, net)
-    layers = tuple(D.parse_board_design(root).copper_layers)
+    design = D.parse_board_design(root)
+    layers = tuple(design.copper_layers)
     nodes = {(*p, layer) for layer, a, b in wires for p in (a, b)}
     joins = []
     for c in sig.findall('contactref'):
@@ -135,12 +138,8 @@ def path_length(root, pads, net):
         group = [(round(x, 4), round(y, 4), l) for l in ls]
         nodes.update(group)
         joins.append(group)
-    for v in sig.findall('via'):
-        ends = [int(n) for n in v.get('extent', f'{layers[0]}-{layers[-1]}').split('-')]
-        if len(ends) != 2 or any(n not in layers for n in ends):
-            return None
-        i, j = sorted(layers.index(n) for n in ends)
-        group = [(float(v.get('x')), float(v.get('y')), l) for l in layers[i:j+1]]
+    for v in design.signals[net].physical_vias(layers):
+        group = [(v.x, v.y, l) for l in D.via_span(layers, v.extent)]
         nodes.update(group)
         joins.append(group)
     def target_nodes(target, reference):
@@ -169,6 +168,48 @@ def path_length(root, pads, net):
         for dest, cost in graph[point]:
             if dest not in seen: heapq.heappush(queue, (distance + cost, dest))
     return None
+
+
+def _artwork_keepout(root, box, layers):
+    """Bound free copper artwork in board coordinates, including mirrored package layers."""
+    board = root.find('./drawing/board')
+    stack = D.parse_board_design(root).copper_layers
+    pkgs = FP.packages(board)
+    containers = [(board.find('plain'), lambda x, y: (x, y), False)]
+    for el in board.findall('./elements/element'):
+        xf, _, mirrored = FP.transform(el)
+        containers.append((pkgs[el.attrib['library'], el.attrib['package']], xf, mirrored))
+    for container, xf, mirrored in containers:
+        if container is None:
+            continue
+        for shape in container:
+            if shape.tag in ('smd', 'pad') or shape.get('layer') is None:
+                continue
+            layer = int(shape.attrib['layer'])
+            if layer not in stack:
+                continue
+            if mirrored:
+                layer = stack[-1 - stack.index(layer)]
+            if layer not in layers:
+                continue
+            margin = float(shape.get('width', '0')) / 2
+            if shape.tag == 'wire' and not float(shape.get('curve', '0')):
+                points = [(float(shape.attrib['x' + end]), float(shape.attrib['y' + end])) for end in ('1', '2')]
+            elif shape.tag == 'rectangle':
+                points = FP._rect_corners(shape)
+            elif shape.tag == 'circle':
+                points = [(float(shape.attrib['x']), float(shape.attrib['y']))]
+                margin += float(shape.attrib['radius'])
+            elif shape.tag == 'polygon' and not any(float(v.get('curve', '0')) for v in shape.findall('vertex')):
+                points = [(float(v.attrib['x']), float(v.attrib['y'])) for v in shape.findall('vertex')]
+            else:
+                return 'unverified', f'Unsupported copper {shape.tag} on keepout layer {layer}'
+            if not points:
+                return 'unverified', f'Copper {shape.tag} has no geometry on keepout layer {layer}'
+            xs, ys = zip(*(xf(*p) for p in points))
+            if min(xs)-margin <= box[2] and max(xs)+margin >= box[0] and min(ys)-margin <= box[3] and max(ys)+margin >= box[1]:
+                return 'unverified', f'Copper {shape.tag} bounds intersect the keepout on layer {layer}'
+    return 'pass', []
 
 
 def _evaluate(root, r, spec, evidence):
@@ -228,23 +269,33 @@ def _evaluate(root, r, spec, evidence):
             if sg.get('name') in r.get('allowed_nets', []): continue
             for polygon in sg.findall('polygon'):
                 if int(polygon.get('layer')) not in r['layers']: continue
-                points = [(float(v.get('x')), float(v.get('y'))) for v in polygon.findall('vertex')]
-                if points and min(p[0] for p in points) < box[2] and max(p[0] for p in points) > box[0] and min(p[1] for p in points) < box[3] and max(p[1] for p in points) > box[1]:
+                vertices = polygon.findall('vertex')
+                if any(float(v.get('curve', '0')) for v in vertices):
+                    return 'unverified', 'Curved pour boundary on a keepout layer'
+                if not vertices:
+                    return 'unverified', 'Missing pour boundary on a keepout layer'
+                xs = [float(v.attrib['x']) for v in vertices]
+                ys = [float(v.attrib['y']) for v in vertices]
+                radius = float(polygon.get('width', '0')) / 2
+                if (min(xs) - radius <= box[2] and max(xs) + radius >= box[0]
+                        and min(ys) - radius <= box[3] and max(ys) + radius >= box[1]):
                     return 'unverified', 'Pour intersects keepout bounds; actual fill geometry unavailable'
-        return 'pass', []
+        return _artwork_keepout(root, box, r['layers'])
     if kind in ('routing', 'thermal_vias', 'pour'):
         sig = next((s for s in root.findall('.//board/signals/signal') if s.get('name') == r['net']), None)
         if sig is None: return 'fail', 'Specified net missing'
+        design = D.parse_board_design(root)
+        layers = design.copper_layers
+        vias = list(design.signals[r['net']].physical_vias(layers))
         if kind == 'thermal_vias':
             pad = _pad(root, r['pad'])
             if pad[3] != r['net']: return 'fail', 'Thermal pad is on wrong net'
-            vs = [v for v in sig.findall('via') if math.dist(pad[:2], (float(v.get('x')), float(v.get('y')))) <= r['radius_mm']]
-            good = [v for v in vs if float(v.get('drill')) >= r.get('min_drill_mm', 0)
-                    and float(v.get('diameter', '0')) >= r.get('min_diameter_mm', 0)
-                    and v.get('extent') == f'{D.parse_board_design(root).copper_layers[0]}-{D.parse_board_design(root).copper_layers[-1]}']
+            vs = [v for v in vias if math.dist(pad[:2], (v.x, v.y)) <= r['radius_mm']]
+            good = [v for v in vs if v.drill >= r.get('min_drill_mm', 0)
+                    and D.via_span(layers, v.extent) == tuple(layers)
+                    and min(via_copper(design.rules, v, layers).values()) >= r.get('min_diameter_mm', 0)]
             if len(good) < r['min_count']: return 'fail', len(good)
-            connected = [v for v in good if path_length(root, [r['pad'], (float(v.get('x')), float(v.get('y')),
-                         RT.via_layers(root, v), r['net'])], r['net']) is not None]
+            connected = [v for v in good if path_length(root, [r['pad'], (v.x, v.y, layers, r['net'])], r['net']) is not None]
             return ('pass' if len(connected) >= r['min_count'] else 'unverified',
                     f'{len(good)} vias in pattern; {len(connected)} connected by supported copper geometry (no thermal simulation)')
         if kind == 'pour':
@@ -253,28 +304,28 @@ def _evaluate(root, r, spec, evidence):
             valid = all(float(p.get('isolate', '0')) >= r.get('clearance_mm', 0)
                         and (not r.get('solid') or (p.get('pour', 'solid') == 'solid' and p.get('thermals') == 'no')) for p in ps)
             return ('pass' if valid else 'fail', 'Polygon attributes only; actual fill/return continuity is not certified')
-        layers = D.parse_board_design(root).copper_layers
         concrete = {'layers', 'min_width_mm', 'clearance_mm', 'min_drill_mm', 'min_diameter_mm', 'allow_vias', 'via_spans'}
         if not concrete.intersection(r) or (r.get('qualitative') and r['origin'] != 'assumption'):
             return 'unverified', 'No concrete engineering bounds for qualitative routing requirement'
         if r.get('via_technology', 'through') != 'through': return 'unverified', 'Unsupported via technology'
         wires = [w for w in sig.findall('wire') if int(w.get('layer')) in layers]
-        if not wires and not sig.findall('via'): return 'unverified', 'No routed copper on required net'
+        if not wires and not vias: return 'unverified', 'No routed copper on required net'
         bad = []
         if any(l not in layers for l in r.get('layers', [])): return 'fail', 'Assigned layer is absent from stack'
         for w in wires:
             if int(w.get('layer')) not in r.get('layers', layers): bad.append('layer')
             if float(w.get('width')) < r.get('min_width_mm', 0) - 1e-6: bad.append('width')
-        for v in sig.findall('via'):
+        for v in vias:
             if not r.get('allow_vias', True): bad.append('via forbidden')
-            if v.get('extent') != f'{layers[0]}-{layers[-1]}': bad.append('unsupported via span')
-            if 'via_spans' in r and [layers[0], layers[-1]] not in r['via_spans']: bad.append('via span forbidden')
-            if float(v.get('drill')) < r.get('min_drill_mm', 0): bad.append('via drill')
-            if float(v.get('diameter', '0')) < r.get('min_diameter_mm', 0): bad.append('via diameter')
+            span = D.via_span(layers, v.extent)
+            if span != tuple(layers): bad.append('unsupported via span')
+            if 'via_spans' in r and [span[0], span[-1]] not in r['via_spans']: bad.append('via span forbidden')
+            if v.drill < r.get('min_drill_mm', 0): bad.append('via drill')
+            if min(via_copper(design.rules, v, layers).values()) < r.get('min_diameter_mm', 0): bad.append('via diameter')
         if bad: return 'fail', sorted(set(bad))
         if any(float(w.get('curve', '0')) for w in wires): return 'unverified', 'Curved routing clearance not supported by this checker'
         if r.get('clearance_mm'):
-            from . import placement_check as PC, footprints as FP
+            from . import placement_check as PC
             obstacles = stitch.board_obstacles(root)[0]
             own_obstacles = [o for o in obstacles if o.net == r['net']]
             own_layers = {layer for o in own_obstacles for layer in (layers if o.layers is None else o.layers)}

@@ -10,6 +10,7 @@ from fusion_mcp.session import Session
 from fusion_offline import length_groups as LG
 
 from test_move_parts import FakeFusion
+from test_route_pair import OUTLINE
 
 
 def mdi(tp1_extra=0.0, n31_end=10.3, airwire=False):
@@ -31,7 +32,7 @@ def mdi(tp1_extra=0.0, n31_end=10.3, airwire=False):
     side("TP0_N", "N$31", 0, "R19", n31_end)
     side("TP1_P", "N$32", 4, "R20", 10 + tp1_extra)
     side("TP1_N", "N$33", 3, "R21", 10 + tp1_extra)
-    return ET.fromstring(f"""<eagle><drawing><board><plain/><libraries><library name="L"><packages>
+    return ET.fromstring(f"""<eagle><drawing><board>{OUTLINE}<libraries><library name="L"><packages>
 <package name="PIN"><smd name="1" x="0" y="0" dx="0.3" dy="0.3" layer="1"/></package>
 <package name="R2P"><smd name="1" x="-0.5" y="0" dx="0.5" dy="0.5" layer="1"/><smd name="2" x="0.5" y="0" dx="0.5" dy="0.5" layer="1"/></package>
 </packages></library></libraries><designrules name="t"/><classes/><elements>{''.join(els)}</elements>
@@ -42,6 +43,28 @@ GROUP = {"name": "MDI", "members": [["TP0_P", "TP0_N"], ["TP1_P", "TP1_N"]], "in
 
 
 class PathTest(unittest.TestCase):
+    def test_blind_barrel_ignores_copper_on_layers_outside_the_span(self):
+        root = mdi()
+        ET.SubElement(root.find(".//designrules"), "param", name="layerSetup", value="(1*2+15*16)")
+        net = root.find(".//signal[@name='TP0_P']")
+        ET.SubElement(net, "via", x="0", y="1", drill="0.2", extent="1-2")
+        for layer in ("2", "16"):
+            ET.SubElement(net, "wire", x1="0", y1="1", x2="3", y2="1", width="0.2", layer=layer)
+        barrel, = LG.via_barrels(root, "TP0_P", {1: 0, 2: .2, 15: 1.4, 16: 1.6})
+        self.assertEqual(barrel["layers"], [1, 2])
+        self.assertAlmostEqual(barrel["barrel_mm"], .2)
+
+    def test_series_chain_measured_from_middle(self):
+        root = mdi()
+        # Join two series resistors with the middle net, and retain each connector-side leg.
+        mid = root.find(".//signal[@name='TP0_P']")
+        mid.find("contactref[@element='TR18']").attrib.update(element="R19", pad="1")
+        root.find(".//signals").remove(root.find(".//signal[@name='TP0_N']"))
+        p = LG.path(root, "TP0_P")
+        self.assertEqual(set(p["nets"]), {"N$30", "TP0_P", "N$31"})
+        self.assertEqual(set(p["parts"]), {"R18", "R19"})
+        self.assertAlmostEqual(p["length_mm"], 4.5 + 4.5 + 4.8 + 2)
+
     def test_through_the_series_resistor(self):
         p = LG.path(mdi(), "TP0_P")
         self.assertEqual((p["nets"], p["parts"]), (["TP0_P", "N$30"], ["R18"]))

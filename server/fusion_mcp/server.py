@@ -1168,11 +1168,11 @@ def size_for_current(nets: list[str] | None = None, current_a: float | None = No
 def check_current(nets: list[str] | None = None, via_current_a: float = 0.8) -> dict:
     """Check routed copper against the saved net currents (set_net_current): the narrowest segment
     per layer against the IPC-2221 width for that layer's copper, and the vias at each layer
-    change (vias within 2 mm, or joined by a short segment, count as one change) against the
+    change (nearby vias must share routed copper on both layers to count in parallel) against the
     current: via_current_a per via, default 0.8 A (IPC-2221, inner k, on a 0.3 mm barrel with
     25 um plating at 10 degC gives about 0.84 A); lower it for thinner plating (about 0.7 A at
     18 um). Fails when a rated part carrying the net's current (set_part_rating) is rated below
-    it. Layers where the net has a pour are not judged by trace width."""
+    it. A pour outline alone cannot establish a parallel current path around a narrow segment."""
     from fusion_offline import current as CU
     source, board = _routing_board()
     dname, saved = board["name"], _currents(board)
@@ -1191,9 +1191,11 @@ def check_current(nets: list[str] | None = None, via_current_a: float = 0.8) -> 
             r["ok"] = False
             r["problems"].append(", ".join(f"{p['ref']} ({p['part']}) is rated {p['current_a']} A" for p in low)
                                  + f", below the {r['current_a']} A this net carries")
-    judged = [r for r in res if r["ok"] is not None]
-    return {"design": dname, "ok": all(r["ok"] for r in judged) if judged else None,
-            "not_routed": [r["net"] for r in res if r["ok"] is None], "nets": res, **legacy}
+    states = {r["ok"] for r in res}
+    ok = False if False in states else None if None in states else True
+    return {"design": dname, "ok": ok, "status": {True: "pass", False: "fail", None: "unverified"}[ok],
+            "not_routed": [r["net"] for r in res if r.get("unrouted") and r["ok"] is None],
+            "nets": res, **legacy}
 
 
 
@@ -1259,11 +1261,13 @@ def check_pour_clearance(nets: list[str] | None = None, classes: str = r"(?i)50\
             v2 = D.read_xml(f.read())
         st = st or ST.parse_stackup(dr["xml"])
         if st is not None:
-            raw = PCL.fills(v2)
+            raw = PCL.fills(v2, measured_only=True)
             if raw:
-                fill = PCL.remap(raw, [l.number for l in st.copper], bd.copper_layers)
-                fill_note = (f"poured copper from Fusion's working copy ({dr.get('modified')}): the fill as last "
-                             "saved; save the design (or re-pour) after moving copper")
+                mapped = PCL.remap(raw, [l.number for l in st.copper], bd.copper_layers)
+                if len(mapped) == len(raw):
+                    fill = mapped
+                    fill_note = (f"poured copper from Fusion's working copy ({dr.get('modified')}): the fill as last "
+                                 "saved; save the design (or re-pour) after moving copper")
     except (BridgeOpError, BridgeUnavailable, OSError, KeyError) as ex:
         notes.append(f"working copy not readable ({ex}): gaps estimated from the pour outlines")
     if fill is None:
@@ -2755,11 +2759,14 @@ def route_trace(from_pad: str, to_pad: str, width_mm: float | None = None, layer
     return out
 
 
-def _route_vias(net, route):
-    extent = (_native_layer('top'), _native_layer('bottom')) if route.vias else None
+def _through_via_command_extent():
+    extent = (_native_layer('top'), _native_layer('bottom'))
     # Fusion 2706 reports Bottom=304, but its VIA command requires 1-64 (live read-back verified).
-    if extent == (1, 304):
-        extent = (1, 64)
+    return (1, 64) if extent == (1, 304) else extent
+
+
+def _route_vias(net, route):
+    extent = _through_via_command_extent() if route.vias else None
     cmds = [C.add_via(net, x, y, route.via_drill, route.via_diameter,
                       extent=extent) for x, y in route.vias]
     if route.vias and route.via_tented:
@@ -3120,7 +3127,7 @@ def place_clusters(fixed: list[str] | None = None, keep: list[str] | None = None
     out["datasheet_requirements"] = DR.report(session, CP.applied(root, P))
     if dry_run or not moves:
         return {"written": False, **out}
-    result = _move_parts([{'ref': r, 'x_mm': m['x'], 'y_mm': m['y'], 'angle': m['rot'], 'bottom': False}
+    result = _move_parts([{'ref': r, 'x_mm': m['x'], 'y_mm': m['y'], 'angle': m['rot']}
                           for r, m in moves.items()], False, **write_guard)
     return {"written": True, "write_result": result, **out}
 
@@ -4305,7 +4312,7 @@ def _next_3d_name(package: str) -> str | None:
     vers = [int(m.group(1)) for n in names if (m := re.match(re.escape(package) + r"_V(\d+)$", n, re.I))]
     return f"{package}_V{max(vers + [1]) + 1}"
 
-@tool(READ)
+@tool(ADDITIVE)
 def list_design_rules(copy_to: str | None = None) -> dict:
     """Design-rule (.edru) and stackup (.estackup) files shipped with this server for common fab
     processes (every JLCPCB 4- and 6-layer impedance stackup, and a 2-layer 1.6 mm board; built
@@ -4313,7 +4320,7 @@ def list_design_rules(copy_to: str | None = None) -> dict:
     dielectrics (thickness, Er) and the key clearances of each. Fusion cannot load rules from a
     script: load a .edru in the DRC dialog (Rules > Load; it carries its stackup too) or a
     .estackup in the Layer Stack Manager. copy_to copies the files into a folder you can reach
-    from Fusion's file dialog (e.g. Downloads)."""
+    from Fusion's file dialog (e.g. Downloads). A conflicting local preset prevents copying."""
     from . import rules_lib
     out = {"rule_sets": rules_lib.catalog(),
            "how_to_load": "Fusion: DRC (Rules) > Load > pick the .edru; it sets the rules and the layer stackup. "
@@ -4654,33 +4661,49 @@ def autoroute(nets: list[str] | None = None, engine: str = "fusion", timeout_s: 
     if engine != "fusion":
         raise ValueError("engine must be 'fusion' (freerouting support is planned)")
     from . import design_requirements as DR
-    if DR.bound(session):
-        raise ValueError('Native autorouter cannot enforce constrained net policies; use route_remaining or route_net')
     from . import autoroute as AR
     # one lock hold for the whole job (AUTO SAVE, LOAD, the run, the restore, the read-back), so
     # another session cannot act on Fusion in between
     lock = getattr(session.bridge, "lock", None)
     with (lock.hold("autoroute") if lock else contextlib.nullcontext()):
-        before = session.snapshot(schematic=False)
-        session.activate("board")
+        source, target = session.edit_target("board")
+        board_id = target["document_id"]
+        if DR.bound(session, document=target):
+            raise ValueError('Native autorouter cannot enforce constrained net policies; use route_remaining or route_net')
+        if source["document_id"] != board_id:
+            session.activate("board", expected_document_id=source["document_id"], target_document_id=board_id)
+
+        def snapshot():
+            return session.snapshot(schematic=False, editor="board", expected_document_id=board_id,
+                                    target_document_id=board_id)
+
+        def settings(command):
+            result = session.bridge.call("run", {"commands": command, "editor": "board",
+                                                "expected_document_id": board_id}, timeout=60)
+            if result.get("raw") != "" or result.get("dialogs") or result.get("messages"):
+                raise WriteFailed(f"Fusion did not confirm the autorouter settings command: {result}")
+
+        before = snapshot()
         cmd = "AUTO " + " ".join(C.q(n) for n in nets) + ";" if nets else "AUTO;"
         import tempfile
         tmp = tempfile.mkdtemp(prefix="fusion-mcp-auto-")
         saved = os.path.join(tmp, "design.ctl").replace("\\", "/")
         restore = False
-        if not top_router:
-            session.bridge.call("run", {"commands": f"AUTO SAVE {C.q(saved)};", "editor": "board"}, timeout=60)
-            if os.path.exists(saved):
+        unknown = False
+        try:
+            if not top_router:
+                settings(f"AUTO SAVE {C.q(saved)};")
+                if not os.path.isfile(saved) or not os.path.getsize(saved):
+                    raise WriteFailed("Fusion did not export the original autorouter settings")
                 with open(saved, encoding="utf-8", errors="replace") as f:
                     text = f.read()
                 job = os.path.join(tmp, "job.ctl").replace("\\", "/")
                 with open(job, "w", encoding="utf-8") as f:
                     f.write(AR.ctl_without_top_router(text))
-                session.bridge.call("run", {"commands": f"AUTO LOAD {C.q(job)};", "editor": "board"}, timeout=60)
                 restore = True
-        unknown = False
-        try:
+                settings(f"AUTO LOAD {C.q(job)};")
             run = AR.run(session.bridge, cmd, timeout_s,
+                         expected_document_id=board_id,
                          answers=[(AR.PLANE_LAYERS_PROMPT, "Yes")] if route_past_planes else None)
         except AR.AutorouteStateUnknown as ex:
             unknown = True
@@ -4689,19 +4712,22 @@ def autoroute(nets: list[str] | None = None, engine: str = "fusion", timeout_s: 
                     "next": "Inspect Fusion and wait for the job to stop before any further writes."}
         finally:
             if restore and not unknown:
-                with contextlib.suppress(BridgeOpError, BridgeUnavailable):
-                    session.bridge.call("run", {"commands": f"AUTO LOAD {C.q(saved)};", "editor": "board"}, timeout=60)
+                try:
+                    settings(f"AUTO LOAD {C.q(saved)};")
+                except (BridgeOpError, BridgeUnavailable, WriteFailed) as ex:
+                    raise WriteFailed(f"Could not confirm settings restore on board {board_id}. "
+                                      f"Original settings retained at {saved}: {ex}") from ex
             import shutil
             if not (unknown and restore):
                 shutil.rmtree(tmp, ignore_errors=True)
         m0 = _routing_state(before)
-        after = session.snapshot(schematic=False)
+        after = snapshot()
         m1 = _routing_state(after)
         for _ in range(10):                     # Fusion may still be applying the chosen variant
             if m1 != m0 or run["applied"] is None:
                 break
             time.sleep(3)
-            after = session.snapshot(schematic=False)
+            after = snapshot()
             m1 = _routing_state(after)
         if m1 == m0:
             raise WriteFailed("the autorouter ran but the board did not change"
@@ -4842,6 +4868,7 @@ def import_netlist_from_kicad(pcb_path: str, part_map: dict[str, str], sheet: in
         return _import_blocks(nl, part_map, skip, dry_run, pad_map, ground_symbol, power_symbol, frame, preview_only)
     if style != "grid":
         raise ValueError("style is 'blocks' or 'grid'")
+    names = KP.fusion_net_names(nl["nets"])
     skip = set(skip or [])
     parts = {r: p for r, p in nl["parts"].items() if p["pads"] and r not in skip}
     unmapped = sorted(r for r, p in parts.items() if r not in part_map and p["footprint"] not in part_map)
@@ -4871,7 +4898,7 @@ def import_netlist_from_kicad(pcb_path: str, part_map: dict[str, str], sheet: in
         row_h = max(row_h, h)
     done, failed = [], {}
     for net, refs in sorted(nets.items()):
-        name = net if not net.startswith("Net-(") else re.sub(r"[^A-Za-z0-9_+-]", "_", net)[:40]
+        name = names[net]
         try:
             connect_pins(name, [f"{r}.{p}" for r, p in refs], style='labels')
             done.append(name)
@@ -4882,7 +4909,7 @@ def import_netlist_from_kicad(pcb_path: str, part_map: dict[str, str], sheet: in
 
 
 def _import_blocks(nl, part_map, skip, dry_run, pad_map, ground_symbol, power_symbol, frame, preview_only) -> dict:
-    from . import data_dir, sch_blocks as SB
+    from . import sch_blocks as SB
     bs = SB.BlockSchematic(nl, part_map, pad_map, skip)
     plan = {"blocks": [{"anchor": b["anchor"], "members": b["members"], "labelled_nets": b["external_nets"]}
                        for b in bs.plan["blocks"]], "rails": bs.plan["rails"], "unassigned": bs.plan["unassigned"]}
@@ -4894,25 +4921,69 @@ def _import_blocks(nl, part_map, skip, dry_run, pad_map, ground_symbol, power_sy
     if not gnd or not pwr:
         raise ValueError("blocks style needs ground_symbol and power_symbol ('DEVICE@LIBRARY'), "
                          "or FUSION_MCP_GROUND_SYMBOL / FUSION_MCP_POWER_SYMBOL")
-    session.activate("schematic")
-    sch = _snap(board=False).schematic()
-    clash = sorted(set(bs.parts) & set(sch.parts))
+    with session.bridge.lock.hold("block schematic import"):
+        return _draw_blocks(bs, plan, gnd, pwr, frame, preview_only)
+
+
+def _draw_blocks(bs, plan, gnd, pwr, frame, preview_only):
+    from . import data_dir, sch_blocks as SB
+    schematic_id = session.activate_target("schematic")["document_id"]
+
+    def snapshot():
+        return session.snapshot(board=False, editor="schematic", expected_document_id=schematic_id,
+                                target_document_id=schematic_id)
+
+    sch = snapshot().schematic()
+    clash = sorted({r.upper() for r in bs.parts} & {r.upper() for r in sch.parts})
     if clash:
         raise ValueError(f"already in the schematic: {clash[:20]}; the blocks style draws a fresh schematic "
                          "(delete them first, or use style='grid')")
     supplies = [SB.split(gnd), SB.split(pwr)]
     script, staged = bs.stage_script(set(sch.parts), supplies)
-    session.run_script(script, "schematic")
+    stage_error = None
     try:
-        libgeo = SB.library_geometry(D.read_xml(session.export("schematic")))
-    finally:
-        session.run_script(C.GRID + " EDIT .s1; " + " ".join(f"DELETE {C.q(r)};" for r in staged), "schematic")
+        session.run_script(script, "schematic", expected_document_id=schematic_id)
+    except WriteUncertain as ex:
+        # The script returned with a native diagnostic. Check which ADDs completed.
+        stage_error = ex
+    staged_snapshot = snapshot()
+    staged_root = D.read_xml(staged_snapshot.sch_xml)
+    staged_sch = D.parse_schematic_design(staged_root)
+    placed = {}
+    for sheet, elem in enumerate(staged_root.findall("./drawing/schematic/sheets/sheet"), 1):
+        for instance in elem.findall("./instances/instance"):
+            placed.setdefault(instance.get("part"), []).append((sheet, instance))
+    confirmed = []
+    for ref, (dev, lib, x, y) in staged.items():
+        part = staged_sch.parts.get(ref)
+        instances = placed.get(ref, [])
+        if not part or (part.deviceset + part.device, part.library) != (dev, lib) or len(instances) != 1:
+            continue
+        sheet, instance = instances[0]
+        if sheet == 1 and abs(float(instance.attrib["x"]) - x) < 0.001 and abs(float(instance.attrib["y"]) - y) < 0.001:
+            confirmed.append(ref)
+    if confirmed:
+        session.run_script(C.GRID + " EDIT .s1; " + " ".join(f"DELETE {C.q(r)};" for r in confirmed),
+                           "schematic", expected_document_id=schematic_id)
+        remaining = set(confirmed) & snapshot().schematic().parts.keys()
+        if remaining:
+            raise WriteUncertain(f"Staging cleanup incomplete on {schematic_id}: {sorted(remaining)}")
+    if stage_error:
+        raise stage_error
+    if len(confirmed) != len(staged):
+        raise WriteFailed(f"Staging could not confirm these additions on {schematic_id}: {sorted(staged.keys() - confirmed)}")
+    libgeo = SB.library_geometry(staged_root)
     missing = sorted({f"{d}@{l}" for d, l in bs.spec.values() if (d, l) not in libgeo})
     if missing:
         raise ValueError(f"could not read these devices back (check names): {missing}")
     geo = {r: libgeo[k] for r, k in bs.spec.items()}
     supply_geo = {"gnd": libgeo[SB.split(gnd)], "bar": libgeo[SB.split(pwr)]}
     sheets, checks, notes, where = bs.layout(geo, supply_geo)
+    first = 1 + max([int(m.group(1)) for p in sch.parts if (m := re.match(r"SUPPLY(\d+)$", p))] or [0])
+    supply_refs = [ref for ref in staged if ref not in bs.parts]
+    defaults = {spec: SB.supply_value(staged_sch, ref) for spec, ref in zip(supplies, supply_refs, strict=True)}
+    power = {"gnd": SB.split(gnd), "bar": SB.split(pwr), "rails": {}, "geo": supply_geo, "defaults": defaults}
+    place, names = bs.place_script(sheets, sch.sheets, frame, power, first, staged_parts=staged_sch.parts)
     os.makedirs(data_dir("previews"), exist_ok=True)
     preview = bs.preview(sheets, geo, supply_geo, data_dir("previews", "schematic-blocks.html"))
     bad = {sh: {k: v for k, v in c.items() if v and k in ("wrong", "missing", "shorts", "pin_on_wire", "wire_touch", "unlinked")}
@@ -4923,22 +4994,11 @@ def _import_blocks(nl, part_map, skip, dry_run, pad_map, ground_symbol, power_sy
               "overlaps": [o for c in checks.values() for o in c["overlaps"]][:20], "notes": notes, **plan}
     if preview_only or bad:
         return {"ok": not bad, "applied": False, **report}
-    sch = _snap(board=False).schematic()
-    first = 1 + max([int(m.group(1)) for p in sch.parts if (m := re.match(r"SUPPLY(\d+)$", p))] or [0])
-    power = {"gnd": SB.split(gnd), "bar": SB.split(pwr), "rails": {}, "geo": supply_geo}
-    place, names = bs.place_script(sheets, sch.sheets, frame, power, first)
     has_frame = frame and any(p.deviceset + p.device == SB.split(frame)[0] for p in sch.parts.values())
-    interrupted = []
-
     def run(cmd):
-        # a dialog the watchdog had to cancel stops an EAGLE script part-way: report it
-        res = session.bridge.call("run_script", {"script": cmd, "editor": "schematic"}, timeout=240,
-                                  forms=[dialogs.FORM_SUPPLY_VALUE],
-                                  # VALUE on one power symbol: change only this one, not every
-                                  # symbol with the old value
-                                  answers=[(r"change all supply components with value", "No")])
-        interrupted.extend(f"{d.get('title')}: {d.get('text')}"[:120] for d in res.get("dialogs") or []
-                           if not d.get("expected"))
+        session.run_script(cmd, "schematic", expected_document_id=schematic_id, timeout=240,
+                           forms=[dialogs.FORM_SUPPLY_VALUE],
+                           answers=[(r"change all supply components with value", "No")])
 
     for i, (sh, cmd) in enumerate(place):
         if i == 0 and sh == 1 and frame and not has_frame:
@@ -4946,13 +5006,18 @@ def _import_blocks(nl, part_map, skip, dry_run, pad_map, ground_symbol, power_sy
         run(cmd)
     for sh, cmd in bs.wire_scripts(sheets):
         run(cmd)
-    after_root = D.read_xml(_snap(board=False).sch_xml)
+    after_root = D.read_xml(snapshot().sch_xml)
     result = bs.verify(after_root, sheets)
     after = D.parse_schematic_design(after_root)
     placed_supplies = sum(1 for p in after.parts if p in names)
-    ok = result["ok"] and not interrupted and placed_supplies == len(names)
+    value_mismatches = {ref: {"expected": p["value"], "actual": after.parts[ref].value if ref in after.parts else None}
+                        for ref, p in bs.parts.items() if p["value"] and
+                        (ref not in after.parts or after.parts[ref].value != p["value"])}
+    supply_mismatches = SB.supply_mismatches(after, names)
+    ok = result["ok"] and not value_mismatches and not supply_mismatches
     return {"ok": ok, "applied": True, "check": result, "power_symbols": f"{placed_supplies}/{len(names)}",
-            "interrupted_by_dialogs": interrupted, **report}
+            "value_mismatches": value_mismatches, "supply_mismatches": supply_mismatches,
+            "interrupted_by_dialogs": [], **report}
 
 
 @tool(ADDITIVE)
@@ -4961,58 +5026,86 @@ def import_routing_from_kicad(pcb_path: str, nets: list[str] | None = None, vias
     """Copy a KiCad board's tracks, arcs and vias into this board (same frame as
     import_placement_from_kicad: origin at the board's bottom-left, y up), as one undo step.
     Run import_placement_from_kicad first so pads line up. nets limits it to those nets; vias=false
-    skips vias. Every segment is checked against the board read back from Fusion. Pours are not
+    skips vias. Only full-stack through vias are supported. Tracks, arcs and vias are checked
+    against the board read back from Fusion. Pours are not
     copied (use add_pour). Import BEFORE adding pours: with pours on the board Fusion refills them
     after every via, and 490 vias kept it busy for over 40 minutes (2705.1.15). dry_run=true only
     counts what would be drawn."""
     from fusion_offline import kicad_pcb as KP
-    from .sch_blocks import safe_net
     with open(pcb_path, encoding="utf-8") as f:
         r = KP.read_routing(f.read())
-    want = set(nets) if nets else None
+    names = KP.fusion_net_names(r["net_names"])
+    want = set(nets) if nets is not None else None
     keep = lambda n: n and (want is None or n in want)
-    segs = [(safe_net(n), *rest) for n, *rest in r["segments"] if keep(n)]
-    arcs = [(safe_net(n), *rest) for n, *rest in r["arcs"] if keep(n)]
-    vs = [(safe_net(n), *rest) for n, *rest in r["vias"] if keep(n)] if vias else []
-    snap = _snap(schematic=False, edit=True)
-    have = set(snap.board().signals)
-    unknown = sorted({x[0] for x in segs + arcs + vs} - have)
+    source_vias = [row for row in r["vias"] if keep(row[0])] if vias else []
+    unsupported = [(n, x, y, span, kind) for n, x, y, _, _, span, kind in source_vias
+                   if kind != "through" or len(span) != 2 or set(span) != {"F.Cu", "B.Cu"}]
+    if unsupported:
+        raise ValueError(f"KiCad routing supports only through vias from F.Cu to B.Cu: {unsupported[:4]}")
+    segs = [(names[n], *rest) for n, *rest in r["segments"] if keep(n)]
+    arcs = [(names[n], *rest) for n, *rest in r["arcs"] if keep(n)]
+    vs = [(names[n], x, y, drill, size) for n, x, y, drill, size, _, _ in source_vias]
+    targets = {x[0] for x in segs + arcs + vs}
+    snap = _snap(schematic=False, edit=True) if targets else None
+    board = snap.board() if snap else None
+    have = {}
+    for name in board.signals if board else ():
+        key = name.upper()
+        if key in have and key in targets:
+            raise ValueError(f"Ambiguous Fusion net name {key!r}")
+        have[key] = name
+    unknown = sorted(targets - have.keys())
     plan = {"segments": len(segs), "arcs": len(arcs), "vias": len(vs), "nets": len({x[0] for x in segs + arcs + vs}),
             "unknown_nets": unknown}
-    if dry_run or unknown:
+    if dry_run or unknown or not targets:
         if unknown and not dry_run:
             raise ValueError(f"nets not on this board: {unknown[:12]}")
         return {"ok": not unknown, "applied": False, **plan}
     layers = {lay: _write_layer(lay) for lay in {x[1] for x in segs + arcs}}
-    exported_layers = {lay: _read_layer(snap.board(), _native_layer(lay)) for lay in layers}
+    exported_layers = {lay: _read_layer(board, _native_layer(lay)) for lay in layers}
     cmds = ["GRID MM;", "SET WIRE_BEND 2;"]          # straight: arbitrary-angle segments stay as drawn
+    checks = []
     for net, lay, w, a, b in segs:
-        cmds.append(C.add_trace(net, layers[lay], w, [a, b]).replace("GRID MM; ", ""))
+        points = [a, b]
+        cmds.append(C.add_trace(have[net], layers[lay], w, points).replace("GRID MM; ", ""))
+        checks.append((have[net], exported_layers[lay], w, points))
     for net, lay, w, a, b, ang in arcs:
-        cmds.append(C.add_trace(net, layers[lay], w, [a, (b[0], b[1], ang)]).replace("GRID MM; ", ""))
+        points = [a, (*b, ang)]
+        cmds.append(C.add_trace(have[net], layers[lay], w, points).replace("GRID MM; ", ""))
+        checks.append((have[net], exported_layers[lay], w, points))
+    extent = _through_via_command_extent() if vs else None
+    expected_span = f"{board.copper_layers[0]}-{board.copper_layers[-1]}"
     for net, x, y, drill, size in vs:
-        cmds.append(C.add_via(net, x, y, drill, size))
+        cmds.append(C.add_via(have[net], x, y, drill, size, extent=extent))
     cmds.append("SET WIRE_BEND 1;")
-    n_vias = {n: len(sg.vias) for n, sg in snap.board().signals.items()}
 
     def verify(before, after):
+        b0 = before.board()
         b1 = after.board()
-        short = []
-        exp = {}
-        for net, *_ in vs:
-            exp[net] = exp.get(net, 0) + 1
-        for net, k in exp.items():
-            got = len(b1.signals[net].vias) - n_vias.get(net, 0)
-            if got < k:
-                short.append(f"{net}: {got}/{k} vias")
         miss = []
-        for net, lay, w, a, b in segs:
-            m, _ = _uncovered(after, net, exported_layers[lay], [a, b])
+        added = {}
+        for canonical, x, y, drill, size in vs:
+            net = have[canonical]
+            if net not in added:
+                signal = b1.signals.get(net)
+                added[net] = list(signal.vias) if signal else []
+                for previous in b0.signals[net].vias:
+                    if previous in added[net]:
+                        added[net].remove(previous)
+            match = next((v for v in added[net]
+                          if v.extent == expected_span and math.hypot(v.x - x, v.y - y) <= .001
+                          and math.isclose(v.drill, drill, abs_tol=.001)
+                          and math.isclose(v.diameter, size, abs_tol=.001)), None)
+            if match is None:
+                miss.append(f"{net} via at ({x}, {y})")
+            else:
+                added[net].remove(match)
+        for net, lay, w, points in checks:
+            m, _ = _uncovered(after, net, lay, points, width_mm=w)
             if m:
-                miss.append(f"{net} {lay} {a}->{b}")
-        ok = not short and not miss
-        return ok, (f"{len(segs)} segments, {len(arcs)} arcs, {len(vs)} vias drawn" if ok
-                    else f"not as drawn: {(short + miss)[:8]}")
+                miss.append(f"{net} layer {lay} near {m[0]}")
+        return not miss, (f"{len(segs)} segments, {len(arcs)} arcs, {len(vs)} vias drawn" if not miss
+                          else f"not as drawn: {miss[:8]}")
     after, detail = session.verified_write("board", " ".join(cmds), verify, schematic=False, timeout=900, **snap.write_options())
     return {"ok": True, "applied": True, "detail": detail, **plan, "routing": _routing_state(after)}
 
@@ -5254,9 +5347,9 @@ def insert_library_part(part_id: str, library_directory: str | None = None) -> d
     part = (Library(library_directory) if library_directory else library).get(part_id)
     from .library import validate_part_connections
     validate_part_connections(part.data)
-    session.activate("library")
+    library_id = session.activate_target("library")["document_id"]
     from fusion_offline import design as D0
-    existing = D0.read_xml(session.export("library"))
+    existing = D0.read_xml(session.export("library", expected_document_id=library_id))
     up0 = lambda v: (v or "").upper()
     if any(up0(e.get("name")) == up0(part.data["deviceset"]) for e in existing.iter("deviceset")):
         raise ValueError(f"{part.data['deviceset']} is already in this library; re-running the build "
@@ -5267,9 +5360,10 @@ def insert_library_part(part_id: str, library_directory: str | None = None) -> d
     if have is not None and not same_package(have, part.data["package"]):
         raise ValueError(f"package {part.data['package']['name']} is already in this library with different "
                          "pads; rename this part's package")
-    session.run_script(build_script(part, reuse_package=have is not None), "library")
+    session.run_script(build_script(part, reuse_package=have is not None), "library", expected_document_id=library_id)
     from fusion_offline import design as D
-    root = D.read_xml(session.export("library"))
+    root = D.read_xml(session.export("library", expected_document_id=library_id))
+    session.require_active(library_id)
     up = lambda v: (v or "").upper()
     ds = next((d for d in root.iter("deviceset") if up(d.get("name")) == up(part.data["deviceset"])), None)
     if ds is None:
@@ -5327,8 +5421,8 @@ def add_library_variant(part_id: str, deviceset: str, variant: str, pin_map: dic
     from .library import deviceset_info, variant_script
     part = (Library(library_directory) if library_directory else library).get(part_id)
     validate_pad_names(part.data["package"])
-    session.activate("library")
-    root = D.read_xml(session.export("library"))
+    library_id = session.activate_target("library")["document_id"]
+    root = D.read_xml(session.export("library", expected_document_id=library_id))
     info = deviceset_info(root, deviceset)
     if info is None:
         raise ValueError(f"no device set {deviceset!r} in the open library")
@@ -5339,8 +5433,9 @@ def add_library_variant(part_id: str, deviceset: str, variant: str, pin_map: dic
         raise ValueError(f"package {part.data['package']['name']} is already in this library with different "
                          "pads; rename this part's package")
     session.run_script(variant_script(part, deviceset, variant, connects, technologies,
-                                      reuse_package=have is not None), "library")
-    after = deviceset_info(D.read_xml(session.export("library")), deviceset)
+                                      reuse_package=have is not None), "library", expected_document_id=library_id)
+    after = deviceset_info(D.read_xml(session.export("library", expected_document_id=library_id)), deviceset)
+    session.require_active(library_id)
     got = next((v for v in after["variants"] if up(v["variant"]) == up(variant)), None)
     if got is None:
         raise WriteFailed(f"variant {variant!r} was not created in {deviceset}")

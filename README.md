@@ -48,7 +48,7 @@ fusion-electronics-mcp tools
 
 ### 1. Install the server
 
-Requires **Python 3.12+** and **Git**. Live editing and native import also require Autodesk Fusion desktop on Windows or macOS. Use server **0.4.0+** and bundled add-in **0.14.26+** for document-bound edits and new paired imports.
+Requires **Python 3.12+** and **Git**. Live editing and native import also require Autodesk Fusion desktop on Windows or macOS. Use server **0.4.0+** and bundled add-in **0.14.27+** for the current document-bound workflows.
 
 ```bash
 git clone https://github.com/CircuitSetup/fusion-electronics-mcp.git
