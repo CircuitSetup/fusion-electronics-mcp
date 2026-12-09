@@ -12,6 +12,8 @@
     "category": {"type": "string"},
     "prefix": {"type": "string"},
     "user_value": {"type": "boolean", "default": false},
+    "land_pattern_profile": {"type": "object", "required": ["id", "package_source"],
+      "properties": {"id": {"type": "string", "minLength": 1}, "package_source": {"type": "string", "minLength": 1}}},
     "package": {
       "type": "object",
       "required": ["name", "smds"],

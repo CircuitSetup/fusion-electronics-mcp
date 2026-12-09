@@ -158,6 +158,8 @@ For custom parts, use a verified KiCad footprint with `create_library_part`, the
 
 Custom definitions support grouped pins, multiple units, package variants, and datasheet references. Multi-unit parts use gate-qualified pins and explicit unit placement; automatic block layout does not support them. Include the full pinout, including NC/DNC and exposed pads. Use `check_datasheet_pins` and `check_project_requirements` to compare the design with reviewed evidence; missing, stale, or unreviewed evidence cannot pass.
 
+`check_datasheet_pins` and `check_design_requirements` also compare a placed footprint with a stored standard package profile or a reviewed exact-part drawing. They report mismatches and unverified dimensions. See the [datasheet workflow](docs/datasheet-workflow.md#check-the-placed-footprint).
+
 Keep project-specific definitions and evidence outside the public repository. Set `FUSION_MCP_LIBRARY` for the default catalog, or pass `library_directory` for a single call.
 
 Optional [Ground Plane Studio libraries](https://github.com/groundplane-studio/fusion-libraries) provide parts, JLCPCB attributes, frames, and power symbols. Upload their `.flbr` files to a Fusion project and enable them in Library Manager. Any compatible library can be used.

@@ -29,6 +29,13 @@ class DatasheetPartTest(unittest.TestCase):
         return S.create_library_part(str(self.fp), 'test-four', 'TEST4', 'U', 'TEST4',
                                      pin_names={'1': 'IN', '2': 'OUT', '3': 'VDD', '4': 'GND'}, **options)
 
+    def test_library_part_can_record_a_stored_land_pattern_binding(self):
+        profile = {'id': 'ti-dbv0005a', 'package_source': 'Synthetic exact-part package citation'}
+        self.create(mpn='SYNTHETIC-PART', land_pattern_profile=profile)
+        saved = L.Library(str(self.base / 'parts')).get('test-four').data
+        self.assertEqual(saved['land_pattern_profile'], profile)
+        self.assertEqual(saved['attributes']['MP'], 'SYNTHETIC-PART')
+
     def test_grouped_units_and_provenance_round_trip(self):
         result = self.create(pin_groups={'Signal': ['IN', 'OUT'], 'Power': ['VDD', 'GND']},
                              pin_units={'A': ['IN', 'OUT'], 'P': ['VDD', 'GND']},

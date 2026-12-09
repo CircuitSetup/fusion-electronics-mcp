@@ -12,7 +12,9 @@
     "devices": {"type": "object", "additionalProperties": {
       "type": "object", "required": ["mpn", "package"],
       "properties": {"mpn": {"type": "string", "minLength": 1}, "package": {"type": "string", "minLength": 1},
-        "pin_evidence_path": {"type": "string"}, "part_path": {"type": "string"}, "value": {"type": "string"}}
+        "pin_evidence_path": {"type": "string"}, "part_path": {"type": "string"}, "value": {"type": "string"},
+        "land_pattern_profile": {"type": "object", "required": ["id", "package_source"],
+          "properties": {"id": {"type": "string", "minLength": 1}, "package_source": {"type": "string", "minLength": 1}}}}
     }},
     "operating_conditions": {"type": "object", "description": "Explicit actual conditions in SI units; e.g. vin_v, temperature_c, bias_v, switching_hz, duty_cycle."},
     "components": {"type": "object", "description": "REF -> parameters -> metric -> worst-case min/max plus source/pages/conditions. Use SI units; include tolerance, bias, temperature and frequency where relevant."},
