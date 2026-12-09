@@ -32,11 +32,48 @@ def pour(points, *, layer=1, holes=()):
             f'{shape}</polygonshape></polygonfilldetails></polygonpour>')
 
 
+def outline_edges(plain, contour):
+    for (x1, y1), (x2, y2) in zip(contour, contour[1:] + contour[:1]):
+        ET.SubElement(plain, "wire", layer="20", width="0",
+                      x1=str(x1), y1=str(y1), x2=str(x2), y2=str(y2))
+
+
 @unittest.skipUnless(find_spec("scipy") and find_spec("shapely"), "requires the power extra")
 class PowerRailTests(unittest.TestCase):
     def solve(self, root, **kwargs):
         from fusion_offline.power_rails import check
         return check(root, ["J1", "1"], [{"pad": ["J2", "1"], "current_a": 1}], **kwargs)
+
+    def test_contact_weights_reproduce_position_inside_triangle(self):
+        from shapely.geometry import Polygon, box
+
+        from fusion_offline.power_rails import _mesh
+
+        sheet, _ = _mesh(Polygon([(0, 0), (1, 0), (0, 1)]), 2, 100)
+        ids, weights = sheet.port(box(0.1, 0.1, 0.2, 0.2))
+        self.assertGreaterEqual(weights.min(), 0)
+        self.assertAlmostEqual(weights.sum(), 1)
+        for coordinate in weights @ sheet.points[ids]:
+            self.assertAlmostEqual(coordinate, 0.15)
+
+    def test_identical_meshes_cannot_verify_limits(self):
+        root = board(pour([(0, 0), (10, 0), (10, 10), (0, 10)]))
+        root.find(".//smd").attrib.update(dx="0.2", dy="0.2")
+        for terminal, x in zip(root.findall(".//element"), ("2", "8")):
+            terminal.attrib.update(x=x, y="5")
+        result = self.solve(root, mesh_mm=100, max_drop_mv=0.5, max_density_a_mm2=100)
+        self.assertEqual(result["status"], "unverified", result)
+        self.assertIn("refine", result["reason"])
+
+    def test_refinement_must_reach_a_current_carrying_island(self):
+        root = board('<via x="0.995" y="0.5" drill="0.02" diameter="0.04" extent="1-16"/>'
+                     '<via x="1.055" y="0.5" drill="0.02" diameter="0.04" extent="1-16"/>'
+                     '<wire x1="0.995" y1="0.5" x2="1.055" y2="0.5" width="0.04" layer="16"/>')
+        root.find(".//element[@name='J2']").set("x", "1.55")
+        result = self.solve(root, via_plating_um=3, mesh_mm=0.25, max_drop_mv=20000,
+                            max_density_a_mm2=10000)
+        self.assertEqual(result["status"], "unverified", result)
+        self.assertIn("refine all current-carrying copper", result["reason"])
 
     def test_rectangular_pour_agrees_with_sheet_resistance(self):
         root = board(pour([(0, 0), (10, 0), (10, 1), (0, 1)]))
@@ -89,14 +126,28 @@ class PowerRailTests(unittest.TestCase):
     def test_board_cutout_interrupts_current_and_unknown_milling_stays_unverified(self):
         root = board(pour([(0, 0), (10, 0), (10, 1), (0, 1)]))
         plain = root.find(".//plain")
-        for contour in [[(-1, -1), (11, -1), (11, 2), (-1, 2)],
-                        [(4.9, -0.2), (5.1, -0.2), (5.1, 1.2), (4.9, 1.2)]]:
-            for (x1, y1), (x2, y2) in zip(contour, contour[1:] + contour[:1]):
-                ET.SubElement(plain, "wire", layer="20", width="0",
-                              x1=str(x1), y1=str(y1), x2=str(x2), y2=str(y2))
+        outline_edges(plain, [(-1, -1), (11, -1), (11, 2), (-1, 2)])
+        outline_edges(plain, [(4.9, -0.2), (5.1, -0.2), (5.1, 1.2), (4.9, 1.2)])
         self.assertIn("disconnected", self.solve(root)["reason"])
         ET.SubElement(plain, "wire", layer="46", width="0.5", x1="5", y1="-1", x2="5", y2="2")
         self.assertIn("Milling", self.solve(root)["reason"])
+
+    def test_machined_hole_cannot_carry_barrel_current(self):
+        copper = (pour([(0, 0), (6, 0), (6, 1), (0, 1)])
+                  + pour([(4, 0), (10, 0), (10, 1), (4, 1)], layer=16)
+                  + '<via x="5" y="0.5" extent="1-16" drill="0.3" diameter="0.9"/>')
+        for machining in ("cutout", "non-plated hole"):
+            with self.subTest(machining=machining):
+                root = board(copper, bottom=True)
+                plain = root.find(".//plain")
+                outline_edges(plain, [(-1, -1), (11, -1), (11, 2), (-1, 2)])
+                if machining == "cutout":
+                    outline_edges(plain, [(4.84, 0.34), (5.16, 0.34), (5.16, 0.66), (4.84, 0.66)])
+                else:
+                    ET.SubElement(plain, "hole", x="5", y="0.5", drill="0.4")
+                result = self.solve(root, via_plating_um=25, max_drop_mv=20, max_density_a_mm2=1000)
+                self.assertEqual(result["status"], "unverified", result)
+                self.assertIn("barrel", result["reason"])
 
     def test_offline_mcp_entry_point_adds_return_drop_for_simultaneous_loads(self):
         from fusion_mcp.server import check_power_rail

@@ -112,6 +112,7 @@ class CopperBoard:
                 depth += row.thickness_mm
         self.pads = {}
         self.drills = defaultdict(list)
+        machined_holes = []
         self.slots = []
         self.extra_copper = set()
         packages = footprints.packages(self.board)
@@ -154,12 +155,15 @@ class CopperBoard:
                                 extent = max(library_pad.diameter, 2 * (library_pad.slot_length + library_pad.drill))
                                 self.slots.append(((ref, node.attrib["name"]), _disk(x, y, extent)))
                                 continue
-                        self._drill(x, y, float(node.attrib["drill"]), self.layers)
+                        hole = self._drill(x, y, float(node.attrib["drill"]), self.layers)
+                        if node.tag == "hole":
+                            machined_holes.append(hole)
                 elif node.get("layer") in layer_ids:
                     self.extra_copper.add(ref)
         for node in self.board.findall("./plain/hole"):
-            self._drill(float(node.attrib["x"]), float(node.attrib["y"]),
-                        float(node.attrib["drill"]), self.layers)
+            machined_holes.append(self._drill(float(node.attrib["x"]), float(node.attrib["y"]),
+                                              float(node.attrib["drill"]), self.layers))
+        self.machined_holes = S.union_all(machined_holes)
         self.vias = {name: list(signal.physical_vias(self.layers)) for name, signal in self.design.signals.items()}
         for vias in self.vias.values():
             for v in vias:
@@ -170,6 +174,7 @@ class CopperBoard:
         hole = _disk(x, y, diameter)
         for layer in layers:
             self.drills[layer].append(hole)
+        return hole
 
     def net(self, name, plating_mm, step):
         signal = self.design.signals[name]
@@ -260,6 +265,10 @@ class CopperBoard:
         return shapes, ports, barrels
 
     def _barrel(self, copper, barrels, landings, x, y, drill, plating):
+        hole = _disk(x, y, drill)
+        if ((self.profile is not None and not self.profile.covers(hole))
+                or hole.intersects(self.machined_holes)):
+            raise UnverifiedGeometry(f"Plated barrel at {(x, y)} intersects a board edge, cutout or non-plated hole")
         if plating is None:
             raise UnverifiedGeometry("Specify via_plating_um for plated vias and through-hole pads")
         if plating * 2 >= drill:

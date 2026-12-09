@@ -53,6 +53,7 @@ class Sheet:
     area: np.ndarray
     gradient: np.ndarray
     tree: S.STRtree
+    part_sizes: list[int]
 
     def port(self, shape):
         """Area-weighted linear shape functions on the copper under the contact."""
@@ -74,7 +75,7 @@ class Sheet:
 
 def _mesh(shape, step, remaining):
     """Clip and triangulate each cell so slots and narrow necks retain their geometry."""
-    points, nodes, triangles = [], [], []
+    points, nodes, triangles, part_sizes = [], [], [], []
     count = 0
     for piece in _solution_parts(shape):
         x0, y0, x1, y1 = piece.bounds
@@ -108,6 +109,7 @@ def _mesh(shape, step, remaining):
         points.append(coords)
         nodes.append(inverse.reshape(-1, 3) + count)
         triangles.append(tri)
+        part_sizes.append(len(tri))
         count += len(coords)
     if not triangles:
         raise UnverifiedGeometry("A copper layer has no conducting area")
@@ -118,8 +120,17 @@ def _mesh(shape, step, remaining):
     twice_area = edges[:, 0, 0] * edges[:, 1, 1] - edges[:, 0, 1] * edges[:, 1, 0]
     if np.any(np.abs(twice_area) < 1e-16):
         raise UnverifiedGeometry("Degenerate copper mesh")
-    gradient = np.stack((-edges[:, :, 1], edges[:, :, 0]), axis=2) / twice_area[:, None, None]
-    return Sheet(points, nodes, triangles, np.abs(twice_area) / 2, gradient, S.STRtree(triangles)), remaining
+    gradient = np.stack((edges[:, :, 1], -edges[:, :, 0]), axis=2) / twice_area[:, None, None]
+    return Sheet(points, nodes, triangles, np.abs(twice_area) / 2, gradient, S.STRtree(triangles), part_sizes), remaining
+
+
+def _check_terminal_pitch(geometry, contacts, step):
+    _, pads, _ = geometry
+    for pad in contacts:
+        corners = S.get_coordinates(S.oriented_envelope(pads[pad][1]))
+        width = np.linalg.norm(np.diff(corners, axis=0), axis=1).min()
+        if step > width + 1e-8:
+            raise UnverifiedGeometry(f"Decrease mesh_mm to refine terminal {pad} (width {width:.4g} mm)")
 
 
 def _solve(board, name, geometry, source, loads, rho, step):
@@ -184,12 +195,14 @@ def _solve(board, name, geometry, source, loads, rho, step):
     if not np.all(np.isfinite(volts)) or np.max(np.abs((matrix @ volts - rhs)[active])) > sum(loads.values()) * 1e-5:
         raise UnverifiedGeometry(f"{name}: solver could not balance terminal current")
     volts[active] -= volts[src_ids] @ src_weights
-    layers = []
+    layers, refinement = [], []
     for layer, (sheet, offset) in sheets.items():
         ids = sheet.nodes + offset
         # Removing each triangle's common voltage improves the gradient for small elements.
         v = volts[ids] - volts[ids[:, :1]]
         density = np.linalg.norm(np.einsum("ti,tij->tj", v, sheet.gradient), axis=1) / rho
+        starts = np.cumsum([0, *sheet.part_sizes[:-1]])
+        refinement.extend(zip(sheet.part_sizes, np.maximum.reduceat(density, starts)))
         hottest = int(np.argmax(density))
         live_v = volts[ids[active[ids]]]
         layers.append({"layer": layer, "name": board.design.layers.get(layer, str(layer)),
@@ -212,7 +225,7 @@ def _solve(board, name, geometry, source, loads, rho, step):
     metrics = [p["peak_density"]["a_mm2"] for p in layers] + [b["density_a_mm2"] for b in segments]
     return {"net": name, "source": list(source), "current_a": sum(loads.values()),
             "layers": layers, "barrels": segments, "peak_density": peak,
-            "loss_w": float(rhs @ volts), "drops": drops}, metrics
+            "loss_w": float(rhs @ volts), "drops": drops}, metrics, refinement
 
 
 def check(root, source, loads, *, return_source=None, stack=None, mesh_mm=0.2,
@@ -263,14 +276,18 @@ def check(root, source, loads, *, return_source=None, stack=None, mesh_mm=0.2,
             if ground_net == net or any(board.owners[p] != {ground_net} for p in reverse):
                 raise ValueError("Return pads must share a distinct return net")
         geometry = board.net(net, plating, step / 2)
+        _check_terminal_pitch(geometry, [source, *forward], step)
         return_geometry = board.net(ground_net, plating, step / 2) if returns else None
+        if returns:
+            _check_terminal_pitch(return_geometry, [returns, *reverse], step)
         estimates = []
         for pitch in (step, step / 2):
-            rail, metrics = _solve(board, net, geometry, source, forward, rho, pitch)
+            rail, metrics, refinement = _solve(board, net, geometry, source, forward, rho, pitch)
             ret = None
             if returns:
-                ret, density = _solve(board, ground_net, return_geometry, returns, reverse, rho, pitch)
+                ret, density, return_refinement = _solve(board, ground_net, return_geometry, returns, reverse, rho, pitch)
                 metrics += density
+                refinement += return_refinement
             drops, return_drops = rail.pop("drops"), ret.pop("drops") if ret else {}
             rows = [{"pad": list(pad), "current_a": amps, "drop_mv": drops[pad], **(
                 {"return_pad": list(ground), "return_drop_mv": return_drops[ground],
@@ -278,20 +295,25 @@ def check(root, source, loads, *, return_source=None, stack=None, mesh_mm=0.2,
                 for pad, ground, amps in cases]
             measured_drops = [row.get("loop_drop_mv", row["drop_mv"]) for row in rows]
             peak = max([row["peak_density"] for row in (rail, ret) if row], key=lambda p: p["a_mm2"])
-            estimates.append((rail, ret, rows, peak, measured_drops, metrics))
+            estimates.append((rail, ret, rows, peak, measured_drops, metrics, refinement))
     except (UnverifiedGeometry, S.GEOSException) as ex:
         return {"status": "unverified", "ok": None, "reason": str(ex)}
 
-    _, _, _, coarse_peak, coarse_drops, coarse_metrics = estimates[0]
-    rail, ret, rows, peak, fine_drops, fine_metrics = estimates[1]
+    _, _, _, coarse_peak, coarse_drops, coarse_metrics, coarse_refinement = estimates[0]
+    rail, ret, rows, peak, fine_drops, fine_metrics, fine_refinement = estimates[1]
+    refined = all(fine_count > coarse_count or max(coarse_j, fine_j) <= 1e-6
+                  for (coarse_count, coarse_j), (fine_count, fine_j)
+                  in zip(coarse_refinement, fine_refinement, strict=True))
     pairs = zip(coarse_drops + coarse_metrics, fine_drops + fine_metrics, strict=True)
-    converged = all(math.isclose(a, b, rel_tol=MESH_TOLERANCE, abs_tol=1e-6) for a, b in pairs)
+    converged = refined and all(math.isclose(a, b, rel_tol=MESH_TOLERANCE, abs_tol=1e-6) for a, b in pairs)
     drops = [max(coarse_drops), max(fine_drops)]
     densities = [coarse_peak["a_mm2"], peak["a_mm2"]]
     decisions = [(min(values) > limit, max(values) <= limit) for limit, values in
                  ((max_drop, drops), (max_density, densities)) if limit is not None]
     status, ok, reason = "estimated", None, None
-    if not converged:
+    if not refined:
+        status, reason = "unverified", "Decrease mesh_mm to refine all current-carrying copper"
+    elif not converged:
         status, reason = "unverified", "Voltage drop or current density changed by more than the mesh tolerance"
     elif any(not fail and not passed for fail, passed in decisions):
         reason = "The two mesh estimates straddle an acceptance limit"
