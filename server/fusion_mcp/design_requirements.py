@@ -90,6 +90,8 @@ def report(session, root, loaded=None, phase='all', *, document=None, expected_d
                        'unverified' if any(f['status'] == 'unknown' for f in checks) else 'pass', observed=checks)
         if ref in pin_refs:
             result['findings'].append(row)
+        if ref not in profile_refs and 'land_pattern' not in ev:
+            continue
         footprint = pin_evidence.check_land_pattern(root, ref, path, ev, actual, identity=device)
         status = PE.report(footprint)['status']
         result['findings'].append({'id': 'land_pattern:' + ref, 'device': ref,

@@ -34,7 +34,7 @@ def _offset(node, anchor, axis):
     return _number(round(coord - origin, 9)) if coord is not None and origin is not None else None
 
 
-def _measurement(observed, expected, *, minimum=None):
+def _measurement(observed, expected, *, minimum=None, resolution=0):
     bounds = expected if isinstance(expected, list) else [expected, expected]
     if len(bounds) != 2 or any(_number(value) is None for value in bounds):
         return 'unknown', None
@@ -43,7 +43,8 @@ def _measurement(observed, expected, *, minimum=None):
         return 'unknown', None
     if observed is None:
         return 'unknown', expected
-    return ('pass' if low - EXPORT_EPSILON <= observed <= high + EXPORT_EPSILON else 'fail'), expected
+    tolerance = EXPORT_EPSILON + (0 if isinstance(expected, list) else resolution / 2)
+    return ('pass' if low - tolerance <= observed <= high + tolerance else 'fail'), expected
 
 
 def _package(board, element):
@@ -186,6 +187,8 @@ def compare(root, ref, evidence, actual_sha256, *, identity=None):
         pad_name, limits = wanted[name]
         pad = by_name[name]
         kind = limits.get('kind')
+        if kind == 'smd':
+            limits = {'layer': 1, **limits}
         add('kind', 'unknown' if kind not in ('pad', 'smd') else 'pass' if kind == pad.tag else 'fail',
             pad.tag, kind, pad_name)
         dimensions = measured[name] = _pad_dimensions(pad, anchor, turn)
@@ -198,7 +201,13 @@ def compare(root, ref, evidence, actual_sha256, *, identity=None):
                 status = 'unknown' if not expected else 'pass' if observed == expected else 'fail'
             else:
                 minimum = None if field in ('x_mm', 'y_mm') else 0
-                status, expected = _measurement(observed, expected, minimum=minimum)
+                resolution = 0
+                if field == 'corner_radius_mm' and observed is not None and _number(expected) is not None:
+                    # Fusion stores roundness in whole percent of the maximum radius.
+                    largest_radius = min(float(pad.attrib['dx']), float(pad.attrib['dy'])) / 2
+                    if expected <= largest_radius and dimensions['roundness_pct'].is_integer():
+                        resolution = largest_radius / 100
+                status, expected = _measurement(observed, expected, minimum=minimum, resolution=resolution)
             add(field, status, observed, expected, pad_name)
 
     if standard is not None and 'gap_mm' in pattern:

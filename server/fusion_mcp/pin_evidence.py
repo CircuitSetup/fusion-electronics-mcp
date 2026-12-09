@@ -54,6 +54,7 @@ def check(session,library,part_ids=None):
         before=snapshot(session,[]); sch=D.parse_schematic_design(D.read_xml(before['sch_xml'].encode()))
         board = D.read_xml(before['board_xml'].encode()) if before['board_xml'] else None
         out=[]; evidence={}; selected={}
+        footprints = []
         references = {}
         for pid in part_ids if part_ids is not None else library.parts:
             p=library.get(pid).data; selected[pid]=p
@@ -72,8 +73,8 @@ def check(session,library,part_ids=None):
                 if mpn and identity['mpn'] and mpn != identity['mpn']:
                     continue
                 references[pid].append(placed.name)
-                out += check_land_pattern(board, placed.name, path, e, actual, identity=identity)
+                footprints += check_land_pattern(board, placed.name, path, e, actual, identity=identity)
         out += E.compare_pin_evidence(sch, selected, evidence, references)
         after=snapshot(session,[])
         if before!=after: raise ValueError('Design changed during read-only evidence check')
-        return E.report(out)
+        return {**E.report(out), 'land_pattern': E.report(footprints)}

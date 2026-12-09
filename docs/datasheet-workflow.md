@@ -29,7 +29,7 @@ Example research source: [TI TPS62160 datasheet](https://www.ti.com/lit/ds/symli
 
 ## Check the placed footprint
 
-`check_datasheet_pins` reads a linked board from the active schematic. `check_design_requirements` reads the active PCB using its bound requirements. Both resolve the placed part's `MPN` or `MP` attribute and its package from the PCB export. Findings include the reference, pad and dimension, the observed and expected values, and the source page.
+`check_datasheet_pins` reads a linked board from the active schematic and reports footprint findings under `land_pattern`. Its top-level status describes the pin audit. `check_design_requirements` reads the active PCB and includes land-pattern findings for devices with a configured profile or drawing. Both resolve the placed part's `MPN` or `MP` attribute and its package from the PCB export. Findings include the reference, pad and dimension, the observed and expected values, and the source page.
 
 For a **stored package**, call `get_datasheet_workflow` to see `land_pattern_profiles`. The catalog includes reflow patterns for Vishay D/CRCW resistors and TDK commercial chip capacitors in 0402 through 1206, plus TI's DBV0005A and D0008A IC packages. Confirm the exact MPN, manufacturer package variant and assembly method from the manufacturer's ordering information. Set `land_pattern_profile` on the bound device or on the JSON library part. The same field can be passed to `create_library_part`. Supply the evidence that ties the exact MPN to that package as `package_source`. The dimensions are already stored with their drawing citations, so the check needs no local PDF for this path.
 
@@ -44,7 +44,7 @@ For a **stored package**, call `get_datasheet_workflow` to see `land_pattern_pro
 }
 ```
 
-For a **part-specific drawing**, add `land_pattern` to the exact part's pin-evidence JSON and have the revised record reviewed. This option takes precedence over a stored profile. Give all named copper pads, including exposed and mechanical pads. Express the top-view pad centers as offsets from `anchor_pad` in millimetres, with the drawing axes aligned to the package. Alternatively, provide `axis_pad` for a second pad on the drawing's positive X axis and the checker will account for quarter-turn rotation. Scalar dimensions are nominal comparisons. A two-item array gives inclusive minimum and maximum limits from the drawing. Use `kind: "pad"` for plated through-hole pads and provide `drill_mm`, `diameter_mm` and `shape` when specified. SMD dimensions are measured along the pattern axes.
+For a **part-specific drawing**, add `land_pattern` to the exact part's pin-evidence JSON and have the revised record reviewed. This option takes precedence over a stored profile. Give all named copper pads, including exposed and mechanical pads. Express the top-view pad centers as offsets from `anchor_pad` in millimetres, with the drawing axes aligned to the package. Alternatively, provide `axis_pad` for a second pad on the drawing's positive X axis and the checker will account for quarter-turn rotation. Scalar dimensions are nominal comparisons. Nominal SMD corner radii allow half a step of Fusion's whole-percent roundness resolution. A two-item array gives inclusive minimum and maximum limits from the drawing. Use `kind: "pad"` for plated through-hole pads and provide `drill_mm`, `diameter_mm` and `shape` when specified. SMD dimensions are measured along the pattern axes. An SMD defaults to package layer `1`. Set `layer` explicitly for a pad on the opposite package side.
 
 ```json
 {

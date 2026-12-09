@@ -49,6 +49,25 @@ class LandPatternTest(unittest.TestCase):
                                      'content_sha256': content_hash(self.evidence)}]
         self.path.write_text(json.dumps(self.evidence))
 
+    def schematic(self):
+        schematic = ET.parse(Path(__file__).parent / 'fixtures' / 'mini.sch').getroot()
+        deviceset = schematic.find(".//deviceset[@name='LDO']")
+        deviceset.set('name', 'BUCK')
+        device = deviceset.find('./devices/device')
+        device.set('package', 'QFN')
+        connects = device.find('connects')
+        connects.clear()
+        symbol = schematic.find(".//symbol[@name='REG']")
+        for pin in list(symbol):
+            symbol.remove(pin)
+        for pad, x in [('VIN', '0'), ('EP', '5')]:
+            ET.SubElement(symbol, 'pin', name=pad, x=x, y='0', direction='pas')
+            ET.SubElement(connects, 'connect', gate='G$1', pin=pad, pad=pad)
+        placed = schematic.find(".//parts/part[@name='U1']")
+        placed.set('deviceset', 'BUCK')
+        ET.SubElement(placed, 'attribute', name='MPN', value='TEST-BUCK')
+        return schematic
+
     def bound_findings(self):
         session = SimpleNamespace(snapshot=lambda **kwargs: Snapshot())
         result = design_requirements.report(session, self.board, (self.spec, self.sources, self.directory))
@@ -93,15 +112,28 @@ class LandPatternTest(unittest.TestCase):
         self.assertEqual(result['land_pattern.drill_mm', ('U1', 'EP')]['status'], 'unknown')
         self.assertEqual(result['land_pattern.pad', ('U1', 'EXTRA')]['status'], 'fail')
 
+    def test_custom_pattern_detects_smd_on_wrong_copper_side(self):
+        self.save_review()
+        self.board.find(".//element[@name='U1']").set('rot', 'MR0')
+        pad = self.board.find(".//package[@name='QFN']/smd[@name='EP']")
+        pad.set('layer', '16')
+        finding = self.bound_findings().get(('land_pattern.layer', ('U1', 'EP')), {})
+        self.assertEqual((finding.get('status'), finding.get('observed'), finding.get('expected')), ('fail', 16, 1))
+        pad.set('layer', '1')
+        self.assertEqual(self.bound_findings()['land_pattern.layer', ('U1', 'EP')]['status'], 'pass')
+
+    def test_bound_requirements_without_a_land_pattern_still_pass(self):
+        del self.evidence['land_pattern']
+        self.save_review()
+        session = SimpleNamespace(snapshot=lambda **kwargs: Snapshot(sch_xml=ET.tostring(self.schematic())))
+        result = design_requirements.report(session, self.board, (self.spec, self.sources, self.directory))
+        self.assertEqual(result['status'], 'pass')
+        self.assertNotIn('land_pattern:U1', {row['id'] for row in result['findings']})
+
     def test_pin_check_reports_footprint_from_linked_board(self):
         self.save_review()
-        with (Path(__file__).parent / 'fixtures' / 'mini.sch').open('rb') as fixture_file:
-            schematic = ET.parse(fixture_file).getroot()
-        schematic.find(".//deviceset[@name='LDO']").set('name', 'BUCK')
-        schematic.find(".//deviceset[@name='BUCK']/devices/device").set('package', 'QFN')
+        schematic = self.schematic()
         placed = schematic.find(".//parts/part[@name='U1']")
-        placed.set('deviceset', 'BUCK')
-        ET.SubElement(placed, 'attribute', name='MPN', value='TEST-BUCK')
         other = ET.SubElement(schematic.find('.//parts'), 'part', {**placed.attrib, 'name': 'U2'})
         ET.SubElement(other, 'attribute', name='MPN', value='OTHER-BUCK')
         board_part = self.board.find(".//element[@name='U1']")
@@ -112,7 +144,10 @@ class LandPatternTest(unittest.TestCase):
                                   snapshot=lambda: Snapshot(sch_xml=ET.tostring(schematic), board_xml=ET.tostring(self.board)))
         library = SimpleNamespace(directory=self.directory / 'parts', parts=['buck'],
                                   get=lambda _: SimpleNamespace(data=self.part()))
-        findings = pin_evidence.check(session, library)['findings']
+        result = pin_evidence.check(session, library)
+        self.assertEqual(result['status'], 'pass')
+        self.assertEqual(result['land_pattern']['status'], 'incomplete')
+        findings = result['findings'] + result['land_pattern']['findings']
         self.assertTrue(any(f['rule_id'] == 'land_pattern.width_mm' and f['refs'] == ['U1', 'EP']
                             and f['status'] == 'pass' for f in findings))
         self.assertFalse(any(f['refs'] and f['refs'][0] == 'U2' for f in findings))
@@ -127,14 +162,32 @@ class LandPatternTest(unittest.TestCase):
         package.clear()
         package.set('name', 'SOT23-5')
         for name, x, y in [('1', 0, 0), ('2', 0.95, 0), ('3', 1.90, 0), ('4', 1.90, 2.6), ('5', 0, 2.6)]:
-            ET.SubElement(package, 'smd', name=name, x=str(x), y=str(y), dx='0.6', dy='1.1', layer='1')
+            ET.SubElement(package, 'smd', name=name, x=str(x), y=str(y), dx='0.6', dy='1.1', layer='1', roundness='17')
         self.pdf.unlink()
         result = self.bound_findings()
         self.assertEqual(result['land_pattern.width_mm', ('U1', '4')]['status'], 'pass')
         self.assertEqual(result['land_pattern.x_mm', ('U1', '5')]['observed'], 2.6)
         self.assertEqual(result['land_pattern.y_mm', ('U1', '3')]['status'], 'pass')
+        radius = result['land_pattern.corner_radius_mm', ('U1', '4')]
+        self.assertEqual((radius['status'], radius['observed'], radius['expected']), ('pass', 0.051, 0.05))
+        package.find("smd[@name='4']").set('roundness', '16')
+        self.assertEqual(self.bound_findings()['land_pattern.corner_radius_mm', ('U1', '4')]['status'], 'fail')
         package.find("smd[@name='5']").set('y', '2.8')
         self.assertEqual(self.bound_findings()['land_pattern.x_mm', ('U1', '5')]['status'], 'fail')
+
+    def test_explicit_corner_radius_limits_are_not_widened(self):
+        self.evidence['land_pattern']['pads']['VIN']['corner_radius_mm'] = [0.0495, 0.0505]
+        self.save_review()
+        self.board.find(".//package[@name='QFN']/smd[@name='VIN']").set('roundness', '17')
+        radius = self.bound_findings()['land_pattern.corner_radius_mm', ('U1', 'VIN')]
+        self.assertEqual((radius['status'], radius['observed']), ('fail', 0.051))
+
+    def test_nominal_corner_radius_above_the_geometric_limit_fails(self):
+        self.evidence['land_pattern']['pads']['VIN']['corner_radius_mm'] = 0.301
+        self.save_review()
+        self.board.find(".//package[@name='QFN']/smd[@name='VIN']").set('roundness', '100')
+        radius = self.bound_findings()['land_pattern.corner_radius_mm', ('U1', 'VIN')]
+        self.assertEqual((radius['status'], radius['observed']), ('fail', 0.3))
 
     def test_stored_passive_profile_checks_actual_gap_independently_of_pitch(self):
         self.spec['devices']['U1'] = {'mpn': 'C1608X7R1H104K080AA', 'package': 'CAP_0603',
