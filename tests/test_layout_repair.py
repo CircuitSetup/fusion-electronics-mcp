@@ -20,7 +20,7 @@ class LayoutRepairTest(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.folder = Path(temp.name)
+        self.folder = Path(temp.name).resolve()
         spec = minimal_design()
         for part in spec["parts"]:
             part["board"]["off_grid"] = True
