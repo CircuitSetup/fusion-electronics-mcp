@@ -17,7 +17,7 @@ import math
 import re
 import os
 import time
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -1197,6 +1197,63 @@ def check_current(nets: list[str] | None = None, via_current_a: float = 0.8) -> 
     return {"design": dname, "ok": ok, "status": {True: "pass", False: "fail", None: "unverified"}[ok],
             "not_routed": [r["net"] for r in res if r.get("unrouted") and r["ok"] is None],
             "nets": res, **legacy}
+
+
+class PowerRailLoad(TypedDict):
+    pad: list[str]
+    current_a: float
+    return_pad: NotRequired[list[str]]
+
+
+@tool(READ)
+def check_power_rail(source: list[str], loads: list[PowerRailLoad], return_source: list[str] | None = None,
+                     max_drop_mv: float | None = None, max_density_a_mm2: float | None = None,
+                     via_plating_um: float | None = None, temperature_c: float = 20,
+                     mesh_mm: float = 0.2, board_path: str | None = None,
+                     stackup_file: str | None = None) -> dict:
+    """Model DC drop and current density across a power net's traces, pads, filled pours and
+    plated barrels using simultaneous load currents. Terminals are [reference, pad] pairs.
+    Each load gives pad and current_a. For loop drop, give return_source and each load's
+    return_pad. Takes a saved native Fusion PCB (or EAGLE XML with explicit routed copper),
+    or reads the saved open board when board_path is omitted. Plated barrels require
+    via_plating_um and a physical stackup. Missing fill and mesh disagreement are unverified.
+    With both limits supplied, compares the worst load drop and copper density at two
+    resolutions. Requires the power install extra. Never changes the design."""
+    try:
+        from fusion_offline import power_rails
+    except ImportError as ex:
+        if ex.name in ("scipy", "shapely"):
+            raise ValueError("Install fusion-electronics-mcp[power] in the server environment") from None
+        raise
+    from fusion_offline.stackup import parse_stackup
+
+    stack = None
+    if stackup_file:
+        with open(stackup_file, "rb") as stream:
+            stack = parse_stackup(stream.read(), source=stackup_file)
+        if stack is None:
+            raise ValueError("stackup_file does not contain a physical layer stackup")
+    if board_path:
+        root = D.read_xml(board_path)
+        evidence = {"board_path": board_path}
+    else:
+        active, board = session.edit_target("board")
+        if not board.get("saved") or board.get("modified"):
+            return {"status": "unverified", "ok": None,
+                    "reason": "Use a saved board with current fill or supply board_path"}
+        guard = _routing_read_options(active, board)
+        working = session.bridge.call("design_rules", guard, timeout=60)
+        root = D.read_xml(working["path"])
+        _, current = session.edit_target("board", active["document_id"])
+        if any(current.get(k) != board.get(k) for k in ("document_id", "version", "modified", "saved")):
+            return {"status": "unverified", "ok": None, "reason": "The board changed while reading copper"}
+        evidence = {"design": board["name"], "version": board.get("version"),
+                    "working_copy_modified": working["modified"]}
+    return {**evidence, **power_rails.check(
+        root, source, loads, return_source=return_source, stack=stack, mesh_mm=mesh_mm,
+        via_plating_um=via_plating_um, temperature_c=temperature_c,
+        max_drop_mv=max_drop_mv, max_density_a_mm2=max_density_a_mm2,
+    )}
 
 
 
