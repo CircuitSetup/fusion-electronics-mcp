@@ -33,6 +33,7 @@ Build complete PCB candidates with an AI coding assistant using the **offline EA
 - **Placement and routing:** Arrange support components around ICs, align inline parts, and move components in batches. Route individual nets, differential pairs, parallel buses, and remaining connections; add copper pours, ground vias, and stitching.
 - **Keepouts:** Route around supported package and board restrictions, define explicitly authorized header connection corridors, and preflight library keepout changes. Corridors affect offline planning only and do not waive native DRC.
 - **Design checks:** Inspect parts, nets, placement, ERC/DRC findings, annular rings, solder mask, and pour clearances. Check differential-pair lengths, estimate impedance and trace widths, and compare designs with reviewed datasheet evidence and project requirements.
+- **Power integrity:** Estimate DC voltage drop and locate current-density peaks across traces, pads, filled planes, and plated barrels. [Check a power rail](#check-a-power-rail)
 - **Parts and libraries:** Search Fusion libraries and the local component catalog. Create symbols and device mappings from KiCad footprints, add package variants and STEP models, and update parts and models in existing designs.
 - **Design reuse:** Import schematic connectivity, placement, and routing from KiCad boards. Reuse reviewed circuit blocks with explicit ports and separate internal nets.
 - **Manufacturing preparation:** Use bundled JLCPCB rules and two-, four-, and six-layer stackups. Export BOM/CPL files, check assembly orientation, and compare exported Gerbers with the design.
@@ -143,6 +144,29 @@ Example requests:
 - “Check the USB and Ethernet differential-pair lengths and impedance.”
 - “Route USB_DP/USB_DN as a 90-ohm pair, matched to 0.1 mm.”
 - “Export the JLCPCB BOM and CPL, then check the Gerber ZIP.”
+
+### Check a power rail
+
+Install the solver with `python -m pip install ".[power]"` in the MCP server environment. Call `check_power_rail` with the source and load pads and their simultaneous DC currents. For example:
+
+```json
+{
+  "source": ["J1", "1"],
+  "return_source": ["J1", "2"],
+  "loads": [
+    {"pad": ["U1", "3"], "return_pad": ["U1", "4"], "current_a": 0.8},
+    {"pad": ["J2", "1"], "return_pad": ["J2", "2"], "current_a": 0.4}
+  ],
+  "via_plating_um": 25,
+  "temperature_c": 60,
+  "max_drop_mv": 50,
+  "max_density_a_mm2": 70
+}
+```
+
+Use the project's load case, copper temperature, fabrication plating and acceptance limits. The tool reads the saved open Fusion board or an explicit `board_path`. Save current native fill to include pours. For plated transitions use the board's physical stackup or pass its matching `stackup_file`. Through-hole terminal current is applied on the side where the part is placed.
+
+The result reports each load's supply and optional loop drop, per-layer density peaks, barrel current and peak locations in board coordinates. It compares two mesh pitches and returns `unverified` when the geometry is incomplete, the meshes disagree, or their estimates straddle a limit. Omitting the return pads gives supply-only drop. The calculation assumes uniform copper temperature and distributed pad contacts. Thermal rise, switching transients, connector contact resistance and sub-mesh current crowding require separate evidence.
 
 ### Import a local EAGLE schematic and board
 
