@@ -3725,7 +3725,17 @@ def rip_up(nets: list[str] | None = None, all_nets: bool = False) -> dict:
         raise ValueError(f"Unknown board nets: {', '.join(sorted(missing))}")
     if stitched := sorted(n for n in selected if available[n].native_stitches):
         raise ValueError(f"Remove the editable Via Stitching features on {', '.join(stitched)} before rip-up")
-    cmd = "RIPUP;" if all_nets else "RIPUP " + " ".join(C.q(n) for n in dict.fromkeys(nets)) + ";"
+    # Fusion 2707.1.23 ignores RIPUP 'NET' but honors the EAGLE exclusion form.
+    keep = [name for name, signal in available.items() if name not in selected
+            and (signal.vias or signal.polygons or signal.native_stitches
+                 or any(w.layer != 19 for w in signal.wires))]
+    cmd = "RIPUP;"
+    if keep:
+        try:
+            cmd = "RIPUP ! " + " ".join(C.q(name) for name in keep) + ";"
+        except C.InvalidInput:
+            # Older Fusion versions accept the named form if an exclusion cannot be quoted.
+            cmd = "RIPUP " + " ".join(C.q(name) for name in dict.fromkeys(nets)) + ";"
 
     def verify(before, after):
         expected, actual = _authored_board(before), _authored_board(after)
@@ -3739,7 +3749,7 @@ def rip_up(nets: list[str] | None = None, all_nets: bool = False) -> dict:
         return True, "ripped up"
 
     after, detail = session.verified_write("board", cmd, verify, schematic=False,
-                                           answers=[(RIPUP_PROMPT, "Yes")] if all_nets else None,
+                                           answers=[(RIPUP_PROMPT, "Yes")] if cmd == "RIPUP;" else None,
                                            forms=[FORM_UNROUTE_DONE], **snap.write_options())
     return {"ok": True, "detail": detail}
 
@@ -4741,56 +4751,92 @@ def autoroute(nets: list[str] | None = None, engine: str = "fusion", timeout_s: 
             if result.get("raw") != "" or result.get("dialogs") or result.get("messages"):
                 raise WriteFailed(f"Fusion did not confirm the autorouter settings command: {result}")
 
+        import shutil
+        import tempfile
+
+        def read_settings(path):
+            settings(f"AUTO SAVE {C.q(path)};")
+            if not os.path.isfile(path) or not os.path.getsize(path):
+                raise WriteFailed("Fusion did not export the autorouter settings")
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                return handle.read()
+
+        def original_settings_active():
+            with tempfile.TemporaryDirectory(prefix="fusion-mcp-auto-") as folder:
+                check = os.path.join(folder, "check.ctl").replace("\\", "/")
+                return read_settings(check) == original_settings
+
+        def reverse_no_op_swap(before):
+            # A no-op AUTO can leave a history step in addition to AUTO LOAD.
+            for _ in range(2):
+                session.undo("board", expected_document_id=board_id)
+                if not snapshot().same_as(before):
+                    settings("REDO;")
+                    if not snapshot().same_as(before):
+                        raise WriteFailed("Could not restore the board after checking the autorouter history")
+                    return False
+                if original_settings_active():
+                    return True
+            return False
+
+        def restore_settings(*, rewind=False):
+            nonlocal keep_backup
+            try:
+                if not rewind or not reverse_no_op_swap(before):
+                    settings(f"AUTO LOAD {C.q(saved)};")
+            except (BridgeOpError, BridgeUnavailable, WriteFailed, OSError) as ex:
+                raise WriteUncertain(f"Could not confirm settings restore on board {board_id}. "
+                                     f"Original settings retained at {saved}: {ex}") from ex
+            keep_backup = False
+
         before = snapshot()
         cmd = "AUTO " + " ".join(C.q(n) for n in nets) + ";" if nets else "AUTO;"
-        import tempfile
         tmp = tempfile.mkdtemp(prefix="fusion-mcp-auto-")
         saved = os.path.join(tmp, "design.ctl").replace("\\", "/")
-        restore = False
-        unknown = False
+        swapped = keep_backup = False
         try:
             if not top_router:
-                settings(f"AUTO SAVE {C.q(saved)};")
-                if not os.path.isfile(saved) or not os.path.getsize(saved):
-                    raise WriteFailed("Fusion did not export the original autorouter settings")
-                with open(saved, encoding="utf-8", errors="replace") as f:
-                    text = f.read()
-                job = os.path.join(tmp, "job.ctl").replace("\\", "/")
-                with open(job, "w", encoding="utf-8") as f:
-                    f.write(AR.ctl_without_top_router(text))
-                restore = True
-                settings(f"AUTO LOAD {C.q(job)};")
-            run = AR.run(session.bridge, cmd, timeout_s,
-                         expected_document_id=board_id,
-                         answers=[(AR.PLANE_LAYERS_PROMPT, "Yes")] if route_past_planes else None)
-        except AR.AutorouteStateUnknown as ex:
-            unknown = True
-            return {"ok": False, "status": "state_unknown", "message": str(ex),
-                    "settings_backup": saved if restore else None,
-                    "next": "Inspect Fusion and wait for the job to stop before any further writes."}
-        finally:
-            if restore and not unknown:
-                try:
-                    settings(f"AUTO LOAD {C.q(saved)};")
-                except (BridgeOpError, BridgeUnavailable, WriteFailed) as ex:
-                    raise WriteFailed(f"Could not confirm settings restore on board {board_id}. "
-                                      f"Original settings retained at {saved}: {ex}") from ex
-            import shutil
-            if not (unknown and restore):
-                shutil.rmtree(tmp, ignore_errors=True)
-        m0 = _routing_state(before)
-        after = snapshot()
-        m1 = _routing_state(after)
-        for _ in range(10):                     # Fusion may still be applying the chosen variant
-            if m1 != m0 or run["applied"] is None:
-                break
-            time.sleep(3)
+                original_settings = read_settings(saved)
+                job_settings = AR.ctl_without_top_router(original_settings)
+                if job_settings != original_settings:
+                    job = os.path.join(tmp, "job.ctl").replace("\\", "/")
+                    with open(job, "w", encoding="utf-8") as handle:
+                        handle.write(job_settings)
+                    swapped = keep_backup = True
+                    settings(f"AUTO LOAD {C.q(job)};")
+            try:
+                run = AR.run(session.bridge, cmd, timeout_s, expected_document_id=board_id,
+                             answers=[(AR.PLANE_LAYERS_PROMPT, "Yes")] if route_past_planes else None)
+            except AR.AutorouteStateUnknown as ex:
+                return {"ok": False, "status": "state_unknown", "message": str(ex),
+                        "settings_backup": saved if swapped else None,
+                        "next": "Inspect Fusion and wait for the job to stop before any further writes."}
+            except Exception:
+                if swapped:
+                    restore_settings()
+                raise
+
+            m0 = _routing_state(before)
             after = snapshot()
             m1 = _routing_state(after)
-        if m1 == m0:
-            raise WriteFailed("the autorouter ran but the board did not change"
-                              + (" (timed out)" if run["timed_out"] else "")
-                              + (f"; variants seen: {[r['label'] for r in run['variants']]}" if run["variants"] else ""))
+            for _ in range(10 if run["applied"] is not None else 3):
+                if m1 != m0:
+                    break
+                time.sleep(3 if run["applied"] is not None else 2)
+                after = snapshot()
+                m1 = _routing_state(after)
+            if swapped:
+                restore_settings(rewind=m1 == m0 and after.same_as(before))
+            if m1 == m0:
+                variants = [r["label"] for r in run["variants"]]
+                detail = f"; variants seen: {variants}" if variants else ""
+                raise WriteFailed("the autorouter ran but the board did not change" + detail)
+            # Each AUTO LOAD is an undo step that does not appear in the exported board.
+            session.record_write("board", before, after, 6 if swapped else 1,
+                                 settled=original_settings_active if swapped else None)
+        finally:
+            if not keep_backup:
+                shutil.rmtree(tmp, ignore_errors=True)
         if run["applied"] is None:
             run["applied"] = {"note": "Fusion finished and applied the job itself",
                               "best_seen": AR.best(run["variants"]) if run["variants"] else None}
@@ -5249,9 +5295,9 @@ def import_placement_from_kicad(pcb_path: str, dry_run: bool = False, skip: list
 
 @tool(CHANGE.model_copy(update={"idempotent_hint": False}))
 def undo(editor: str = "board") -> dict:
-    """Undo the last change in the board or schematic editor."""
-    session.undo(editor)
-    return {"ok": True}
+    """Undo the last change in the board or schematic editor: the whole of the last tool call,
+    even on Fusion builds that make each command in it its own undo step."""
+    return {"ok": True, **session.undo_call(editor)}
 
 
 @tool(CHANGE)
