@@ -56,6 +56,34 @@ class Snapshot:
     def schematic(self) -> D.SchematicDesign:
         return D.parse_schematic_design(D.read_xml(self.sch_xml))
 
+    def same_as(self, other: Snapshot) -> bool:
+        return self.board_xml == other.board_xml and self.sch_xml == other.sch_xml
+
+
+@dataclass
+class _Written:
+    """A write that took several undo steps (no undo grouping in this Fusion build)."""
+    editor: str
+    before: Snapshot
+    after: Snapshot
+    board: bool
+    schematic: bool
+    max_undos: int
+    # state the exports do not show (autoroute's settings, whose AUTO LOAD is an undo step that
+    # changes nothing in them): undo_call stops only once the design matches AND this says so
+    settled: Callable[[], bool] | None = None
+
+
+_NOT_UNDO_STEPS = {"GRID", "SET", "DISPLAY"}
+
+
+def undo_steps(commands: str) -> int:
+    """Upper bound on the undo steps an ungrouped write takes: one per command that edits.
+    Verified on Fusion 2707.1.23: GRID changes are not undo steps, each VIA in a call is."""
+    n = sum(1 for c in commands.split(";")
+            if c.strip() and c.split(None, 1)[0].upper() not in _NOT_UNDO_STEPS)
+    return max(1, n)
+
 
 class Session:
     def __init__(self, bridge: Bridge | None = None):
@@ -63,6 +91,7 @@ class Session:
         self._drc_cache: tuple[tuple[str, int], list] | None = None
         self.last_drc: dict | None = None
         self.last_requirements: dict | None = None
+        self._writes: list[_Written | None] = []
 
     # -- primitives ----------------------------------------------------------
     def context(self, target_editor: str | None = None) -> dict:
@@ -219,12 +248,65 @@ class Session:
                                   answers=answers, forms=forms)
         self.require_active(expected_document_id)
         if (not isinstance(result, dict) or result.get("editor") != editor or result.get("raw") != ""
+                or (result.get("batch") or {}).get("success") is False
                 or result.get("messages") or any(not d.get("expected") for d in result.get("dialogs", ()))):
             raise WriteUncertain(f"Fusion did not confirm the script on {editor} {expected_document_id}: {result}")
         return result
 
     def undo(self, editor: str, *, expected_document_id: str | None = None) -> None:
+        """Send one native UNDO step."""
         self.run("UNDO;", editor, expected_document_id=expected_document_id)
+
+    def _rollback(self, editor: str, document_id: str, before: Snapshot, board: bool, schematic: bool,
+                  max_undos: int, settled: Callable[[], bool] | None = None) -> tuple[bool, int]:
+        """Stop at the recorded state or the maximum number of steps for this write."""
+        for step in range(1, max_undos + 1):
+            self.undo(editor, expected_document_id=document_id)
+            restored = self.snapshot(board, schematic, expected_document_id=document_id,
+                                     editor=editor, target_document_id=document_id)
+            if restored.same_as(before) and (settled is None or settled()):
+                return True, step
+        return False, max_undos
+
+    def undo_call(self, editor: str) -> dict:
+        """Revert a recorded multi-step write only when its document and exports still match."""
+        lock = getattr(self.bridge, "lock", None)
+        with lock.hold("undo") if lock else contextlib.nullcontext():
+            document_id = self.activate_target(editor)["document_id"]
+            record = self._writes.pop() if self._writes else None
+            self._drc_cache = None
+            if record is None:
+                self.undo(editor, expected_document_id=document_id)
+                return {"undo_steps": 1}
+            try:
+                if record.editor == editor and record.after.document_id == document_id:
+                    now = self.snapshot(record.board, record.schematic, expected_document_id=document_id,
+                                        editor=editor, target_document_id=document_id)
+                    if now.same_as(record.after) and (record.settled is None or record.settled()):
+                        clean, steps = self._rollback(editor, document_id, record.before, record.board,
+                                                      record.schematic, record.max_undos, record.settled)
+                        if not clean:
+                            raise WriteUncertain(f"Undo could not restore the recorded state of {document_id}")
+                        return {"undo_steps": steps}
+                self.undo(editor, expected_document_id=document_id)
+            except (BridgeOpError, BridgeUnavailable, OSError, WriteFailed) as ex:
+                self._writes.clear()
+                raise WriteUncertain(f"Could not verify undo on {document_id}: {ex}") from None
+            self._writes.clear()
+            return {"undo_steps": 1, "note": "The last recorded write did not match the current design"}
+
+    def record_write(self, editor: str, before: Snapshot, after: Snapshot, max_undos: int,
+                     settled: Callable[[], bool] | None = None,
+                     board: bool = True, schematic: bool = False) -> None:
+        """Note a write made outside verified_write that may have taken up to `max_undos` undo
+        steps, some invisible in the exports; settled() tells when those are reverted too (see
+        _Written.settled). undo_call then reverts it as a whole."""
+        if max_undos <= 0:
+            return
+        self._writes.append(None if max_undos == 1 and settled is None else
+                            _Written(editor, before, after, board, schematic, max_undos, settled))
+        del self._writes[:-10]
+        self._drc_cache = None
 
     # -- verified write ------------------------------------------------------
     def verified_write(self, editor: str, commands: str,
@@ -330,6 +412,11 @@ class Session:
                 raise WriteUncertain(f"Could not verify requirements: {ex}. {uncertain}.") from None
             except (ValueError, OSError, KeyError) as ex:
                 ok, detail = False, 'Datasheet requirements could not be verified: ' + str(ex)
+        batch = res.get("batch") or {}
+        if batch.get("success") is False:
+            failed = batch.get("failed") or {}
+            why = "; ".join(failed.get("messages") or []) or "no reason given"
+            ok, detail = False, f"Fusion rejected {failed.get('command', 'a command')!r} ({why}); {detail}"
         unexpected = [d for d in shown if not d.get("expected")]
         note = ("; Fusion showed " + "; ".join(describe(d) for d in shown)) if shown else ""
         if messages:
@@ -352,28 +439,28 @@ class Session:
                 drc_note = f"; DRC not run after the write ({ex})"
             except Exception as ex:
                 drc_note = f"; DRC not run after the write ({ex})"
+        # an add-in older than this flag always grouped; without grouping each command is a step
+        max_undos = 1 if res.get("grouped", True) else undo_steps(commands)
         if ok and not unexpected:
             try:
                 self.require_active(target_id)
             except (BridgeOpError, BridgeUnavailable) as ex:
                 raise WriteUncertain(f"{ex}. {uncertain}.") from None
+            if not after.same_as(before):
+                self.record_write(editor, before, after, max_undos, board=board, schematic=schematic)
             if after_drc is not None and after.board_xml is not None:
                 self._drc_cache = ((target_id, hash(after.board_xml)), after_drc)
             elif after.board_xml != before.board_xml:
                 self._drc_cache = None
             return after, detail + drc_note + note
-        changed = after.board_xml != before.board_xml or after.sch_xml != before.sch_xml
-        if changed:
+        if not after.same_as(before):
             try:
-                self.undo(editor, expected_document_id=target_id)
-                restored = self.snapshot(board, schematic, expected_document_id=target_id,
-                                         editor=editor, target_document_id=target_id)
+                clean, _ = self._rollback(editor, target_id, before, board, schematic, max_undos)
             except BridgeOpError as ex:
                 detail = "Active document changed before rollback" if ex.code == "wrong_document" else str(ex)
                 raise WriteUncertain(f"{detail}. {uncertain}.") from None
             except (BridgeUnavailable, OSError) as ex:
                 raise WriteUncertain(f"Could not verify rollback: {ex}. {uncertain}.") from None
-            clean = restored.board_xml == before.board_xml and restored.sch_xml == before.sch_xml
             if not clean:
                 self._drc_cache = None
                 raise WriteUncertain(f"The design differs after rollback. {uncertain}.")

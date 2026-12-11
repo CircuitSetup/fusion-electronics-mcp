@@ -37,7 +37,7 @@ import uuid
 import adsk.core  # type: ignore
 import adsk.electron  # type: ignore
 
-ADDIN_VERSION = "0.14.27"
+ADDIN_VERSION = "0.15.0"
 PROTOCOL = 1
 EVENT_ID = "fusion_electronics_mcp_bridge"
 DEFAULT_TIMEOUT = 60.0
@@ -506,6 +506,11 @@ def _grouped(editor_kind, fn):
     prod = _active_product(editor_kind) if editor_kind in ("board", "schematic", "library") else None
     if prod is None:
         return fn()
+    if not hasattr(prod, "beginDesignChange"):
+        # Fusion 2707.1.23 dropped begin/end/cancelDesignChange from the
+        # Electronics products. Run ungrouped; callers learn this from
+        # _grouping_available() and must not rely on one UNDO per call.
+        return fn()
     prod.beginDesignChange("fusion-electronics-mcp")
     try:
         out = fn()
@@ -515,6 +520,71 @@ def _grouped(editor_kind, fn):
         raise
     prod.endDesignChange()
     return out
+
+
+def _grouping_available(editor_kind):
+    if editor_kind not in ("board", "schematic", "library"):
+        return False
+    try:
+        prod = _active_product(editor_kind)
+    except Exception:
+        return False
+    return prod is not None and hasattr(prod, "beginDesignChange")
+
+
+# EcadCommandStatuses.FailedEcadCommandStatus
+_CMD_FAILED = 2
+
+
+def _batch_product(editor_kind):
+    """The active drawing when it has EcadDrawing.executeCommands (Fusion 2707.1.23 preview API),
+    else None."""
+    if editor_kind not in ("board", "schematic", "library"):
+        return None
+    try:
+        prod = _active_product(editor_kind)
+    except Exception:
+        return None
+    if prod is None or not (hasattr(prod, "createCommandInput") and hasattr(prod, "executeCommands")):
+        return None
+    return prod
+
+
+def _run_batch(prod, cmds):
+    """Run cmds with EcadDrawing.executeCommands: ONE undo step for the whole batch.
+
+    Verified on Fusion 2707.1.23: four VIAs in one batch were reverted by one UNDO, and REDO
+    brought them back. stopOnError: commands after a failed one are not run. rollbackOnError is
+    OFF on purpose: Fusion's own rollback restored the board but left the rolled-back net names
+    taken (a later VIA 'NETB' came out as NETB1). Without it a failed batch's partial changes are
+    still one undo step, so the server's verify-then-UNDO-once restores the design cleanly.
+    Dialogs a command raises still show and are answered by the server's watchdog.
+    Not for AUTO: inside a batch it still made separate undo steps (NO_GROUP keeps it out)."""
+    ip = prod.createCommandInput()
+    if not ip.addRange(list(cmds)):
+        raise BridgeError("bridge_error", "Fusion did not accept the command batch")
+    ip.stopOnError = True
+    ip.rollbackOnError = False
+    r = prod.executeCommands(ip)
+    msgs = [m.text for m in r.messages]
+    failed = None
+    for x in r.commandResults:
+        if x.status == _CMD_FAILED:
+            failed = {"index": x.commandIndex, "command": x.command, "messages": [m.text for m in x.messages]}
+            break
+    return {"raw": "\n".join(msgs),
+            "batch": {"success": bool(r.success), "started": r.startedCommandCount, "failed": failed}}
+
+
+def _execute(editor_kind, cmds, text_fn):
+    """Run a write as one undo step where this Fusion can: executeCommands (2707.1.23+), else
+    begin/endDesignChange (2705), else ungrouped (one step per command). -> (result, grouped)."""
+    # EDIT can change the current library object or schematic sheet.
+    prod = None if any(c.split(None, 1)[0].upper() == "EDIT" for c in cmds) else _batch_product(editor_kind)
+    if prod is not None:
+        return _run_batch(prod, cmds), True
+    grouped = _grouping_available(editor_kind)
+    return {"raw": _grouped(editor_kind, text_fn)}, grouped
 
 
 def _is_history(cmds):
@@ -545,10 +615,14 @@ def op_run(args):
     line = "Electron.run " + " ".join(c + ";" for c in cmds)
     t0 = time.perf_counter()
     if _groupable(cmds):
-        raw = _grouped(_product_kind(), lambda: _app.executeTextCommand(line))
+        def execute():
+            _check_active_document(args)
+            return _app.executeTextCommand(line)
+        out, grouped = _execute(_product_kind(), cmds, execute)
     else:
-        raw = _app.executeTextCommand(line)
-    return {"raw": raw, "ms": round((time.perf_counter() - t0) * 1000, 1), "editor": _product_kind()}
+        out, grouped = {"raw": _app.executeTextCommand(line)}, False
+    out.update({"ms": round((time.perf_counter() - t0) * 1000, 1), "editor": _product_kind(), "grouped": grouped})
+    return out
 
 
 def op_run_script(args):
@@ -567,16 +641,22 @@ def op_run_script(args):
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
     t0 = time.perf_counter()
+    kind = _product_kind()
     try:
         def execute():
             _check_active_document(args)
             return _app.executeTextCommand(f'Electron.runScript "{path}"')
-        raw = _grouped(_product_kind(), execute)
+        if _groupable(cmds):
+            _check_active_document(args)
+            out, grouped = _execute(kind, cmds, execute)
+        else:
+            out, grouped = {"raw": execute()}, False
         _check_active_document(args)
     finally:
         with contextlib.suppress(Exception):
             os.remove(path)
-    return {"raw": raw, "ms": round((time.perf_counter() - t0) * 1000, 1), "editor": _product_kind()}
+    out.update({"ms": round((time.perf_counter() - t0) * 1000, 1), "editor": _product_kind(), "grouped": grouped})
+    return out
 
 
 BUNDLED_ULPS = {"probe": "probe.ulp"}

@@ -12,6 +12,14 @@ fewest vias), press End Job. On small boards Fusion may finish and close
 the job itself before that (it applied a variant: the board changed), so
 callers judge success by the board, not by whether a row was selected. Any other dialog during the job gets the safe
 answer. Existing traces are kept by the autorouter; it routes airwires.
+
+Fusion 2707.1.23: `AUTO;` returns in about a second and the Routing Variants
+Dialog opens just after it returned, then finishes (and on small boards closes
+itself, applying the route). So the job is watched until that dialog closes,
+not only while the call runs.
+Undo: the applied route is one undo step; AUTO SAVE is none; each AUTO LOAD is
+one step that changes nothing in the board export. A no-op AUTO can also leave
+an invisible undo step.
 """
 
 from __future__ import annotations
@@ -65,10 +73,13 @@ class AutorouteStateUnknown(RuntimeError):
 
 def run(bridge: Bridge, commands: str = "AUTO;", timeout_s: float = 600.0, poll_s: float = 1.0,
         answers: list[tuple[str, str]] | None = None, stall_s: float = 45.0, *,
-        expected_document_id: str) -> dict:
+        expected_document_id: str, dialog_grace_s: float = 5.0) -> dict:
     """stall_s: when at least one variant has completed at 100% and the still-running ones
     have not progressed for this long, stop waiting and apply the best completed one
-    (a TopRouter variant was seen to hang at 68% indefinitely)."""
+    (a TopRouter variant was seen to hang at 68% indefinitely).
+    dialog_grace_s: after the call returns, how long to wait for the variants dialog to open.
+    The caller runs AUTO on the thread that owns the lock. A watcher handles the dialog,
+    which may open after Fusion acknowledges AUTO."""
     if not dg.supported():
         raise RuntimeError("the Fusion autorouter flow needs Windows UI Automation (not available on this OS)")
     pid = int(bridge._info().get("pid") or 0)
@@ -81,21 +92,26 @@ def run(bridge: Bridge, commands: str = "AUTO;", timeout_s: float = 600.0, poll_
     deadline = t0 + timeout_s
     chosen, rows, seen, stalled_rows = None, [], [], []
     observer_error = None
+    returned_at = None
+    finished = False
 
     def watching() -> bool:
         return not stop.is_set() and time.monotonic() < deadline
 
     def observe():
-        nonlocal chosen, rows, stalled_rows, observer_error
+        nonlocal chosen, rows, stalled_rows, observer_error, finished
         last_running, last_change = None, t0
+        dialog_seen = False
         try:
             while watching() and not stop.wait(min(poll_s, max(0.0, deadline - time.monotonic()))):
+                dialog_open = False
                 for w in dg.windows(pid):
                     if not watching():
                         return
                     if w.is_toast:
                         continue
                     if "Routing Variants" in w.title:
+                        dialog_seen = dialog_open = True
                         info = dg.read(w)
                         rows = parse_rows(info.get("items", []))
                         running = tuple((r["index"], r["percent"]) for r in rows if r["status"] == "running")
@@ -116,6 +132,10 @@ def run(bridge: Bridge, commands: str = "AUTO;", timeout_s: float = 600.0, poll_
                             chosen = variant
                     else:
                         seen.append(dg.handle(w, answers, may_act=watching).as_dict())
+                if returned_at is not None and not dialog_open:
+                    if dialog_seen or time.monotonic() - returned_at >= dialog_grace_s:
+                        finished = True
+                        return
         except Exception as ex:
             observer_error = ex
 
@@ -125,15 +145,19 @@ def run(bridge: Bridge, commands: str = "AUTO;", timeout_s: float = 600.0, poll_
         # Bridge.call re-enters the transaction lock only on its owning thread.
         quiet.call("run", {"commands": commands, "editor": "board",
                           "expected_document_id": expected_document_id}, timeout=timeout_s)
+        returned_at = time.monotonic()
     except Exception as ex:
         if isinstance(ex, BridgeOpError) and ex.code == "timeout" and "before Fusion started it" in ex.message:
             raise
         raise AutorouteStateUnknown(f"Fusion did not confirm the AUTO result. Inspect Fusion before retrying: {ex}") from ex
     finally:
-        stop.set()
+        if returned_at is None:
+            stop.set()
         watcher.join()
     if observer_error is not None:
         raise AutorouteStateUnknown(
             f"Could not observe the autorouter. Inspect Fusion before retrying: {observer_error}") from observer_error
+    if not finished:
+        raise AutorouteStateUnknown("Timed out before confirming that the routing dialog closed. Inspect Fusion before retrying.")
     return {"variants": rows, "applied": chosen, "other_dialogs": seen, "stalled": stalled_rows,
             "seconds": round(time.monotonic() - t0, 1), "timed_out": False}

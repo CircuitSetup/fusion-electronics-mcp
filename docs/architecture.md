@@ -22,12 +22,19 @@ MCP client  <-stdio->  MCP server (this package, outside Fusion)
 - **Reads** come from Fusion's official EAGLE XML export (`exportManager`),
   parsed offline (`fusion_offline`). One export is a complete, consistent
   snapshot of the board or schematic in about a second.
-- **Writes** are EAGLE commands sent through the undocumented text commands
-  `Electron.run <commands>` and `Electron.runScript <file.scr>`. Their return
-  value is always empty, even for unknown commands, so **every write tool
-  verifies by exporting again** and undoes the change if the result is wrong.
-- **One tool call = one undo step**: the add-in wraps a call in
-  `beginDesignChange` / `endDesignChange`.
+- **Writes and undo.** Fusion 2707.1.23 runs eligible EAGLE commands as one
+  `EcadDrawing.executeCommands` batch. The preview API stops on a failed
+  command and returns its error. The server verifies the export and rolls
+  back partial changes on the intended document. The text command path uses
+  `beginDesignChange` / `endDesignChange` when available. Without grouping,
+  the server uses a bounded number of undo steps and checks the export
+  after each one. Editor settings, history and inspection commands use the
+  text path.
+- **Autorouting.** The watcher follows the Routing Variants dialog after
+  Fusion acknowledges AUTO. If the outcome is uncertain, the server stops
+  before readback or settings restoration. `undo` checks the original
+  autorouter settings as well as the board because AUTO LOAD adds a step
+  invisible in the board export.
 - **Offline package** (`fusion_offline`, stdlib only): parsers, JLC BOM/CPL,
   SI estimates, the schematic review rules, routing geometry (pairs, stitching,
   placement scoring), gerber checks, JLC orientation. Testable without Fusion.

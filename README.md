@@ -221,6 +221,7 @@ The per-user data folder is `%LOCALAPPDATA%\fusion-electronics-mcp` on Windows a
 - **Verification has boundaries.** Unsupported geometry is refused or reported as unverified. Native slot dimensions and CAM cuts require inspection. 3D checks cover currently loaded supported solids and cannot detect missing or outdated models.
 - **Checks do not certify hardware.** Pin evidence and project topology checks do not establish electrical performance, creepage, insulation, or regulatory compliance.
 - **Fusion compatibility varies.** On Fusion 2706.1.14, `new_design` refuses unverifiable document links and `attach_3d_model` refuses execution by default because of a known native crash. Create, link, and save new design families manually on that build.
+- **Fusion 2707.1.23.** Use the bundled add-in **0.15.0+** for command batching, autorouting, and named-net rip-up on this build.
 - **The bridge is local.** The add-in listens on `127.0.0.1` with a per-session token. Compiler artifacts stay on local disk; imports save to the selected Fusion project. Optional footprint lookup downloads and caches EasyEDA data.
 - **Scripts require trust.** Registered ULPs and scripts are not sandboxed. Legacy ULPs and scripts can change or save designs without guaranteed completion or rollback. Review their source before execution.
 - **Uncertain operations need inspection.** Check Fusion before repeating an uncertain import, save, or autorouter operation. The dialog watchdog and focus guard are Windows-only.

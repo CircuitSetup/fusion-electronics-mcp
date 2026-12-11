@@ -217,9 +217,38 @@
 - Self-contained source requirement, example ULPs and usage contracts are documented
   in [registered ULPs](docs/registered-ulps.md).
 
+## 0.5.0 (2026-12-10)
+
+Fusion 2707.1.23 support for command batching, `autoroute`, and named-net
+`rip_up`. Upgrading: run
+`fusion-electronics-mcp install-addin --force`, then stop and run the add-in
+in Fusion (add-in 0.15.0).
+
+### Reliability
+- Eligible writes on Fusion 2707.1.23 run in one undo step through
+  Fusion's new `EcadDrawing.executeCommands` batch API (a preview
+  API). A command Fusion rejects fails the write with Fusion's own message,
+  and the partial change is undone. Builds without that API fall back to
+  `beginDesignChange`, then to undoing until the design matches.
+- On Fusion 2707, the autorouter can finish in its dialog after AUTO returns.
+  The watcher follows that dialog until it closes or the job times out.
+- `undo` after `autoroute` reverts the route and the autorouter settings
+  swap together (each AUTO LOAD is an undo step that does not show in the
+  board), including after a later run that routed nothing. The swap is
+  skipped when TopRouter is already off.
+- `rip_up(nets=[...])` works on Fusion 2707.1.23, which ignores
+  `RIPUP 'NET'`: it now sends `RIPUP ! ...` naming every other net that has
+  copper. The check also fails the write if any other net's traces, vias or
+  pours changed, and an unknown net name is refused before anything is sent.
+
+## 0.4.0 (2026-12-10)
+
 From the WarpKVM boards in October 2026: board checks for annular ring, pour
 clearance and solder mask, and USB-C board-to-board connectors (G-Switch
-GT-USB-7052 / GT-USB-9818A) added to a shared library.
+GT-USB-7052 / GT-USB-9818A) added to a shared library. Also: writes work
+again on Fusion 2707.1.23 (see Reliability). Upgrading from 0.3.0: run
+`fusion-electronics-mcp install-addin --force`, then stop and run the add-in
+in Fusion.
 
 ### Checks
 - `check_annular_ring`: vias and through-hole pads whose copper diameter minus
@@ -263,6 +292,14 @@ GT-USB-7052 / GT-USB-9818A) added to a shared library.
 - `attach_3d_model` refuses on Fusion builds that crash in Create 3D Package
   (2706.1.14: heap corruption in the 3D scene setup, from the UI too) unless
   `accept_crash_risk=true`.
+
+### Reliability
+- Writes work on Fusion 2707.1.23, which dropped `beginDesignChange` from
+  the Electronics API (every write failed with "'Board' object has no
+  attribute 'beginDesignChange'"). Without it each command is its own undo
+  step, so a failed write and the `undo` tool now undo until the design
+  matches its state before the call, never further (add-in 0.14.6). The
+  autorouter still times out on 2707.
 
 ## 0.3.0 (2026-10-09)
 
