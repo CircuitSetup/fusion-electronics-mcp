@@ -114,14 +114,14 @@ def _attempt(stage, d, routing, fixed, movable, deadline):
         options.update(extra_nets=routing["selected_nets"], movable_nets=routing["selected_nets"],
                        fixed_parts=fixed, movable_parts=movable, via_plating_mm=opts.get("via_plating_mm"))
         sch, board = d.files["schematic"], d.files["board"]
-        edited, receipt = repair_layout(sch, board, sch, board, options)
+        edited, receipt = repair_layout(sch, board, sch, board, options, deadline=deadline)
         d.write_edit(stage, edited, sch)
         atomic_write(stage / "intent.json", canonical_json_bytes(dict(d.intent, routing=routing)))
         atomic_write(stage / "layout-repair.json", canonical_json_bytes(receipt))
         return
     if monotonic() >= deadline:
         raise ValueError("Routing budget exhausted before search")
-    job = plan_routing_job(c.path, c.sha256, routing["selected_nets"], output_directory=stage)
+    job = plan_routing_job(c.path, c.sha256, routing["selected_nets"], output_directory=stage, deadline=deadline)
     promote_routing_job(c.path, c.sha256, job.path, job.sha256, stage / "candidate")
 
 
@@ -160,7 +160,9 @@ def optimize(p, selected, count):
     key = canonical_digest([p.head, d.row["files"], routing, fixed, count, p.data["settings"]])
     op = p.data["operations"].setdefault(key, dict(kind="optimization", revision=p.head, status="running",
         alternatives=[], rejected=[], accepted=[], attempts=0, recommended_revision=p.head, outcome="skipped"))
+    p.data["last_optimization"] = key
     if op["status"] == "complete":
+        p.save()
         return op
     p.save()
     budget = routing["budget"]["max_seconds_per_job"]

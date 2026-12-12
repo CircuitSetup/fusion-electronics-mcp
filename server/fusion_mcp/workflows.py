@@ -35,7 +35,7 @@ def _pending(p):
             if row["status"] in ("pending", "state_unknown", "interrupted")}
 
 
-def tracked_import(project, submit, manifest_path, pin, request_id, project_id, name, folder):
+def tracked_import(project, submit, manifest_path, pin, request_id, project_id, name, folder, *, reconcile_only):
     """Mirror the existing native journal without advancing it from resume_project."""
     from .addin.FusionElectronicsMCP.eagle_import import request_id as validate_id
     validate_id(request_id)
@@ -49,16 +49,21 @@ def tracked_import(project, submit, manifest_path, pin, request_id, project_id, 
         if record:
             if record["identity"] != identity:
                 raise ValueError("Request ID already used for a different revision or destination")
-            if record["status"] in ("state_unknown", "interrupted"):
+            if record["status"] in ("state_unknown", "interrupted") and not reconcile_only:
                 return dict(request_id=request_id, status="state_unknown",
-                            next_action="Inspect the existing native ticket before taking further action.")
+                            next_action="Inspect the existing ticket with the same arguments and reconcile_only=true.")
             if record["status"] in ("failed", "saved_linked"):
                 return record["result"]
         else:
+            if reconcile_only:
+                raise ValueError("No such tracked request to reconcile")
             _ready(p)
-        record = imports[request_id] = dict(identity=identity, status="interrupted")
-        p.save()
+        if not reconcile_only:
+            record = imports[request_id] = dict(identity=identity, status="interrupted")
+            p.save()
         result = submit(manifest_path, pin, request_id, project_id, name, folder)
+        if reconcile_only and result["status"] not in ("failed", "saved_linked"):
+            return result
         record["status"] = result["status"]
         if result["status"] in ("failed", "saved_linked"):
             record["result"] = result
@@ -128,15 +133,25 @@ def resume_project(project: str, check_fusion: bool = False, detailed: bool = Fa
         if last.get("revision") != p.head:
             last = {}
         status, action = ("ready", "Run review_design.") if p.head else ("empty", "Run prepare_design_edit.")
-        interrupted = any(row.get("status") == "running" for row in p.data["operations"].values())
+        search = p.data["operations"].get(p.data.get("last_optimization"), {})
+        if search.get("revision") != p.head:
+            search = {}
+        interrupted = search.get("status") == "running"
         if interrupted:
             status, action = "interrupted", "Resume optimize_layout with the same revision and options."
         if changed:
             status, action = "stale", "Inspect the source changes. The pinned revision remains available for review."
         if _pending(p):
-            status, action = "pending", "Inspect the existing import request. Do not submit a new request."
-        return _receipt(p, status, action, summary=last.get("summary") if not last.get("summary", {}).get("before")
-                        else None, paths=last.get("artifacts"), issues=changed, details=p.data if detailed else None)
+            status, action = "pending", "Inspect the existing import with reconcile_only=true. Keep its original ID."
+        paths = dict(last.get("artifacts", {}))
+        if search.get("alternatives") and search.get("artifacts"):
+            paths["comparison"] = search["artifacts"]["html"]
+        out = _receipt(p, status, action, summary=last.get("summary") if not last.get("summary", {}).get("before")
+                       else None, paths=paths, issues=changed, details=p.data if detailed else None)
+        if search.get("status") == "complete":
+            out["recommended_revision"] = search["recommended_revision"]
+            out["alternatives"] = [row["revision"] for row in search["alternatives"]]
+        return out
 
 
 def prepare_design_edit(project: str, expected_revision: str | None = None,

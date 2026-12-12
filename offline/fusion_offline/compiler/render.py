@@ -159,9 +159,12 @@ def review_model(title, board, schematic, report, *, request=None, diagnostics=N
                              "x_mm": connection["start"][0], "y_mm": connection["start"][1]})
     if sheets is None:
         sheets = list(_schematic_sheets(schematic))
+    by_sheet = defaultdict(list)
+    for pin in parse_schematic_design(ET.fromstring(schematic)).pins:
+        by_sheet[pin.sheet].extend(f"{pin.part}.{pad}" for pad in (pin.pad or "").split())
     sheet_index = []
     for (_, label, svg), sheet in zip(sheets, ET.fromstring(schematic).findall("./drawing/schematic/sheets/sheet")):
-        sheet_index.append({"name": label, "svg": svg.decode(),
+        sheet_index.append({"name": label, "svg": svg.decode(), "pads": by_sheet[len(sheet_index) + 1],
                             "refs": [i.get("part") for i in sheet.findall("./instances/instance")],
                             "nets": [n.get("name") for n in sheet.findall("./nets/net")]})
     return {

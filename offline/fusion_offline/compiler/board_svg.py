@@ -204,7 +204,8 @@ def render_board_svg(board_xml, policy, request, diagnostics, *, pad_centers=Non
                 "stroke-width": _float(polygon, "width"),
             }), net)
             if net in protected:
-                drawing.path(marks, points, closed=True, **{"stroke-dasharray": ".35 .25", "stroke-dashoffset": 0.3})
+                drawing.path(marks, points, closed=True, **{"stroke-dasharray": ".35 .25", "stroke-dashoffset": 0.3,
+                                                           "data-layer": layer})
 
     keepouts = _node(drawing.svg, "g", id="keepouts", fill="#f7c482", stroke="#82411b",
                      **{"fill-opacity": 0.22, "stroke-width": 0.12})
@@ -226,15 +227,17 @@ def render_board_svg(board_xml, policy, request, diagnostics, *, pad_centers=Non
             drawing.wire(routes, wire, stroke=colors[layer],
                          **attrs, **{"data-layer": layer, "stroke-width": _float(wire, "width")})
             if net in protected:
-                drawing.wire(marks, wire)
+                drawing.wire(marks, wire, **{"data-layer": layer})
         for via in _ordered(signal.findall("via")):
             drill = _float(via, "drill")
             diameters = copper(rules, "Via", drill, _float(via, "diameter"), inner=len(stack) > 2)
+            first, last = map(int, via.attrib["extent"].split("-"))
+            span = ",".join(str(n) for n in stack if first <= n <= last)
             drawing.circle(vias, _point(via), max(diameters.values()) / 2, fill="#c38b23",
-                           **attrs, **{"data-extent": via.attrib["extent"]})
+                           **attrs, **{"data-extent": via.attrib["extent"], "data-layer": span})
             drawing.circle(holes, _point(via), drill / 2)
             if net in protected:
-                drawing.circle(marks, _point(via), max(diameters.values()) / 2 + 0.12)
+                drawing.circle(marks, _point(via), max(diameters.values()) / 2 + 0.12, **{"data-layer": span})
 
     for pad in sorted(placed_pads(root), key=lambda item: (item.ref, item.name)):
         label_top[pad.ref] = max(label_top.get(pad.ref, -math.inf), pad.bbox[3])
@@ -251,9 +254,11 @@ def render_board_svg(board_xml, policy, request, diagnostics, *, pad_centers=Non
             # Placement pad polygons already apply the element transform.
             mirror = transform(elements[pad.ref])[2]
             layer = stack[-1] if (native_layer == stack[0]) == mirror else stack[0]
+            attrs["data-layer"] = layer
             drawing.path(pads, [(*p, 0) for p in pad.poly], closed=True,
-                         fill=colors[layer], **attrs, **{"data-layer": layer})
+                         fill=colors[layer], **attrs)
         else:
+            attrs["data-layer"] = ",".join(map(str, stack))
             drill = _float(node, "drill")
             diameter = max(copper(rules, "Pad", drill, _float(node, "diameter"), inner=len(stack) > 2).values())
             if node.get("shape", "round").lower() == "round":
@@ -264,7 +269,7 @@ def render_board_svg(board_xml, policy, request, diagnostics, *, pad_centers=Non
                                     for x, y in pad.poly], closed=True, fill="#68788c", **attrs)
             drawing.circle(holes, (pad.x, pad.y), drill / 2)
         if pad.net in protected:
-            drawing.path(marks, [(*p, 0) for p in pad.poly], closed=True)
+            drawing.path(marks, [(*p, 0) for p in pad.poly], closed=True, **{"data-layer": attrs["data-layer"]})
 
     for hole in _ordered(plain.findall("hole")):
         drawing.circle(holes, _point(hole), _float(hole, "drill") / 2)

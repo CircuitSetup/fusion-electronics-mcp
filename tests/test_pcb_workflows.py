@@ -90,6 +90,83 @@ class WorkflowsTest(unittest.TestCase):
             self.w.optimize_layout(uid, rev, select_revision="rev-0002")
         self.assertEqual(self.w.resume_project(uid)["revision"], rev)
 
+    def test_terminal_import_reconciles_unknown_and_interrupted_without_replay(self):
+        from fusion_mcp import candidate_import as ci
+        receipt = self.start()
+        uid, path = receipt["project_id"], receipt["artifacts"]["manifest"]
+        journal = self.root / "journal"
+        bridge = Mock()
+        bridge.lock.hold.side_effect = lambda *args: contextlib.nullcontext()
+        with (patch.object(ci, "data_dir", lambda *args: str(journal.joinpath(*args))),
+              patch.object(server.session, "bridge", bridge), patch.object(ci, "import_candidate") as submit):
+            for index in range(2):
+                rid = str(index) * 32
+                args = [path, receipt["manifest_sha256"], rid, "dest", "Test"]
+                if not index:
+                    submit.return_value = {"status": "state_unknown", "request_id": rid}
+                    server.import_eagle_candidate(*args, local_project=uid)
+                else:
+                    submit.side_effect = OSError("interrupted")
+                    with self.assertRaises(OSError):
+                        server.import_eagle_candidate(*args, local_project=uid)
+                pins = ci._validate(path, args[1], dict(request_id=rid, project_id="dest", name="Test", folder=""))
+                file = journal / "candidate-imports" / (rid + ".json")
+                terminal = dict(status="failed", request_id=rid)
+                ci._write(file, dict(pins={**pins, "manifest_sha256": "a"*64}, result=terminal))
+                with self.assertRaisesRegex(ValueError, "pins"):
+                    server.import_eagle_candidate(*args, local_project=uid, reconcile_only=True)
+                self.assertIn(rid, self.w.resume_project(uid)["pending_imports"])
+                ci._write(file, dict(pins=pins, result=terminal))
+                status = server.import_eagle_candidate(*args, local_project=uid, reconcile_only=True)
+                self.assertEqual(status, terminal)
+                self.assertEqual(self.w.resume_project(uid)["status"], "ready")
+            self.assertEqual(submit.call_count, 2)
+            bridge.call.assert_not_called()
+            self.assertIn("work_board", self.w.prepare_design_edit(uid)["artifacts"])
+
+    def test_reconcile_existing_native_result_checks_destination(self):
+        from fusion_mcp import candidate_import as ci
+        receipt = self.start()
+        path, rid = receipt["artifacts"]["manifest"], "b" * 32
+        args = [path, receipt["manifest_sha256"], rid, "dest", "Test"]
+        pins = ci._validate(path, args[1], dict(request_id=rid, project_id="dest", name="Test", folder=""))
+        binding = dict(session_id="s", pid=5)
+        ticket = dict(status="saved_linked", request_id=rid, session_id="s", expected=pins["expected"],
+                      destination=dict(project_id="wrong", name="Test", folder="", folder_id="abc"),
+                      staged=dict(board="b", schematic="s"), link_verification="verified_after_save",
+                      documents=[dict(kind=k, data_file_id="file-" + k, document_id=k, project_id="dest",
+                                      saved=True, modified=False) for k in ("board", "schematic", "design")])
+        bridge = Mock()
+        bridge.lock.hold.side_effect = lambda *args: contextlib.nullcontext()
+        bridge.call.return_value = ticket
+        with (patch.object(ci, "data_dir", lambda *p: str(self.root.joinpath(*p))),
+              patch.object(ci.picker, "_session", return_value=binding)):
+            ci._write(self.root / "candidate-imports" / (rid + ".json"),
+                      dict(pins=pins, session=binding, result={"status": "state_unknown"}))
+            with self.assertRaisesRegex(ValueError, "destination"):
+                ci.inspect_terminal(bridge, *args, "")
+            ticket["destination"]["project_id"] = "dest"
+            self.assertEqual(ci.inspect_terminal(bridge, *args, ""), ticket)
+            self.assertEqual([c.args[0] for c in bridge.call.call_args_list], ["eagle_pair_import_status"] * 2)
+
+    def test_shared_deadline_includes_preparation_for_both_routers(self):
+        from fusion_offline.compiler import routing_job, layout_repair
+        self.start(settings={"budget": {"max_seconds_per_job": 10}})
+        with projects.open_project("Blink") as p:
+            c = p.candidate(p.head)
+            # At entry the workflow has ten seconds left. Compiling and checking inputs costs eight.
+            with (patch.object(routing_job, "monotonic", return_value=108, create=True),
+                  patch.object(routing_job, "route_all", side_effect=ValueError("observed")) as route):
+                with self.assertRaisesRegex(ValueError, "observed"):
+                    routing_job.plan_routing_job(c.path, c.sha256, ["VCC"], output_directory=self.root, deadline=110)
+                self.assertEqual(route.call_args.kwargs["budget"].max_seconds_per_job, 2)
+            sch, board = c.read_artifact("schematic"), c.read_artifact("board")
+            with (patch.object(layout_repair, "monotonic", return_value=108),
+                  patch("fusion_offline.edit_router.route_edit_connection", side_effect=ValueError("observed")) as route):
+                with self.assertRaisesRegex(ValueError, "observed"):
+                    layout_repair.repair_layout(sch, board, sch, board, {"extra_nets": ["VCC"]}, deadline=110)
+                self.assertEqual(route.call_args.kwargs["budget"].max_seconds_per_job, 2)
+
     def test_adopt_historical_candidate_check_cam_and_pin_report(self):
         receipt = self.start()
         original = Path(receipt["artifacts"]["manifest"])
@@ -117,6 +194,7 @@ class WorkflowsTest(unittest.TestCase):
         self.assertEqual(job["revision"], base)
         self.assertEqual(self.w.resume_project(uid)["revision"], base)
         best = job["recommended_revision"]
+        self.assertEqual(self.w.resume_project(uid)["recommended_revision"], best)
         self.assertNotEqual(best, base)
         self.assertEqual(job["alternatives"][0]["summary"]["open_connections"], 0)
         self.assertEqual(self.w.optimize_layout(uid, base, max_alternatives=1)["recommended_revision"], best)

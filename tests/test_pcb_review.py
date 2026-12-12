@@ -62,6 +62,7 @@ class PCBReviewTest(unittest.TestCase):
             self.assertTrue(page.locator('#schematic [data-net="VCC"].hit').count())
             page.click('#board [data-pad="J1.2"]')
             self.assertTrue(page.locator('#schematic [data-pin].hit[data-net="GND"]').count())
+            self.assertFalse(page.locator('#board [data-pad="J1.1"].hit').count())
             page.click('button[value="both"]')
             page.select_option("#sheet", "1")
             self.assertIn("Extra", page.inner_text("#sheet"))
@@ -71,6 +72,8 @@ class PCBReviewTest(unittest.TestCase):
             self.assertEqual(page.inner_text("#scale"), "100%")
             page.uncheck('#layers input[value="1"]')
             self.assertFalse(page.locator('#pads [data-layer="1"]').first.is_visible())
+            page.uncheck('#layers input[value="16"]')
+            self.assertFalse(page.locator('#board [data-pad="J1.2"]').is_visible())
             for width in [320, 768, 1440]:
                 page.set_viewport_size({"width": width, "height": 900})
                 self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))

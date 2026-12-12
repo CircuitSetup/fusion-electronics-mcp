@@ -100,7 +100,10 @@ footprints. Missing orientation or CAM evidence is unverified. Inspect the exclu
 check native output before fabrication. For an explicitly requested import, supply
 `local_project` to `import_eagle_candidate` along with the current candidate's exact pins
 and separate Fusion destination. Resuming a project never retries an import. Inspect an
-uncertain request using the existing native ticket and recovery tools.
+uncertain request using the existing native ticket and recovery tools. To reconcile a
+resolved request, pass the original import arguments and `reconcile_only=true`. The
+project updates only after a matching journal or ticket establishes a terminal result.
+This call never starts an import, advances a file picker or saves a document.
 
 **Storage and recovery.** Keep the whole project together, including `project.json`,
 pinned assets, revisions, work copies and reports. To move it, close any writers, move the

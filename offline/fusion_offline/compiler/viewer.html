@@ -147,7 +147,7 @@ function mount(pane, xml) {
     const ref=hit.closest("[data-ref]")?.dataset.ref;
     const pad=hit.dataset.pad;
     const pads=hit.dataset.pads?.split(" ").filter(Boolean).map(p=>ref+"."+p);
-    highlight({net:hit.dataset.net,ref:ref || hit.dataset.part,pad,pads,pin:hit.dataset.pin});
+    highlight({net:hit.dataset.net,ref:ref || hit.dataset.part,pad,pads,pin:hit.dataset.pin},pane===$("board"));
   };
   svg.onwheel=e=>{
     e.preventDefault();
@@ -166,14 +166,15 @@ function highlight(selection,follow=true) {
   selected=selection;
   const {net,ref,pad,pin,pads}=selected;
   if (follow && (ref || net)) {
-    const index=model.sheets.findIndex(s => ref ? s.refs.includes(ref) : s.nets.includes(net));
+    const index=model.sheets.findIndex(s => pad ? s.pads.includes(pad) : ref ? s.refs.includes(ref) : s.nets.includes(net));
     if (index>=0 && index!==Number($("sheet").value)) { $("sheet").value=String(index); mountSheet(); }
   }
   const active=!!(ref||net||pad);
   for(const pane of panes) {
     for (const el of pane.querySelectorAll("[data-ref],[data-net]")) {
       const d=el.dataset;
-      const related=net && d.net===net || ref && (d.ref===ref || d.part===ref) ||
+      const related=net && d.net===net || ref && !pad && !pin && (d.ref===ref || d.part===ref) ||
+        pin && d.pin===pin && el.closest("[data-ref]")?.dataset.ref===ref ||
         pad && d.pad===pad || pads?.includes(d.pad) ||
         (d.pads && d.pads.split(" ").some(p=>pad===el.closest("[data-ref]")?.dataset.ref+"."+p));
       const child=el.hasAttribute("data-ref") && el.querySelector("[data-net]");

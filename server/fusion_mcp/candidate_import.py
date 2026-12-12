@@ -337,6 +337,37 @@ def _advance(bridge, path, record, binding):
     return _terminal(path, record, ticket)
 
 
+def inspect_terminal(bridge, manifest_path, expected_manifest_sha256, request_id, project_id, name, folder):
+    """Check a terminal result without starting, advancing, or finishing any native action."""
+    rid = eagle_import.request_id(request_id)
+    pins = _validate(manifest_path, expected_manifest_sha256,
+                     dict(request_id=rid, project_id=project_id, name=name, folder=folder))
+    path = Path(data_dir("candidate-imports")) / f"{rid}.json"
+    with bridge.lock.hold("Inspect existing candidate import"):
+        if not path.exists():
+            return _unknown(rid, "No matching import journal on this machine")
+        record = _read(path)
+        if record.get("pins") != pins:
+            raise ValueError("Import journal pins do not match the current revision and destination")
+        result = record.get("result", {})
+        if result.get("request_id") == rid and result.get("status") == "failed":
+            return result
+        if _saved(result):
+            _identity(record, result)
+            return result
+        if picker._session(bridge._info()) != record["session"]:
+            return _unknown(rid, "The original add-in session is no longer available")
+        ticket = _ticket(bridge, rid)
+        _identity(record, ticket)
+        if picker._session(bridge._info()) != record["session"]:
+            return _unknown(rid, "Add-in session changed while inspecting the ticket")
+        if _saved(ticket):
+            return ticket
+        if ticket["status"] in _NO_IMPORT:
+            return dict(ticket, status="failed", native_status=ticket["status"])
+        return _unknown(rid, "The existing native ticket has no verified terminal result")
+
+
 def import_candidate(bridge, manifest_path, expected_manifest_sha256, request_id, project_id, name, folder=""):
     """Validate immutable inputs and submit at most one native action under the shared lock."""
     try:

@@ -5938,7 +5938,7 @@ def validate_eagle_candidate(manifest_path: str, manifest_sha256: str) -> dict[s
 @mcp.tool(annotations=ADDITIVE)
 def import_eagle_candidate(manifest_path: str, expected_manifest_sha256: str, request_id: str,
                            project_id: str, name: str, folder: str = "",
-                           local_project: str | None = None) -> dict[str, Any]:
+                           local_project: str | None = None, reconcile_only: bool = False) -> dict[str, Any]:
     """Import one reviewed, passing compiler candidate into a new linked Electronics family.
 
     Pin the exact manifest SHA-256 and supply a fresh 32-character lowercase hex request ID,
@@ -5950,11 +5950,17 @@ def import_eagle_candidate(manifest_path: str, expected_manifest_sha256: str, re
     status and recovery tools. saved_linked returns verified native identities and can be
     read again with the same pins. Set local_project to the offline project ID to track
     the request against its current revision. project_id always identifies the Fusion destination.
+    Use reconcile_only with an existing local request to record a verified terminal result
+    without starting or advancing an import.
     """
-    from .candidate_import import import_candidate
+    from .candidate_import import import_candidate, inspect_terminal
+    if reconcile_only and not local_project:
+        raise ValueError("Reconciliation requires a tracked local_project")
     if local_project is not None:
-        return _workflows.tracked_import(local_project, functools.partial(import_candidate, session.bridge),
-                                         manifest_path, expected_manifest_sha256, request_id, project_id, name, folder)
+        operation = inspect_terminal if reconcile_only else import_candidate
+        return _workflows.tracked_import(local_project, functools.partial(operation, session.bridge),
+                                         manifest_path, expected_manifest_sha256, request_id, project_id, name, folder,
+                                         reconcile_only=reconcile_only)
     return import_candidate(session.bridge, manifest_path, expected_manifest_sha256, request_id,
                             project_id, name, folder)
 
