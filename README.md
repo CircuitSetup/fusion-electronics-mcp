@@ -5,6 +5,7 @@ Build complete PCB candidates with an AI coding assistant using the **offline EA
 **Start offline for new boards and substantial edits.** For an existing Fusion design, verify the revision, matching board and schematic, and DRC baseline first. Use live MCP for targeted edits to the active design, importing reviewed candidates, and native checks. [Choose the workflow](docs/offline-compiler.md#choose-the-workflow)
 
 - [Build a new board offline](#build-a-new-board-offline)
+- [Keep a project and compare revisions](docs/offline-compiler.md#keep-a-project-and-compare-revisions)
 - [Features](#features)
 - [Quick start](#quick-start)
 - [Documentation](#documentation)
@@ -101,6 +102,12 @@ When updating, reinstall the package, run `install-addin --force`, stop and rest
 ## Workflows
 
 ### Build a new board offline
+
+For a design you plan to revisit, use `start_project` with a pinned spec or candidate. Use
+`prepare_design_edit` to work on a saved board and schematic. Then open the HTML from
+`review_design` in a browser. Select a net or pin to trace it between the schematic and board.
+Check the open connections alongside the validation result. A board can pass required checks
+and still have unrouted nets. [Project walkthrough and CLI commands](docs/offline-compiler.md#keep-a-project-and-compare-revisions)
 
 Give your AI assistant the [detailed offline compiler instructions](docs/offline-compiler.md) and the [LED switch example](tests/fixtures/compiler/minimal/design.json). Have it draft the design spec, run the compiler from the terminal, and iterate on placement and routing using the preview and validation report.
 

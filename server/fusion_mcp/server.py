@@ -42,6 +42,9 @@ mcp = MCPServer(
     instructions=(
         "Follow the user's workflow choice. If unspecified, start new PCBs and substantial PCB edits offline. "
         "Call get_offline_compiler_workflow for the offline tools and the handoff for existing designs. "
+        "Use start_project or resume_project for persistent work. Use prepare_design_edit for saved pairs, "
+        "review_design to inspect findings, optimize_layout and compare_revisions before explicit selection, "
+        "and prepare_manufacturing for BOM, CPL and supplied CAM checks. "
         "Use live Fusion for context, targeted edits to the active design, importing reviewed candidates, "
         "refilling copper, and native ERC/DRC. Start live work with get_context. Before each live write, "
         "verify the exact target design and revision or the import destination. Live tools need Fusion running "
@@ -1544,13 +1547,17 @@ def _jlc_orientation(snap, refs=None, fetch: bool = False) -> dict:
 
 def _jlc(apply_orientation: bool = False):
     snap = _snap(schematic=apply_orientation)      # pin names come from the schematic
+    return _jlc_from_snapshot(snap, _jlc_orientation(snap) if apply_orientation else None)
+
+
+def _jlc_from_snapshot(snap, orientation):
     overrides, review = None, {}
     from_library = {e.name: {k: e.attrs.get(k) for k in ("JLC-ROTATION", "JLC-X-OFFSET", "JLC-Y-OFFSET")}
                     for e in snap.fab().elements
                     if any(e.attrs.get(k) for k in ("JLC-ROTATION", "JLC-X-OFFSET", "JLC-Y-OFFSET"))}
-    if apply_orientation:
+    if orientation is not None:
         overrides = {}
-        for ref, r in _jlc_orientation(snap).items():
+        for ref, r in orientation.items():
             d = r.get("derived")
             if not d or ref in from_library:      # the library's attributes win (bompnp)
                 continue
@@ -5930,7 +5937,8 @@ def validate_eagle_candidate(manifest_path: str, manifest_sha256: str) -> dict[s
 
 @mcp.tool(annotations=ADDITIVE)
 def import_eagle_candidate(manifest_path: str, expected_manifest_sha256: str, request_id: str,
-                           project_id: str, name: str, folder: str = "") -> dict[str, Any]:
+                           project_id: str, name: str, folder: str = "",
+                           local_project: str | None = None, reconcile_only: bool = False) -> dict[str, Any]:
     """Import one reviewed, passing compiler candidate into a new linked Electronics family.
 
     Pin the exact manifest SHA-256 and supply a fresh 32-character lowercase hex request ID,
@@ -5940,11 +5948,27 @@ def import_eagle_candidate(manifest_path: str, expected_manifest_sha256: str, re
     select the returned staged schematic and board in Fusion. A recorded state_unknown ends
     automated advancement for that request. Inspect the existing ticket with the low-level
     status and recovery tools. saved_linked returns verified native identities and can be
-    read again with the same pins.
+    read again with the same pins. Set local_project to the offline project ID to track
+    the request against its current revision. project_id always identifies the Fusion destination.
+    Use reconcile_only with an existing local request to record a verified terminal result
+    without starting or advancing an import.
     """
-    from .candidate_import import import_candidate
+    from .candidate_import import import_candidate, inspect_terminal
+    if reconcile_only and not local_project:
+        raise ValueError("Reconciliation requires a tracked local_project")
+    if local_project is not None:
+        operation = inspect_terminal if reconcile_only else import_candidate
+        return _workflows.tracked_import(local_project, functools.partial(operation, session.bridge),
+                                         manifest_path, expected_manifest_sha256, request_id, project_id, name, folder,
+                                         reconcile_only=reconcile_only)
     return import_candidate(session.bridge, manifest_path, expected_manifest_sha256, request_id,
                             project_id, name, folder)
+
+
+from . import workflows as _workflows
+
+for _entry in _workflows.TOOLS:
+    globals()[_entry.__name__] = tool(READ if _entry is _workflows.resume_project else ADDITIVE)(_entry)
 
 
 def main() -> None:

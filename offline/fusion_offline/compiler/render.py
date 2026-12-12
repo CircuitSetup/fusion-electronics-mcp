@@ -25,7 +25,13 @@ def _schematic_sheets(schematic_xml):
     geometry = {}
     for instance in schematic.instances:
         units[instance.sheet].append(instance)
+    pin_nets = {(p.part, p.gate, p.pin): name for name, net in schematic.nets.items() for p in net.pins}
+    pin_index = defaultdict(dict)
+    for pin in schematic.pins:
+        key = pin.part, pin.gate
+        pin_index[key][pin.pin] = pin_nets.get((*key, pin.pin), ""), pin.pad or ""
     for number, sheet in enumerate(document.findall("./sheets/sheet"), 1):
+        identities = {}
         drawing, symbols, values = Drawing(), {}, {}
         for unit in sorted(units[number], key=lambda row: (row.part, row.gate)):
             part = schematic.parts[unit.part]
@@ -38,6 +44,7 @@ def _schematic_sheets(schematic_xml):
                 geometry[key] = Geo(symbol.attrib["name"], symbol_pins(symbol), {}, symbol_prims(symbol))
             symbol = geometry[key]
             ref = f"{unit.part}.{unit.gate}"
+            identities[ref] = unit.part, unit.gate, pin_index[unit.part, unit.gate]
             position = unit.x, unit.y, unit.angle, unit.mirror
             drawing.parts[ref] = position
             symbols[ref], values[ref] = symbol, part.value
@@ -55,7 +62,7 @@ def _schematic_sheets(schematic_xml):
                             for node in sheet.findall("./nets/net/segment/junction")})
         description = sheet.findtext("description") or ""
         title = f"Sheet {number}" + (f" · {description}" if description else "")
-        svg = render_svg(drawing, symbols, values, {}, title=title, junctions=junctions)
+        svg = render_svg(drawing, symbols, values, {}, title=title, junctions=junctions, identities=identities)
         yield f"schematic_sheet_{number}", title, (svg + "\n").encode()
 
 
@@ -85,64 +92,107 @@ def _layer_violations(board, policy):
     return sorted(violations, key=lambda row: (row["net"], row["geometry"], row["layers"]))
 
 
-def _review_html(summary, sheets, routed):
-    title = "Compiler candidate review"
-    html = [
-        '<!doctype html><html lang="en"><meta charset="utf-8">',
-        '<meta name="viewport" content="width=device-width, initial-scale=1">',
-        f"<title>{title}</title>",
-        "<style>body{margin:2rem auto;padding:0 1rem;max-width:78rem;font:1rem system-ui;color:#172331}"
-        "img{display:block;max-width:100%;border:1px solid #c7d1da}code{overflow-wrap:anywhere}"
-        "li{margin:.3rem 0}summary{cursor:pointer}</style><body>",
-        f"<h1>{title}</h1><p>Candidate <code>{summary['candidate_id']}</code></p>",
-        f"<p>Compilation complete. Validation <strong>{summary['validation_status']}</strong>. "
-        f"Offline import eligibility <strong>{'eligible' if summary['import_eligible'] else 'blocked'}</strong>.</p>",
-        "<p>Native Fusion ERC/DRC has not yet run.</p>",
-        "<h2>Routing</h2>",
-    ]
-    counts = summary["routing_counts"]
-    budget = summary["routing_budget_consumed"]
-    job_counts = f"{counts['routed']} routed and {counts['failed']} failed in this job." if routed else "No routing job."
-    html.extend((
-        f"<p>{job_counts} {counts['unrouted']} unjoined contact pairs on the saved board.</p>",
-        f"<p>Search consumed {budget['attempts']} attempts, {budget['expanded_nodes']} expanded nodes, "
-        f"{budget['ripups']} rip-ups and {budget['vias_used']} vias on completed routes.</p>",
-        "<h3>Saved vias by net</h3>",
-        "<ul>" + "".join(f"<li>{escape(net)} · {count}</li>" for net, count in summary["vias_by_net"].items())
-        + "</ul>" if summary["vias_by_net"] else "<p>No saved vias.</p>",
-        "<h3>Allowed-layer violations</h3>",
-    ))
-    violations = summary["allowed_layer_violations"]
-    html.append("<ul>" + "".join(
-        f"<li>{escape(row['net'])} · {row['geometry']} · {', '.join(map(str, row['layers']))}</li>"
-        for row in violations
-    ) + "</ul>" if violations else "<p>None found.</p>")
-    required = summary["required_unverified_findings"]
-    html.append("<h3>Required unverified findings</h3>")
-    html.append("<ul>" + "".join(
-        f"<li>{escape(row['check'])} · {escape(row['detail'])}</li>" for row in required
-    ) + "</ul>" if required else "<p>None reported.</p>")
-    html.append("<h2>Board</h2>")
-    html.append(f'<img alt="Board geometry and routing diagnostics" src="{_artifact_filename("board_svg")}">')
-    html.append("<h2>Schematic sheets</h2>")
-    for key, label, _ in sheets:
-        html.append(f'<h3>{escape(label)}</h3><img alt="{escape(label)}" src="{_artifact_filename(key)}">')
-    html.append("<h2>Sources and reports</h2><ul>")
-    inputs = summary["inputs"]
-    for label, pin in (("Specification", inputs["spec_sha256"]),
-                       ("Schematic template", inputs["template_schematic_sha256"]),
-                       ("Board template", inputs["template_board_sha256"])):
-        html.append(f"<li>{label} SHA-256 <code>{pin}</code></li>")
-    for lib in inputs["libraries"]:
-        html.append(f"<li>{escape(lib['name'])} library SHA-256 <code>{lib['sha256']}</code></li>")
-    html.append("</ul><ul>")
-    links = ["report", "summary", "routing_diagnostics", "schematic", "board"]
-    if routed:
-        links += ["routing_request", "routing_routes", "routing_provenance"]
-    for filename in [MANIFEST_FILENAME, *map(_artifact_filename, links)]:
-        html.append(f'<li><a href="{filename}">{filename}</a></li>')
-    html.append("</ul></body></html>")
-    return ("\n".join(html) + "\n").encode()
+def review_status(report, diagnostics=None, *, eligible=None):
+    """Report the saved connectivity separately from required validation and search outcome."""
+    states = {item["check"]: item["status"] for item in report["findings"]}
+    pending = sum(row["unjoined_contact_pairs"] for row in report["planes"].values()
+                  if row["status"] == "unverified")
+    count = report["airwires"]
+    if diagnostics == {}:
+        routing = "skipped"
+    elif states.get("routing_geometry") == "unverified" or states.get("contacts") != "pass":
+        routing = "unverified"
+    elif count > pending:
+        routing = "incomplete"
+    elif pending or states.get("full_routing") == "unverified":
+        routing = "unverified"
+    else:
+        routing = "complete"
+    return {
+        "validation": report["status"], "routing": routing, "open_connections": count,
+        "awaiting_fill": pending, "attempted": len(diagnostics or {}),
+        "import_eligible": report["status"] == "pass" if eligible is None else eligible,
+        **{name: states.get(name, "unverified") for name in (
+            "placements", "routing_geometry", "plane_connectivity", "native_erc", "native_drc",
+            "datasheets", "manufacturing_review")},
+    }
+
+
+def candidate_status(candidate):
+    from .validate import revalidate_candidate
+
+    report, _, _ = revalidate_candidate(candidate)
+    return review_status(report,
+                         json.loads(candidate.read_artifact("routing_diagnostics"))
+                         if candidate.data["routing_job"] else None,
+                         eligible=candidate.data["status"] == report["status"] == "pass")
+
+
+def review_model(title, board, schematic, report, *, request=None, diagnostics=None,
+                 eligible=None, sheets=None, policy=None):
+    """All geometry comes from the checked XML, never from user-supplied HTML or SVG."""
+    from ..eagle import parse_board
+    from .board_svg import render_board_svg
+    from .routing_job import nearest_contact_tree
+
+    design = parse_board_design(ET.fromstring(board))
+    layers = design.copper_layers
+    centers = {}
+    board_svg = render_board_svg(board, policy or {"protected_nets": []}, request or {}, diagnostics or {},
+                                 pad_centers=centers)
+    nets = []
+    for name, signal in sorted(design.signals.items()):
+        wires = [wire for wire in signal.wires if wire.layer in layers]
+        groups = report["contact_components"].get(name, [])
+        links = []
+        if all(tuple(contact) in centers for group in groups for contact in group):
+            for a, b in nearest_contact_tree(groups, centers):
+                links.append({"a": centers[a], "b": centers[b], "pads": [".".join(a), ".".join(b)]})
+        nets.append({
+            "name": name, "pads": [".".join(p) for p in signal.contacts],
+            "length": round(sum(w.length for w in wires), 4), "widths": sorted({w.width for w in wires}),
+            "vias": len(signal.vias), "open": report["airwires_by_net"].get(name), "links": links,
+            "plane": report["planes"].get(name, {}).get("status"),
+        })
+    findings = [dict(row) for row in report["findings"]]
+    for connection in (request or {}).get("connections", []):
+        detail = (diagnostics or {}).get(connection["id"], {})
+        if detail.get("termination") != "routed":
+            findings.append({"check": connection["net"], "net": connection["net"], "status": "fail",
+                             "detail": connection["label"] + " · " + detail.get("termination", "unresolved"),
+                             "x_mm": connection["start"][0], "y_mm": connection["start"][1]})
+    if sheets is None:
+        sheets = list(_schematic_sheets(schematic))
+    by_sheet = defaultdict(list)
+    for pin in parse_schematic_design(ET.fromstring(schematic)).pins:
+        by_sheet[pin.sheet].extend(f"{pin.part}.{pad}" for pad in (pin.pad or "").split())
+    sheet_index = []
+    for (_, label, svg), sheet in zip(sheets, ET.fromstring(schematic).findall("./drawing/schematic/sheets/sheet")):
+        sheet_index.append({"name": label, "svg": svg.decode(), "pads": by_sheet[len(sheet_index) + 1],
+                            "refs": [i.get("part") for i in sheet.findall("./instances/instance")],
+                            "nets": [n.get("name") for n in sheet.findall("./nets/net")]})
+    return {
+        "title": title, "status": review_status(report, diagnostics, eligible=eligible),
+        "layers": [{"id": layer, "name": design.layers.get(layer, str(layer))} for layer in layers],
+        "size": parse_board(board).size_mm, "parts": len(design.element_names), "nets": nets,
+        "findings": findings, "board": board_svg.decode(),
+        "sheets": sheet_index,
+    }
+
+
+def review_page(model, *, before=None, changes=None, summary=None, links=()):
+    from importlib.resources import files
+
+    template = files(__package__).joinpath("viewer.html").read_text(encoding="utf-8")
+    data = {"current": model, "before": before, "changes": changes, "summary": summary}
+    # The embedded document is usable via file://. HTML parsing must never see design text
+    # as an end tag. The browser parses only the two SVG renderers' XML as geometry.
+    payload = json.dumps(data, ensure_ascii=True, sort_keys=True, allow_nan=False,
+                         separators=(",", ":")).replace("<", "\\u003c").replace(">", "\\u003e")
+    sources = " ".join(f'<a href="{escape(name)}">{escape(name)}</a>' for name in links)
+    sheets = " · ".join(escape(s["name"]) for s in model["sheets"])
+    return (template.replace("<!--SOURCES-->", sources).replace("<!--SHEETS-->", sheets)
+            .replace("<!--MODEL-->", payload)).encode()
 
 
 def review_artifacts(candidate_id, inputs, schematic, board, intent, report, artifacts):
@@ -176,8 +226,12 @@ def review_artifacts(candidate_id, inputs, schematic, board, intent, report, art
         "required_unverified_findings": [row for row in report["findings"]
                                          if row["required"] and row["status"] == "unverified"],
     }
+    model = review_model("Candidate review", board, schematic, report, sheets=sheets, policy=routing,
+                         request=request, diagnostics=diagnostics if request else None)
+    summary["review"] = model["status"]
+    links = [MANIFEST_FILENAME, *(_artifact_filename(name) for name in sorted(artifacts)), "candidate-summary.json"]
     return {
-        "preview": _review_html(summary, sheets, bool(request)),
+        "preview": review_page(model, summary=summary, links=links),
         "summary": canonical_json_bytes(summary),
         **{key: data for key, _, data in sheets},
     }

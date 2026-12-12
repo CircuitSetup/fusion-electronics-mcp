@@ -22,6 +22,111 @@ Use the workflow the user requests. When the user leaves the choice open, select
   reviewed pair, refilling pours, and running native ERC and DRC. Recheck the exact target design
   and revision or the import destination immediately before each live write.
 
+## Keep a project and compare revisions
+
+Use a project when you want to close the app, try layout alternatives or return to an
+earlier revision. The CLI and MCP share a per-user index. Use the returned project ID if
+two projects have the same name. No Fusion session is required for the offline steps.
+
+| MCP tool | CLI command | Result |
+| --- | --- | --- |
+| `start_project` | `start-project` | Empty project, compiled spec, archived candidate or reattached folder |
+| `prepare_design_edit` | `prepare-design-edit` | Saved source pair, DRC baseline and fresh editable XML copies |
+| `resume_project` | `resume-project` | Current revision, source drift, last output and pending imports |
+| `review_design` | `review-design` | Standalone HTML and detailed JSON for a saved revision |
+| `optimize_layout` | `optimize-layout` | Up to three alternatives, or an explicit local selection |
+| `compare_revisions` | `compare-revisions` | Before, after and overlay views with a list of changes |
+| `prepare_manufacturing` | `prepare-manufacturing` | BOM, CPL, exclusions, cached orientation and optional CAM checks |
+
+For example, after preparing a spec with absolute local asset paths, run the following
+commands in PowerShell. Use an empty or new folder for the project.
+
+```powershell
+$spec = (Resolve-Path ./design.json).Path
+$pin = (Get-FileHash $spec -Algorithm SHA256).Hash
+$project = fusion-electronics-mcp start-project --name Blink --directory ./blink --spec-path $spec --spec-sha256 $pin | ConvertFrom-Json
+$id = $project.project_id
+$rev = $project.revision
+fusion-electronics-mcp review-design --project $id
+fusion-electronics-mcp optimize-layout --project $id --expected-revision $rev
+fusion-electronics-mcp resume-project --project $id --detailed
+```
+
+Open the path in `artifacts.html` locally. Click nets, parts, pins and findings to locate
+them. Toggle copper layers, select schematic sheets, scroll to zoom and drag to pan.
+The arrow keys pan, `+` and `-` zoom, `0` fits the view and Escape clears the selection.
+The report embeds the drawings and interaction code. You can copy it separately.
+For a historical candidate, supply `--manifest-path` and `--manifest-sha256` to
+`start-project`, then run `review-design`. The pinned original stays unchanged.
+Project summaries recheck the saved pair and routing evidence with the current compiler.
+Import eligibility requires both the archived and current required checks to pass.
+
+**Reading results.** Required validation, import eligibility, routing completion, open
+connections and unverified pours are independent. A skipped job attempted zero connections.
+Native ERC, DRC, datasheet coverage and manufacturing acceptance remain separate.
+Use `--detailed` for evidence or read the JSON report. A successful command means the
+report was produced. Check its `status`, `summary` and `outstanding_issues` before acting.
+
+**Editing a saved pair.** Create an empty project with `start-project --name Controller`.
+Pass its ID, `--source-schematic Controller.fsch --source-board Controller.fbrd` to
+`prepare-design-edit`. Matching EAGLE `.sch` and `.brd` files also work. Edit only
+`artifacts.work_schematic` and `artifacts.work_board`. Submit the resulting XML with
+`--edited-schematic`, `--edited-board` and `--expected-revision`. The tool checks the
+paired design and DRC baseline and republishes paired Fusion archives when available.
+If the new pair cannot be reviewed or copied, the current revision stays unchanged.
+To capture from Fusion, verify the exact target with `get_context` and activate its
+saved, unmodified board or schematic. Use `--from-fusion` to capture both XML exports
+and separate version IDs. To include original native archives, supply both saved files
+at capture time. Their payloads must match the exports. XML alone cannot supply native
+archive metadata. Use `resume-project --check-fusion` for a fresh identity check and
+`review-design --native-checks` for ERC and DRC on the exact captured revision.
+
+**Constraints and selection.** Supply `--requirements-path` and a JSON `--settings`
+object at creation where needed. Supported fields are `fixed_parts`, `protected_nets`,
+`policies`, `budget`, `require_current_evidence` and `via_plating_mm`. Policies and
+budget follow the compiler schema. The optimizer uses the design's selected nets if set,
+otherwise eligible open nets. Override with a JSON array in `--selected-nets` for one job.
+Selecting an alternative preserves the design's defaults for the next job. An explicit
+empty array skips routing. The search preserves protected nets, fixed parts, pairs and
+board rules, and rejects required validation failures and regressions. Lower scores win
+in order of open connections, clearance conflicts, vias, trace length and displacement.
+Duplicate or unsuccessful attempts can leave fewer than three alternatives. To review and
+then select an accepted alternative, substitute its actual ID for `rev-0002` below.
+
+```powershell
+fusion-electronics-mcp compare-revisions --project $id --before $rev --after rev-0002
+fusion-electronics-mcp optimize-layout --project $id --expected-revision $rev --select-revision rev-0002
+fusion-electronics-mcp prepare-manufacturing --project $id --revision rev-0002 --gerbers-path ./CAM.zip
+```
+
+Selection changes only the local current revision. Manufacturing exports use cached
+footprints. Missing orientation or CAM evidence is unverified. Inspect the exclusions and
+check native output before fabrication. For an explicitly requested import, supply
+`local_project` to `import_eagle_candidate` along with the current candidate's exact pins
+and separate Fusion destination. Resuming a project never retries an import. Inspect an
+uncertain request using the existing native ticket and recovery tools. To reconcile a
+resolved request, pass the original import arguments and `reconcile_only=true`. The
+project updates only after a matching journal or ticket establishes a terminal result.
+This call never starts an import, advances a file picker or saves a document.
+If Fusion reports a different pending request ID, resolve that earlier request first.
+After a tracked import returns `saved_linked`, activate its board or schematic to use
+`--check-fusion` or `--native-checks` on that revision. Both documents must still match
+the verified identities and versions, be saved and unmodified, and export the exact
+pinned XML.
+
+**Storage and recovery.** Keep the whole project together, including `project.json`,
+pinned assets, revisions, work copies and reports. To move it, close any writers, move the
+folder and run `start-project --directory <new-path>`. An existing registered copy with
+the same ID must be moved first. The per-user index also tracks source changes locally.
+If a source changes, review the pinned revision and start a new project for the changed
+inputs. Restore damaged pinned files from a known copy. If an optimization is interrupted,
+repeat the same options and revision to resume. Existing `design_store` records remain intact.
+
+**Optional live acceptance.** For a saved disposable pair, run
+`python tests/live/e2e_project_review.py --help` and supply the exact project ID, both
+data file IDs and an empty output folder. This separate test runs ERC and DRC and changes
+the active editor temporarily. It performs no import, save or board edit.
+
 ## Compile, route and review from the CLI
 
 Install the base package from the repository root with `python -m pip install .` and make sure

@@ -1,8 +1,9 @@
 """Persist bounded routing outcomes and promote the exact saved board."""
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 from itertools import pairwise
 import json
+from time import monotonic
 import xml.etree.ElementTree as ET
 
 from ..current import copper_by_layer, edit_trace_width, routing_width_mm
@@ -332,7 +333,7 @@ def _verify_board_delta(original, routed, request, provenance):
 
 
 def plan_routing_job(manifest_path, expected_manifest_sha256, selected_nets=None, *,
-                     output_directory=None, clock=None) -> RoutingJobManifest:
+                     output_directory=None, clock=None, deadline=None) -> RoutingJobManifest:
     """Search once, then publish all pinned job artifacts in one rename."""
     base = load_candidate_manifest(manifest_path, expected_manifest_sha256)
     original = base.read_artifact("board")
@@ -370,8 +371,14 @@ def plan_routing_job(manifest_path, expected_manifest_sha256, selected_nets=None
     for net, settings in policy["policies"].items():
         if "current" in settings and settings["current"]["expected_a"] > 0:
             router_policies[net]["neck_len"] = 0
+    budget = RoutingBudget(**policy["budget"])
+    if deadline is not None:
+        remaining = min(deadline - monotonic(), budget.max_seconds_per_job)
+        if remaining <= 0:
+            raise ValueError("Shared routing budget exhausted before search")
+        budget = replace(budget, max_seconds_per_job=remaining)
     result = route_all(
-        root, connections, budget=RoutingBudget(**policy["budget"]), policies=router_policies,
+        root, connections, budget=budget, policies=router_policies,
         protected_nets=policy["protected_nets"], clock=clock, canonicalize=False,
     )
     board, provenance = _candidate(result, original, {conn.id: conn.net for conn in connections})
