@@ -9,6 +9,51 @@ from test_placement_check import board, el, RULES
 
 
 class EditPlacementTest(unittest.TestCase):
+    def crowded_edge(self, grid):
+        parts = el("U1", 6, 18, pkg="IC_A", extra=' locked="yes"')
+        parts += "".join(el(f"R{i}", 16, 10 + i*3, pkg="RC") for i in range(1, 5))
+        signals = {f"S{i}": [("U1", str(i)), (f"R{i}", "2")] for i in range(1, 5)}
+        signals["VCC"] = [(f"R{i}", "1") for i in range(1, 5)]
+        root = board(parts, signals, rules=RULES)
+        ET.SubElement(root.find("drawing"), "grid", distance=str(grid), unitdist="mm")
+        packages = root.find(".//packages")
+        ic = ET.SubElement(packages, "package", name="IC_A")
+        for i in range(1, 5):
+            for pad, x in ((str(i), -2), (str(i+4), 2)):
+                ET.SubElement(ic, "smd", name=pad, x=str(x), y=str(2.5-i), dx="0.8", dy="0.35", layer="1")
+        res = ET.SubElement(packages, "package", name="RC")
+        for i, x in (("1", "-.75"), ("2", ".75")):
+            ET.SubElement(res, "smd", name=i, x=x, y="0", dx=".75", dy="1", layer="1")
+        return root
+
+    def test_crowded_row_spreads_in_pin_order_and_keeps_grid_where_possible(self):
+        for pitch in (.25, 2.54):
+            root = self.crowded_edge(pitch)
+            refs = ["R1", "R2", "R3", "R4"]
+            moves = place_changed_parts(root, [], automatic=refs)
+            self.assertEqual(len(moves), 4)
+            points = [tuple(float(root.find(f".//element[@name='{ref}']").get(k)) for k in "xy")
+                      for ref in refs]
+            self.assertTrue(all(0 < x < 2.6 for x, _ in points), points)
+            self.assertTrue(all(1.49 < p[1] - q[1] <= 1.76 for p, q in zip(points, points[1:])), points)
+            for move in moves:
+                self.assertEqual(bool(move.get("off_grid_reason")), pitch == 2.54)
+                if pitch == .25:
+                    self.assertTrue(all(v * 4 == round(v * 4) for v in move["to"]))
+                part_placement.plan(root, move["ref"], move["to"], exact=True)
+            self.assertEqual(place_changed_parts(root, [], automatic=refs[::-1]), [])
+
+    def test_row_cannot_block_escape_lane_for_adjacent_ground_via(self):
+        from fusion_offline.edit_placement import _blocks_escape
+        root = self.crowded_edge(.25)
+        root.find(".//signal[@name='S2']").set("name", "GND")
+        pin = next(p for p in placement_check.pads(root) if p.ref == "U1" and p.name == "2")
+        element = root.find(".//element[@name='R1']")
+        element.attrib.update(x="1.75", y=str(pin.y+.95))
+        self.assertTrue(_blocks_escape(root, ["R1"], [pin], (-1, 0)))
+        element.set("y", str(pin.y+1.5))
+        self.assertFalse(_blocks_escape(root, ["R1"], [pin], (-1, 0)))
+
     def test_resistor_between_adjacent_ic_pins_spans_both_in_order(self):
         from test_offline import ClusterPlaceTest
 

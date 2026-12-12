@@ -82,6 +82,20 @@ class CompilerBoardTest(unittest.TestCase):
             "VCC": [("J1", "1"), ("R1", "1")],
         })
 
+    def test_initial_snap_tries_another_grid_point_to_meet_net_class_spacing(self):
+        from fusion_offline import footprints, placement_check
+        self.data["board"]["net_classes"] = [
+            dict(number=3, name="sensitive", width=.3, drill=.4, clearances={"default": 3})]
+        self.data["nets"][1]["class"] = "sensitive"
+        self.data["parts"][1]["board"].update(x=20.32, rotation=180)
+        _, root, _ = self.build()
+        pads = {(p.ref, p.name): p.poly for p in placement_check.pads(root)}
+        self.assertGreaterEqual(footprints.separation(pads["D1", "A"], pads["R1", "1"]), 3 - 1e-6)
+        for ref in ("D1", "R1"):
+            for axis in "xy":
+                steps = float(root.find(f".//element[@name='{ref}']").get(axis)) / 2.54
+                self.assertAlmostEqual(steps, round(steps))
+
     def test_opted_in_placement_improves_connections_and_preserves_bottom_side(self):
         from fusion_offline import placement_check
         from fusion_offline.edit_placement import place_changed_parts

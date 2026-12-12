@@ -103,6 +103,8 @@ def workflow() -> dict:
             "Paired Fusion archive output from matching .fsch and .fbrd templates",
             "Multiple sheets, multi-unit parts, explicit placements, nets, keepouts and pour declarations",
             "Automatic placement of eligible two-pad passives in IC pin order. Use optimize_placement=false to opt out",
+            "Board grid placement, 50 mil schematic symbols and 5 mil routing with local refinement under the same design rules",
+            "Use optimize_layout with passive_options to compare approved smaller library variants before explicit selection",
             "Layer planning favors signals beside ground pours and avoids cutting through foreign power pours",
             "Bounded selected-net routing, immutable routing jobs, offline validation and SVG/HTML review",
             "repair_edited_fusion_pair places new parts and reconnects changed pads on an existing saved pair",

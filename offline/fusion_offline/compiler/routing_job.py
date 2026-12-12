@@ -61,7 +61,7 @@ def _verify_job(path, pin):
                         "input_board_sha256", "candidate_board_sha256", "policy_sha256", "artifacts"}
             or type(data["job_version"]) is not int or data["job_version"] != _JOB_VERSION
             or type(data["router_contract_version"]) is not int
-            or data["router_contract_version"] not in (6, 7, 8, 9, ROUTER_CONTRACT_VERSION)):
+            or data["router_contract_version"] not in (6, 7, 8, 9, 10, ROUTER_CONTRACT_VERSION)):
         raise ValueError("unsupported routing job manifest")
     entries = data["artifacts"]
     if not isinstance(entries, dict) or entries.keys() != _JOB_FILES.keys():
@@ -109,7 +109,8 @@ def _verify_job(path, pin):
                 or (row["termination"] == "routed") != (key in successes)):
             raise ValueError("invalid routing job diagnostics")
     _verify_routes(request["connections"], routes["routes"], routes["provenance"])
-    _verify_board_delta(payloads["input_board"], payloads["candidate_board"], request, routes["provenance"])
+    _verify_board_delta(payloads["input_board"], payloads["candidate_board"], request, routes["provenance"],
+                        check_clearance=data["router_contract_version"] >= 11)
     return job
 
 
@@ -316,7 +317,15 @@ def _verify_routes(connections, routes, provenance):
             raise ValueError(f"invalid saved route geometry for {key}") from error
 
 
-def _verify_board_delta(original, routed, request, provenance):
+def _check_new_copper(source, target, nets):
+    """Recheck the serialized runs independently of the router's sampled search grid."""
+    from ..edit_obstacles import obstructed_runs
+    conflicts = obstructed_runs(source, target, nets=nets)
+    if conflicts:
+        raise ValueError("Routing clearance violation on " + ", ".join(sorted(conflicts)))
+
+
+def _verify_board_delta(original, routed, request, provenance, *, check_clearance=True):
     policy = request["policy"]
     selected, protected = policy.get("selected_nets"), policy.get("protected_nets")
     if any(not isinstance(rows, list) or not all(isinstance(net, str) for net in rows)
@@ -331,7 +340,10 @@ def _verify_board_delta(original, routed, request, provenance):
     expected, owners = _canonical_board(original, provenance)
     if expected != routed:
         raise ValueError("saved board differs from canonical routing provenance")
-    route_owners(ET.fromstring(routed), owners)
+    target = ET.fromstring(routed)
+    route_owners(target, owners)
+    if check_clearance and provenance:
+        _check_new_copper(ET.fromstring(original), target, changed_nets)
 
 
 def plan_routing_job(manifest_path, expected_manifest_sha256, selected_nets=None, *,

@@ -159,8 +159,148 @@ def place_changed_parts(root, refs, *, fixed=(), automatic=()):
     moves = _place(root, elements, sorted(anchors), {})
     targets = _passive_targets(placement_check.pads(root) if moves else initial, elements, selected - anchors)
     order = sorted(targets, key=lambda r: (targets[r].order(), r))
+    moves += _place(root, elements, [r for r in order if targets[r].bypass], targets)
+    rows = _place_rows(root, elements, order, targets)
+    moves += rows
+    placed = {row["ref"] for row in rows}
+    order = [r for r in order if not targets[r].bypass and r not in placed]
     order += sorted(selected - anchors - targets.keys() - automatic)
     return moves + _place(root, elements, order, targets)
+
+
+def _place_rows(root, elements, order, targets):
+    """Fit adjacent terminations as a row, including the real rotated courtyards."""
+    groups = defaultdict(list)
+    for ref in order:
+        t = targets[ref]
+        if not t.bypass and not t.bridge:
+            groups[t.pin.ref, t.direction, parse_rot(elements[ref].get("rot"))[1]].append(ref)
+    moves = []
+    for (ic, direction, mirror), refs in groups.items():
+        if len(refs) < 2:
+            continue
+        # Keep single-pin pull-up/down networks out of the adjacent-pin solver.
+        if len({targets[r].pin.name for r in refs}) != len(refs):
+            continue
+        trial = deepcopy(root)
+        parts = {e.get("name"): e for e in trial.findall("./drawing/board/elements/element")}
+        pads = placement_check.pads(root)
+        own = {r: [p for p in pads if p.ref == r] for r in refs}
+        dx, dy = direction
+        along = lambda x, y: dx * y - dy * x
+        outward = lambda x, y: dx * x + dy * y
+        angles, before = {}, {}
+        for r in refs:
+            t = targets[r]
+            near, far = sorted(own[r], key=lambda p: p.name != t.near)
+            angle = parse_rot(parts[r].get("rot"))[0]
+            turn = math.degrees(math.atan2(dy, dx) - math.atan2(far.y-near.y, far.x-near.x))
+            angles[r] = round(angle + (-turn if mirror else turn), 4) % 360
+            before[r] = math.hypot(near.x-t.pin.x, near.y-t.pin.y)
+            _pose(parts[r], 0, 0, angles[r])
+        local = {p.ref: p for p in placement_check.pads(trial)
+                 if p.ref in own and p.name == targets[p.ref].near}
+        bounds = defaultdict(list)
+        for cy in part_placement._courtyards(trial):
+            if cy.ref in own:
+                bounds[cy.ref].extend(along(x, y) for poly in cy.polygons for x, y in poly)
+        if not all(bounds[r] for r in refs):
+            continue
+        slots = [along(targets[r].pin.x - local[r].x, targets[r].pin.y - local[r].y) for r in refs]
+        depths = [outward(targets[r].pin.x - local[r].x, targets[r].pin.y - local[r].y) for r in refs]
+        # Keep pin escapes free for unrelated signals, with more room for a rail via.
+        pins = {targets[r].pin.name for r in refs}
+        escapes = [p for p in pads if p.ref == ic and p.net and p.name not in pins
+                   and abs(outward(p.x, p.y) - outward(targets[refs[0]].pin.x, targets[refs[0]].pin.y)) < .01]
+        grid, origin = part_placement.placement_grid(root)
+        for pitch in dict.fromkeys((grid, min(grid, .25), min(grid, .05))):
+            # Start at pin pitch. Spread only the congested part of the row and
+            # centre the displaced parts on their pins before snapping to the grid.
+            base = along(*origin)
+            centres = [round((v-base)/pitch) for v in slots]
+            for i, (left, right) in enumerate(zip(refs, refs[1:])):
+                spacing = math.ceil((max(bounds[left])-min(bounds[right]))/pitch - 1e-6)
+                centres[i+1] = max(centres[i+1], centres[i] + spacing)
+            shift = round(sum((v-base)/pitch - c for v, c in zip(slots, centres)) / len(refs))
+            centres = [base + (c+shift)*pitch for c in centres]
+            if max(abs(c-v) for c, v in zip(centres, slots)) > 1.5:
+                continue
+            offset = outward(*origin)
+            candidates = []
+            for gap in (1.5, 1, 2, 2.5, 3):
+                for stagger in (None, 0, 1):
+                    layout, lengths = {}, {}
+                    for i, r in enumerate(refs):
+                        extra = .75 if i % 2 == stagger else 0
+                        u = offset + round((depths[i] + gap + extra - offset) / pitch) * pitch
+                        v = centres[i]
+                        layout[r] = round(dx*u - dy*v, 4), round(dy*u + dx*v, 4)
+                        lengths[r] = math.hypot(u-depths[i], v-slots[i])
+                    if sum(lengths.values()) >= sum(before.values()) - .25:
+                        continue
+                    if any(outward(*layout[r]) <= z for r, z in zip(refs, depths)):
+                        continue
+                    candidates.append((sum(lengths.values()), layout, lengths))
+            tried = set()
+            for _, layout, lengths in sorted(candidates, key=lambda row: row[0]):
+                key = tuple(layout.values())
+                if key in tried:
+                    continue
+                tried.add(key)
+                for r, xy in layout.items():
+                    _pose(parts[r], *xy, angles[r])
+                if escapes and _blocks_escape(trial, refs, escapes, direction):
+                    continue
+                try:
+                    for r, xy in layout.items():
+                        part_placement.plan(trial, r, xy, exact=True)
+                except ValueError:
+                    continue
+                for r, (x, y) in layout.items():
+                    original = elements[r]
+                    at = [float(original.get(k)) for k in "xy"]
+                    _pose(original, x, y, angles[r])
+                    moves.append({"ref": r, "from": at, "to": [x, y], "angle": angles[r],
+                                  "bottom": mirror, "ic_pin": f"{ic}.{targets[r].pin.name}",
+                                  "pad_distance_before_mm": round(before[r], 4),
+                                  "pad_distance_after_mm": round(lengths[r], 4),
+                                  "placement_score_before": round(sum(before.values()), 4),
+                                  "placement_score_after": round(sum(lengths.values()), 4)})
+                    if any(abs((v-o)/grid - round((v-o)/grid)) > 1e-5 for v, o in zip((x,y), origin)):
+                        moves[-1]["off_grid_reason"] = f"crowded {ic} edge, {pitch:g} mm grid"
+                break
+            else:
+                continue
+            break
+    return moves
+
+
+def _blocks_escape(root, refs, pins, direction):
+    from .footprints import separation
+    from .net_classes import _mm
+    from .router import _class_gaps, route_minimums
+    board = root.find("./drawing/board")
+    rules = {p.get("name"): p.get("value") for p in board.findall("./designrules/param")}
+    classes = {s.get("name"): s.get("class", "0") for s in board.findall("./signals/signal")}
+    pads = [p for p in placement_check.pads(root) if p.ref in refs]
+    dx, dy = direction
+    for p in pins:
+        gaps = _class_gaps(root, p.net)
+        width, drill = route_minimums(board, classes.get(p.net, "0"), rules)
+        end = (p.x + dx * 1.5, p.y + dy * 1.5)
+        rail = GROUND.match(p.net) or SUPPLY.match(p.net)
+        for pad in pads:
+            if pad.net == p.net or not (p.sides & pad.sides):
+                continue
+            gap = max(gaps.get(pad.net, 0), _mm(rules.get("mdWireSmd")) or .2)
+            lane = placement_check._stadium(p.x, p.y, *end, max(.25, width)/2)
+            if separation(pad.poly, lane) < gap - 1e-6:
+                return True
+            if rail:
+                land = placement_check._circle(*end, max(.3, drill/2 + .15))
+                if separation(pad.poly, land) < max(gap, _mm(rules.get("mdSmdVia")) or 0) - 1e-6:
+                    return True
+    return False
 
 
 def _place(root, elements, order, targets):
@@ -265,9 +405,8 @@ def _place(root, elements, order, targets):
                         gaps = (1, 1.5, 2, 2.5, 3, 4, 5, 6) if target and (dx, dy) == target.direction else (1, 2, 3)
                         for gap in gaps:
                             x, y = dx * gap - ux, dy * gap - uy
-                            if grid:
-                                pitch, origin = grid
-                                x, y = (round((v - o) / pitch) * pitch + o for v, o in zip((x, y), origin))
+                            pitch, origin = grid
+                            x, y = (round((v - o) / pitch) * pitch + o for v, o in zip((x, y), origin))
                             candidates.add((round(x, 4), round(y, 4), angle))
         ranked = sorted(candidates, key=lambda c: (score(c), math.dist(c[:2], (ox, oy)), c))
         for x, y, angle in ranked:

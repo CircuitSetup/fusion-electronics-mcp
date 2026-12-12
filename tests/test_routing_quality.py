@@ -25,6 +25,96 @@ def stack(setup="(1*2*15*16)"):
 
 
 class TraceQualityTest(unittest.TestCase):
+    def test_exact_pad_approach_can_move_the_long_run_to_the_next_clear_lane(self):
+        for start, goal, top in [((4.017, 16.353), (35.032, 4.285), 15.8667),
+                                 ((4.017, 13.615), (35.032, 13.43), 16.9014)]:
+            with self.subTest(start=start):
+                root = board()
+                for part, pt in zip(root.findall(".//element"), (start, goal)):
+                    part.attrib.update(x=str(pt[0]), y=str(pt[1]))
+                wall = root.find(".//signal[@name='X']/wire")
+                wall.attrib.update(x1="11", x2="11", y1=str(top - 8), y2=str(top), width=".35")
+                r = R.route(root, "S", start, (1,), goal, (1,), budget=RoutingBudget())
+                self.assertFalse(r.problems)
+                self.assertFalse(r.vias)
+                points = r.legs[0][1]
+                self.assertEqual((points[0], points[-1]), (start, goal))
+                self.assertTrue(all(R._seg_dist(11, top, (*a, *b)) >= .5 - 1e-6
+                                    for a, b in zip(points, points[1:])))
+
+    def test_new_copper_checked_against_saved_clearances_including_smd_via(self):
+        from copy import deepcopy
+        from fusion_offline.compiler.routing_job import _check_new_copper
+        source = board()
+        ET.SubElement(source.find(".//designrules"), "param", name="mdSmdVia", value=".8mm")
+        ET.SubElement(source.find(".//elements"), "element", name="C", library="L", package="P", x="11", y="8")
+        # Edge-to-edge gap is .4 mm for the .6 mm via, below the SMD exception.
+        placed = deepcopy(source)
+        ET.SubElement(placed.find(".//signal[@name='S']"), "via", x="12.2", y="8", drill=".3", extent="1-16")
+        with self.assertRaisesRegex(ValueError, "via"):
+            _check_new_copper(source, placed, {"S"})
+        wire = deepcopy(source)
+        ET.SubElement(wire.find(".//signal[@name='S']"), "wire", x1="19.46", x2="19.46",
+                      y1="6", y2="10", width=".2", layer="1")
+        with self.assertRaisesRegex(ValueError, "clearance"):
+            _check_new_copper(source, wire, {"S"})
+
+    def test_fine_slot_cannot_bypass_minimum_width(self):
+        root = board()
+        wall = root.find(".//signal[@name='X']")
+        wall.remove(wall.find("wire"))
+        ET.SubElement(root.find(".//designrules"), "param", name="msWidth", value=".3mm")
+        for a, b in ((.55, 9.54), (19.45, 10.58)):
+            ET.SubElement(wall, "wire", x1="20", x2="20", width=".5", y1=str(a), y2=str(b), layer="1")
+        c = Conn("s", "S", (5, 10), (1,), (35, 10), (1,), .1)
+        result = route_all(root, [c], budget=RoutingBudget(), policies={"S": {"allowed_layers": [1]}})
+        self.assertIn("s", result.failed)
+        self.assertEqual(result.root.findall(".//signal[@name='S']/wire"), [])
+
+    def test_off_center_slot_gets_a_finer_bounded_search_without_narrowing(self):
+        for gap, offset in ((.54, .06), (.50, .06), (.60, .06), (.54, -.071), (.62, .098)):
+            with self.subTest(gap=gap, offset=offset):
+                self._check_slot(gap, offset)
+
+    def _check_slot(self, gap, offset):
+        root = board()
+        for part in root.findall(".//element"):
+            part.set("y", "10")
+            part.set("x", "5" if part.get("name") == "A" else "35")
+        root.find(".//param[@name='mdWireWire']").set("value", "0.15mm")
+        wall = root.find(".//signal[@name='X']")
+        wall.remove(wall.find("wire"))
+        ends = [10 + offset + sign * (gap + .5) / 2 for sign in (-1, 1)]
+        for a, b in zip((.55, 19.45), ends):
+            ET.SubElement(wall, "wire", x1="20", x2="20", width=".5", y1=str(a), y2=str(b), layer="1")
+        c = Conn("s", "S", (5, 10), (1,), (35, 10), (1,), .2)
+        result = route_all(root, [c], budget=RoutingBudget(), policies={"S": {"allowed_layers": [1]}})
+        self.assertFalse(result.failed)
+        route = result.routes["s"]
+        self.assertFalse(route.vias)
+        self.assertLessEqual(route.diagnostics.expanded_nodes, 200000)
+        self.assertEqual(route.diagnostics.attempts, 1)
+        self.assertTrue(all(w == .2 for _, _, w in route.pieces(.2)))
+        for _, pts in route.legs:
+            self.assertEqual((pts[0], pts[-1]), (c.start, c.goal))
+            self.assertTrue(all(R._gentle(a, b, c) for a, b, c in zip(pts, pts[1:], pts[2:])))
+            for p, q in zip(pts, pts[1:]):
+                for y in ends:
+                    self.assertGreaterEqual(R._seg_dist(20, y, (*p, *q)), .50 - 1e-6)
+
+    def test_via_grid_is_shared_between_different_pad_origins(self):
+        from test_routing_budgets import board
+        root = board(wall=True)
+        for x in (5.03, 5.06):
+            r = R.route(root, "S", (x, 10.07), (1,), (35.11, 10.02), (1,), budget=RoutingBudget())
+            self.assertFalse(r.problems)
+            self.assertEqual(len(r.vias), 2)
+            for point in r.vias:
+                for value in point:
+                    self.assertAlmostEqual(value / .127, round(value / .127), places=4)
+            self.assertEqual(r.legs[0][1][0], (x, 10.07))
+            self.assertEqual(r.legs[-1][1][-1], (35.11, 10.02))
+
     def test_smoothing_keeps_gentle_turns_on_both_sides_of_a_shortcut(self):
         grid = R.Grid(board(), "S", .25, None, .25, (5, 10))
         # Pass beneath the vertical wall ending at (20, 2).

@@ -118,7 +118,9 @@ Give your AI assistant the [detailed offline compiler instructions](docs/offline
 
 Pass the final manifest path and hash to `import_eagle_candidate` through MCP. If your assistant uses MCP for the build itself, the offline tools below run the same compiler with Fusion closed. Call `get_offline_compiler_workflow()` to locate the schema and workspace, then use a fresh output directory within that workspace.
 
-The compiler arranges eligible two-pad passives near their ICs in pin order. Set `optimize_placement` to `false` on a placement to opt out. Declare power and ground pours before routing so the router can favor signal paths beside ground and avoid cutting up planes. Use per-net `allowed_layers` to reserve layers and `current` to size traces from the documented load. See [placement and routing guidance](docs/offline-compiler.md#routing-limits-and-saved-jobs).
+The compiler places eligible two-pad passives in pin order near their ICs. It tries the board grid first, checks nearby escape paths and can stagger a crowded row. Set `optimize_placement` to `false` on a placement to opt out. Schematic symbols and wires use a 50 mil grid by default. You can [compare approved smaller passives](docs/offline-compiler.md#compare-smaller-passives) before selecting a revision.
+
+Declare power and ground pours before routing so the router can favor signal paths beside ground and avoid cutting up planes. Use per-net `allowed_layers` to reserve layers and `current` to size traces from the documented load. Tight channels can use a finer routing grid under the same design rules. See [placement and routing guidance](docs/offline-compiler.md#routing-limits-and-saved-jobs).
 
 | Step | MCP tools |
 | --- | --- |

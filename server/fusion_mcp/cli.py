@@ -320,7 +320,7 @@ def _project_parsers(sub):
             if hints[name] is bool:
                 parser.add_argument(flag, action="store_true")
             else:
-                convert = json.loads if name in ("selected_nets", "settings") else int if hints[name] is int else str
+                convert = json.loads if name in ("selected_nets", "settings", "passive_options") else int if hints[name] is int else str
                 required = param.default is inspect.Parameter.empty
                 parser.add_argument(flag, type=convert, required=required, default=None if required else param.default)
 

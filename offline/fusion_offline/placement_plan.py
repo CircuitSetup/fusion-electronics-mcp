@@ -277,7 +277,8 @@ def tidy(root: ET.Element, refs=None, region=None, grid: dict | None = None, cri
     neighbour's pad row or column (as place_inline leaves it) is not snapped or lined up off it
     on that axis. A P/N pair group is dropped as a whole when any member's move is dropped."""
     from .placement_check import resolve_moves
-    active_grid = placement_grid(root)
+    # Existing boards without a saved grid use the per-component tidy pitches.
+    active_grid = placement_grid(root, default=None)
     origin = active_grid[1] if active_grid else (0, 0)
     defaults = dict.fromkeys(DEFAULT_GRID, active_grid[0]) if active_grid else DEFAULT_GRID
     grid = {**defaults, **(grid or {})}

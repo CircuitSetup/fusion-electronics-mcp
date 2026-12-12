@@ -88,7 +88,11 @@ def _context(root):
     class_gaps = {(a.number, b.number): max(a.clearances.get(str(b.number), 0), b.clearances.get(str(a.number), 0))
                   for a in design.classes.values() for b in design.classes.values()}
     lengths = {key: _mm(rules.get(key)) or 0 for key in (
-        "mdWireWire", "mdWirePad", "mdWireSmd", "mdWireVia", "mdPadVia", "mdViaVia", "mdCopperDimension")}
+        "mdWireWire", "mdWirePad", "mdWireSmd", "mdWireVia", "mdPadVia", "mdSmdVia", "mdViaVia", "mdCopperDimension")}
+    if "mdSmdVia" not in rules:
+        lengths["mdSmdVia"] = lengths["mdPadVia"]
+    if "mdWireSmd" not in rules:
+        lengths["mdWireSmd"] = lengths["mdWirePad"]
     maximum_gap = max((*lengths.values(), *class_gaps.values()), default=0)
     shape_keys = frozenset(repr(obstacle) for obstacle in obstacles)
     obstacle_index = _Spatial((o, o.bounds) for o in obstacles
@@ -172,10 +176,11 @@ def _conflicts(context, net, a, b, half, layer, *, via=False):
         if item.net == net:
             continue
         is_via = item.label.startswith("via at")
-        rule = ("mdViaVia" if is_via else "mdPadVia") if via else ("mdWireVia" if is_via else "mdWireSmd" if item.label in context.smds else "mdWirePad")
+        if via:
+            rule = "mdViaVia" if is_via else "mdSmdVia" if item.label in context.smds else "mdPadVia"
+        else:
+            rule = "mdWireVia" if is_via else "mdWireSmd" if item.label in context.smds else "mdWirePad"
         clearance = _clearance(context, net, item.net, rule)
-        if not via and item.label in context.smds:
-            clearance = max(clearance, context.lengths["mdWirePad"])
         radius = half + clearance
         left, bottom, right, top = item.bounds
         if (max(a[0], b[0]) + radius < left or min(a[0], b[0]) - radius > right

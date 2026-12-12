@@ -127,6 +127,46 @@ repeat the same options and revision to resume. Existing `design_store` records 
 data file IDs and an empty output folder. This separate test runs ERC and DRC and changes
 the active editor temporarily. It performs no import, save or board edit.
 
+### Compare smaller passives
+
+On an original compiled project revision, pass `passive_options` to `optimize_layout`
+or supply the same JSON array to `optimize-layout --passive-options`. Each entry groups
+the parts to try together. Reserve at least one of the three attempts for routing the
+original packages on the same nets. Select all nets touching each proposed part.
+
+This synthetic example uses the two-device resistor library from the tests. Replace
+the example identities, source, load, assembly and purchasing data with reviewed values.
+
+```json
+[
+  {
+    "R1": {
+      "device": "SMALL", "original_mpn": "TEST-RESISTOR", "mpn": "TEST-SMALL",
+      "value": "330R", "role": "signal", "profile": "vishay-crcw-0402-reflow",
+      "source": "Test drawing, table 1", "approved": true, "assembly_approved": true,
+      "stock": 100, "quantity": 10, "unit_cost": 0.01, "max_unit_cost": 0.02,
+      "voltage_v": 3.3, "rated_voltage_v": 25, "power_w": 0.01, "derated_power_w": 0.04
+    }
+  }
+]
+```
+
+Use `pull_up`, `pull_down` or `signal` for resistors. For capacitors use `signal` or
+`bypass`, a supported TDK MLCC profile, and `required_uf` and `effective_uf` at worst
+operating bias and temperature in place of the two power fields. Supply the optional
+`technology` name if the variant uses one. The pinned library must contain the new
+device in the same device set with the same pin mapping and its own MPN and JLCPCB code.
+The optimizer checks the supplied limits, smaller pad envelope, supported manufacturer
+land pattern and mask spacing. It relies on your qualification of the actual part,
+including tolerance, derating, assembly process, cost and availability. It leaves
+fixed parts, critical parts such as existing close decouplers, pre-routed parts
+and protected nets alone. The supported profiles stop at 0402.
+
+A package trial must reduce open connections or vias, or save at least 5% and 0.25 mm
+of trace with the same via count, without increasing clearance errors or opens.
+Inspect `package_changes` and both design files before using `select_revision`.
+Check actual mask openings and paste apertures in the native manufacturing output.
+
 ## Compile, route and review from the CLI
 
 Install the base package from the repository root with `python -m pip install .` and make sure
@@ -220,20 +260,28 @@ a fresh output directory, and uses the selection already saved in the job.
 5. Save the spec as UTF-8 JSON without a byte order mark and hash that exact file. Keep the manifest
    paths and SHA-256 values returned by the compiler and use those pins for subsequent operations.
 
-The board template supplies the default placement grid. The compiler tries nearby grid points
-when the requested PCB position conflicts and records any off-grid routing-clearance exception
-in validation. Set `off_grid: true` on a board placement to keep its exact coordinates. Fixed
-placements and pads with explicit preroutes stay at their declared positions. Set `align_50mil`
-to `true` to explicitly configure a 50 mil (1.27 mm) grid in both exports and align schematic
-symbols to it. Supply an explicit `ref` for a part named in nets or placement overrides. Use
+The compiler uses the board template's placement grid and origin, defaulting to 0.25 mm
+when the grid is missing. It tries nearby grid points before allowing a tighter legal
+placement and records the reason for an exception. Set `off_grid: true` on a board
+placement to keep its exact coordinates. Fixed placements and pads with explicit
+preroutes stay at their declared positions.
+
+New schematic symbols, instance origins and wire detours use 50 mil (1.27 mm) spacing.
+Wiring preserves library pin endpoints and can use tighter paths to clear obstacles.
+If a pin is blocked, the compiler can retry the affected symbols and immediate
+neighbors at their original positions. It rechecks all the connections.
+Set `align_50mil` to `true` to explicitly configure both exports with a 50 mil grid.
+Supply an explicit `ref` for a part named in nets or placement overrides. Use
 `ref: null` to allocate the library device prefix for a part without those references.
 
 The compiler uses the requested positions as starting points for movable two-pad resistors,
 capacitors, inductors and ferrite beads (`R`, `C`, `L`, `FB`) connected to IC pins. It places
 bypass capacitors first, favors a supply and return on the same IC, and spreads them across
 available supply pins. It then works along each IC edge in pin order. A pull-up's signal pad
-faces the IC, with the rail end facing out where space allows. The search stays on the assigned
-side and checks the board outline, pad gaps, courtyards and existing copper. On shared nets,
+faces the IC, with the rail end facing out where space allows. For adjacent pins it tries
+a row, spacing the actual rotated courtyards and testing staggered positions and finer
+grids if needed. It reserves room for neighboring pins to escape. The search stays on the
+assigned side and checks the board outline, pad gaps, courtyards and existing copper. On shared nets,
 start each passive close to the intended IC and review the chosen pin in the board preview.
 
 Set `"optimize_placement": false` to skip this step for a part. Set it to `true` to request
@@ -378,6 +426,12 @@ Per-net `allowed_layers` limits traces. Set `via_spans` to the full-stack endpoi
 every layer they cross, including any reserved reference plane. A pre-routed pad-to-via escape
 can serve as the launch point for an inner-layer routing job.
 New routes use horizontal, vertical, and 45-degree segments through the pad and via landings.
+The default search shares a 5 mil grid across nets, using 10 mil for runs over 40 mm.
+When a path is blocked or needs a layer change, the bounded router can try a local
+0.05 mm grid on a common layer. If a straight channel falls between those lines, the
+search can center a line in the available space. Exact pad and tap landings take precedence.
+Refinement uses the same width, clearance, outline, layer and search limits. The saved job checks
+new copper against the board and net-class clearances before promotion.
 The router plans constrained connections before flexible ones. Where choices are comparable it
 gives wider traces room first and closes short connections early. It checks both ends of each
 shortcut to keep turns gentle and avoids adding vias for small detours. It retains the widest
