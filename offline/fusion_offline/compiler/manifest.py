@@ -14,8 +14,8 @@ from .native import NATIVE_FORMATS, read_fusion_xml
 from .paths import _local_path, atomic_directory, atomic_write, normalize_artifact_path, read_pinned_file
 from .roundtrip import DRC_BASELINE_FILENAME, board_rule_snapshot, changed_board_rules
 
-COMPILER_VERSION = "0.4.0"
-_SUPPORTED_COMPILER_VERSIONS = (COMPILER_VERSION, "0.3.0+workflow.35")
+COMPILER_VERSION = "0.5.0"
+_SUPPORTED_COMPILER_VERSIONS = (COMPILER_VERSION, "0.4.0", "0.3.0+workflow.35")
 MANIFEST_FILENAME = "candidate-manifest.json"
 _ARTIFACT_NAMES = {
     "schematic": "candidate.sch", "board": "candidate.brd", "report": "validation.json",

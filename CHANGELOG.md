@@ -1,6 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-12)
+
+### Offline layout
+
+- Place eligible passives in pin order near their ICs and stagger crowded rows.
+- Snap placements, schematic symbols and net routing to default grids with local exceptions for tight spaces.
+- Keep board and net-class rules in force when searching finer routing grids.
+- Plan signal paths around power pours, ground coverage and cutouts in the layer stack.
+- Size traces using documented loads and preserve existing trunk widths during routing.
+- Compare approved smaller passive packages before explicitly selecting a project revision.
+- Load earlier `0.4.0` and `0.3.0+workflow.35` candidates with their original manifest hashes.
+
+The CircuitSetup release uses the existing Fusion add-in 0.14.27 and reload helper 0.2.0.
 
 ### Routing and verification safeguards
 
@@ -10,7 +22,9 @@
 - Reject ambiguous KiCad net mapping and unsupported pad or via geometry. Verify imported routes and schematic component values against their source.
 - Align bundled JLC drill and pad-clearance minimums across classic and native rule files.
 
-### Server-only compiler workflow (0.4.0)
+## 0.4.0
+
+### Server-only compiler workflow
 
 - Compile hash-pinned EAGLE designs into deterministic schematic, board and review artifacts.
 - Save bounded offline routing jobs and promote the reviewed board without rerouting.
