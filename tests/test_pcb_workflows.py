@@ -1,0 +1,207 @@
+"""Exercise the same project from MCP, CLI and offline Python, with a guarded fake Fusion."""
+import asyncio
+import contextlib
+from hashlib import sha256
+import io
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+from zipfile import ZipFile
+
+from fusion_mcp import cli, projects, server
+from fusion_offline.compiler.native import read_fusion_xml
+from test_compiler_schema import minimal_design
+
+
+class WorkflowsTest(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.enterContext(patch.object(projects, "data_dir", lambda *p: str(self.root.joinpath("user", *p))))
+        self.spec = self.root / "design.json"
+        self.spec.write_bytes(json.dumps(minimal_design()).encode())
+        self.sha = sha256(self.spec.read_bytes()).hexdigest()
+        self.directory = self.root / "project"
+
+    def start(self, **kwargs):
+        from fusion_mcp import workflows
+        self.w = workflows
+        return workflows.start_project("Blink", str(self.directory), spec_path=str(self.spec),
+                                       spec_sha256=self.sha, **kwargs)
+
+    def cli(self, *args):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = cli.main(list(args))
+        self.assertEqual(code, 0, stdout.getvalue())
+        return json.loads(stdout.getvalue())
+
+    def test_mcp_and_cli_share_one_portable_history(self):
+        tools = {t.name for t in asyncio.run(server.mcp.list_tools())}
+        names = {"start_project", "prepare_design_edit", "resume_project", "review_design",
+                 "optimize_layout", "compare_revisions", "prepare_manufacturing"}
+        self.assertFalse(names - tools)
+        created = server.start_project("Blink", str(self.directory), spec_path=str(self.spec), spec_sha256=self.sha)
+        uid = created["project_id"]
+        result = self.cli("review-design", "--project", uid)
+        self.assertEqual(result["summary"]["open_connections"], 5)
+        self.assertEqual(result["summary"]["datasheets"], "unverified")
+        self.assertTrue(Path(result["artifacts"]["html"]).is_file())
+        self.assertNotIn("details", result)
+        moved = self.directory.rename(self.root / "moved")
+        self.assertEqual(self.cli("start-project", "--directory", str(moved))["project_id"], uid)
+        resumed = server.resume_project("Blink", detailed=True)
+        self.assertEqual(resumed["revision"], "rev-0001")
+        self.assertTrue(Path(resumed["artifacts"]["html"]).is_relative_to(moved))
+        self.assertIn("details", resumed)
+        self.assertTrue(resumed["next_action"])
+
+    def test_import_journal_is_pinned_and_never_replays_on_resume(self):
+        receipt = self.start()
+        uid = receipt["project_id"]
+        args = [receipt["artifacts"]["manifest"], receipt["manifest_sha256"], "a" * 32, "dest", "test"]
+        with patch("fusion_mcp.candidate_import.import_candidate") as submit:
+            submit.return_value = {"status": "pending", "request_id": args[2]}
+            server.import_eagle_candidate(*args, local_project=uid)
+            self.assertEqual(self.w.resume_project(uid)["pending_imports"], {args[2]: "pending"})
+            self.assertEqual(submit.call_count, 1)
+            with self.assertRaisesRegex(ValueError, "pending"):
+                self.w.optimize_layout(uid, receipt["revision"])
+            submit.return_value = {"status": "state_unknown", "request_id": args[2]}
+            server.import_eagle_candidate(*args, local_project=uid)
+            self.assertEqual(server.import_eagle_candidate(*args, local_project=uid)["status"], "state_unknown")
+            self.assertEqual(submit.call_count, 2)
+
+    def test_interrupted_job_and_selection_guard(self):
+        receipt = self.start()
+        uid, rev = receipt["project_id"], receipt["revision"]
+        with patch("fusion_mcp.project_optimize.plan_routing_job", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                self.w.optimize_layout(uid, rev, max_alternatives=1)
+        self.assertEqual(self.w.resume_project(uid)["status"], "interrupted")
+        with patch("fusion_mcp.project_optimize.requirements.regressions", return_value=["power"]):
+            result = self.w.optimize_layout(uid, rev, max_alternatives=1)
+        self.assertEqual(result["recommended_revision"], rev)
+        self.assertIn("power", str(result["outstanding_issues"]))
+        with self.assertRaisesRegex(ValueError, "accepted"):
+            self.w.optimize_layout(uid, rev, select_revision="rev-0002")
+        self.assertEqual(self.w.resume_project(uid)["revision"], rev)
+
+    def test_adopt_historical_candidate_check_cam_and_pin_report(self):
+        receipt = self.start()
+        original = Path(receipt["artifacts"]["manifest"])
+        index = original.parent / "index.html"
+        before = index.read_bytes()
+        uid = self.w.start_project("Existing", manifest_path=str(original),
+                                   manifest_sha256=receipt["manifest_sha256"])["project_id"]
+        result = self.w.review_design(uid)
+        self.assertNotEqual(index, Path(result["artifacts"]["html"]))
+        self.assertEqual(before, index.read_bytes())
+        with patch("fusion_mcp.project_review.gerbers.check", return_value={"ok": False, "problems": ["missing drill"]}) as cam:
+            output = self.w.prepare_manufacturing(uid, gerbers_path="CAM.zip")
+            self.assertEqual(output["summary"]["gerbers"], "fail")
+            self.assertEqual(cam.call_args.kwargs["copper_layers"], 2)
+        Path(output["artifacts"]["bom"]).write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            self.w.resume_project(uid)
+
+    def test_optimization_requires_selection_and_preserves_input(self):
+        initial = self.start()
+        manifest = Path(initial["artifacts"]["manifest"])
+        before = manifest.read_bytes()
+        uid, base = initial["project_id"], initial["revision"]
+        job = self.w.optimize_layout(uid, base, max_alternatives=1)
+        self.assertEqual(job["revision"], base)
+        self.assertEqual(self.w.resume_project(uid)["revision"], base)
+        best = job["recommended_revision"]
+        self.assertNotEqual(best, base)
+        self.assertEqual(job["alternatives"][0]["summary"]["open_connections"], 0)
+        self.assertEqual(self.w.optimize_layout(uid, base, max_alternatives=1)["recommended_revision"], best)
+        diff = self.cli("compare-revisions", "--project", uid, "--before", base, "--after", best)
+        self.assertEqual(diff["summary"]["open_connections_delta"], -5)
+        self.assertIn("VCC", Path(diff["artifacts"]["html"]).read_text(encoding="utf-8"))
+        chosen = self.w.optimize_layout(uid, base, select_revision=best)
+        self.assertEqual(chosen["revision"], best)
+        self.assertEqual(manifest.read_bytes(), before)
+        with self.assertRaisesRegex(ValueError, "revision"):
+            self.w.optimize_layout(uid, base, select_revision=best)
+        fab = self.w.prepare_manufacturing(uid, best)
+        for key in ("bom", "cpl", "bom_excluded", "cpl_excluded", "report"):
+            self.assertTrue(Path(fab["artifacts"][key]).is_file())
+        self.assertEqual(fab["summary"]["gerbers"], "unverified")
+        self.assertEqual(fab["summary"]["orientation"], "unverified")
+        self.assertNotEqual(fab["status"], "pass")
+
+    def test_optimization_scope_protection_and_source_drift(self):
+        initial = self.start(settings={"protected_nets": ["VCC"]})
+        uid, base = initial["project_id"], initial["revision"]
+        with self.assertRaisesRegex(ValueError, "protected"):
+            self.w.optimize_layout(uid, base, selected_nets=["VCC"])
+        no_work = self.w.optimize_layout(uid, base, selected_nets=[])
+        self.assertEqual(no_work["status"], "skipped")
+        limited = self.w.optimize_layout(uid, base, max_alternatives=3)
+        self.assertLessEqual(len(limited["alternatives"]), 3)
+        self.assertGreaterEqual(limited["alternatives"][0]["summary"]["open_connections"], 1)
+        self.spec.write_bytes(b"changed")
+        self.assertEqual(self.w.resume_project(uid)["status"], "stale")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.w.optimize_layout(uid, base, select_revision=limited["recommended_revision"])
+
+    def test_native_pair_edit_keeps_baseline_and_archives(self):
+        self.start()
+        files = {}
+        with projects.open_project("Blink") as p:
+            for kind, ext in (("board", "brd"), ("schematic", "sch")):
+                path = self.root / ("source.f" + ext)
+                with ZipFile(path, "w") as archive:
+                    archive.writestr("Manifest.dat", b"metadata")
+                    archive.writestr(f"{kind}/electron.BlobParts/ExtFile.test.{ext}",
+                                     p.candidate(p.head).read_artifact(kind))
+                files["source_" + kind] = str(path)
+        uid = self.w.start_project("Edit")["project_id"]
+        edit = self.w.prepare_design_edit(uid, **files)
+        xml = Path(edit["artifacts"]["work_board"])
+        self.assertEqual(Path(edit["artifacts"]["fusion_board"]).read_bytes(), Path(files["source_board"]).read_bytes())
+        original = xml.read_bytes()
+        xml.write_bytes(original.replace(b'dpMaxLengthDifference" value="0.5mm"', b'dpMaxLengthDifference" value="0.8mm"'))
+        with self.assertRaisesRegex(ValueError, "baseline"):
+            self.w.prepare_design_edit(uid, edit["revision"], edited_board=str(xml))
+        xml.write_bytes(original.replace(b"<board>", b"<board><!--adjusted-->"))
+        next_edit = self.w.prepare_design_edit(uid, edit["revision"], edited_board=str(xml))
+        self.assertNotEqual(edit["revision"], next_edit["revision"])
+        self.assertEqual(read_fusion_xml(Path(next_edit["artifacts"]["fusion_board"]).read_bytes(), "board"),
+                         xml.read_bytes())
+        self.assertIsNone(self.w.review_design(uid)["summary"]["import_eligible"])
+
+    def test_live_checks_require_exact_clean_export_and_distinct_versions(self):
+        self.start()
+        uid = self.w.start_project("Linked")["project_id"]
+        with projects.open_project("Blink") as p:
+            xml = {k: p.candidate(p.head).read_artifact(k) for k in ("board", "schematic")}
+        docs = {k: dict(kind=k, name=k, document_id=k, data_file_id="f-" + k,
+                        project_id="P", version=v, saved=True, modified=False)
+                for k, v in (("board", 7), ("schematic", 3))}
+        mock = Mock()
+        mock.bridge.lock.hold.side_effect = lambda *args: contextlib.nullcontext()
+        active = ["board"]
+        mock.context.side_effect = lambda kind=None: dict(active_document=docs[active[0]], target_document=docs.get(kind))
+        mock.export.side_effect = lambda kind, **kw: xml[kind]
+        mock.activate.side_effect = lambda kind, **kw: active.__setitem__(0, kind)
+        mock.errors.return_value = {"errors": []}
+        with patch.object(server, "session", mock):
+            docs["schematic"]["modified"] = True
+            with self.assertRaisesRegex(ValueError, "saved|modified"):
+                self.w.prepare_design_edit(uid, from_fusion=True)
+            docs["schematic"]["modified"] = False
+            result = self.w.prepare_design_edit(uid, from_fusion=True)
+            self.assertNotIn("fusion_board", result["artifacts"])
+            self.assertEqual(self.w.review_design(uid, native_checks=True)["summary"]["native_drc"], "pass")
+            self.assertEqual(active, ["board"])
+            docs["board"]["version"] += 1
+            self.assertEqual(self.w.resume_project(uid, check_fusion=True)["status"], "stale")
+            with self.assertRaisesRegex(ValueError, "changed"):
+                self.w.review_design(uid, native_checks=True)
+            self.assertEqual(mock.run.call_count, 2)

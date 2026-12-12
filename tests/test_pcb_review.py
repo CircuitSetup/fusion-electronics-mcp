@@ -76,3 +76,31 @@ class PCBReviewTest(unittest.TestCase):
                 self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
             self.assertEqual(errors, [])
             browser.close()
+
+    @unittest.skipUnless(importlib.util.find_spec("playwright"), "install Playwright for browser checks")
+    def test_comparison_controls_offline(self):
+        from playwright.sync_api import sync_playwright
+        from fusion_offline.compiler.render import review_model, review_page
+        def model(candidate):
+            return review_model("Before and after", candidate.read_artifact("board"),
+                                candidate.read_artifact("schematic"), json.loads(candidate.read_artifact("report")))
+        job = plan_routing_job(self.base.path, self.base.sha256, ["VCC"])
+        after = promote_routing_job(self.base.path, self.base.sha256, job.path, job.sha256, self.root / "after")
+        report = self.root / "comparison.html"
+        report.write_bytes(review_page(model(after), before=model(self.base),
+            changes=[{"check": "Copper", "net": "VCC", "status": "added", "x_mm": 6, "y_mm": 10}]))
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=os.getenv("REVIEW_CHROMIUM"))
+            page = browser.new_page(offline=True)
+            page.goto(report.as_uri())
+            page.select_option("#revision", "before")
+            self.assertIn("5 open", page.inner_text("#routing-status"))
+            page.select_option("#revision", "overlay")
+            self.assertIn("4 open", page.inner_text("#routing-status"))
+            self.assertTrue(page.locator("#board .added").count())
+            page.click("button[value=changes]")
+            page.click("#items button")
+            self.assertEqual(page.locator("#board .marker").count(), 1)
+            page.keyboard.press("Escape")
+            self.assertEqual(page.locator("#board .marker").count(), 0)
+            browser.close()

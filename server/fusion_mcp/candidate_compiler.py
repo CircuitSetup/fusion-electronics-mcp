@@ -79,6 +79,13 @@ def workflow() -> dict:
         "schema_path": str(Path(__file__).with_name("data") / "offline-design.schema.json"),
         "schema_version": SPEC_VERSION,
         "workspace": str(_workspace()),
+        "project_workflow": [
+            "Use start_project for a pinned spec, an existing candidate or an empty project. Keep the returned ID.",
+            "Use prepare_design_edit for a saved pair. Live XML exports alone cannot provide native archives.",
+            "Use resume_project to verify the revision and pending requests, then review_design to inspect the HTML.",
+            "Use optimize_layout and compare_revisions. Select explicitly with select_revision and expected_revision.",
+            "Use prepare_manufacturing for BOM, CPL and supplied Gerbers. Native acceptance is separate.",
+        ],
         "tool_selection": {
             "default": "Honor the user's workflow choice. Otherwise select the workflow by the task.",
             "new_board": "Build new PCBs offline, including schematic, placement, and routing.",

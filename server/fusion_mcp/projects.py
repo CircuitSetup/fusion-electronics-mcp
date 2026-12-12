@@ -54,19 +54,22 @@ def _read_project(root):
     return Project(root, data)
 
 
-def register(directory):
+def register(directory, *, origins=None):
     """Attach a moved folder. Two different active copies cannot share one identity."""
     root = _local_path(directory)
-    project = _read_project(root)
-    with _lock(project.id):
+    key = _read_project(root).id
+    with _lock(key):
         project = _read_project(root)
+        if project.id != key:
+            raise ValueError("Project identity changed during registration")
         project.verify()
         with _lock("index"):
             index = _index()
             old = index.get(project.id)
             if old and Path(old["root"]) != root and (Path(old["root"]) / "project.json").exists():
                 raise ValueError("A different copy of this project is registered at " + old["root"])
-            index[project.id] = {"name": project.name, "root": str(root)}
+            index[project.id] = {"name": project.name, "root": str(root),
+                                 "origins": origins or (old or {}).get("origins", {})}
             atomic_write(Path(data_dir("project-index.json")), canonical_json_bytes(index))
     return project
 
@@ -90,6 +93,7 @@ def open_project(project, expected_revision=None):
             raise ValueError("Registered project identity changed")
         if expected_revision is not None and p.head != expected_revision:
             raise ValueError(f"Current revision is {p.head}, expected {expected_revision}. Resume before editing.")
+        p.origins = index[key].get("origins", {})
         p.verify()
         yield p
 
@@ -100,6 +104,7 @@ class Project:
         self.data = data
         self.id = data["id"]
         self.name = data["name"]
+        self.origins = {}
 
     @property
     def head(self):
@@ -125,6 +130,42 @@ class Project:
                 read_pinned_file(self.path(f"revisions/{revision}/{file}"), pin, LIMIT)
         if self.head and self.head not in self.data["revisions"]:
             raise ValueError("Missing current revision")
+        for row in self.data["operations"].values():
+            for path, pin in row.get("files", {}).items():
+                read_pinned_file(self.path(path), pin, LIMIT)
+
+    def watch(self, source, pin):
+        self.origins[str(_local_path(source))] = pin
+
+    def save_origins(self):
+        with _lock("index"):
+            index = _index()
+            index[self.id]["origins"] = self.origins
+            atomic_write(Path(data_dir("project-index.json")), canonical_json_bytes(index))
+
+    def drift(self):
+        changed = []
+        for path, pin in self.origins.items():
+            try:
+                read_pinned_file(path, pin, LIMIT)
+            except (OSError, ValueError) as exc:
+                changed.append(str(exc))
+        return changed
+
+    def output(self, folder, revision, files, summary):
+        """Keep generated reports outside immutable candidate directories."""
+        key = uuid4().hex
+        relative = f"{folder}/{revision}-{key}"
+        with atomic_directory(self.path(relative)) as stage:
+            for filename, content in files.values():
+                atomic_write(stage / filename, content)
+        paths = {k: f"{relative}/{name}" for k, (name, _) in files.items()}
+        self.data["operations"][key] = dict(
+            revision=revision, kind=folder, summary=summary, artifacts=paths,
+            files={paths[k]: sha256(raw).hexdigest() for k, (_, raw) in files.items()})
+        self.data["last_output"] = key
+        self.save()
+        return paths
 
     def asset(self, relative):
         return read_pinned_file(self.path(relative), self.data["assets"][relative], LIMIT)
@@ -181,10 +222,13 @@ class Project:
         raw = _read_local_file(source, LIMIT)
         spec = rules.validate(json.loads(raw.decode("utf-8-sig")))
         bundle = {"file": self.store("requirements", raw, ".json", expected), "sources": {}, "devices": {}}
+        self.watch(source, self.data["assets"][bundle["file"]])
 
         def copy(path, folder, pin=None):
             path = _local_path(path)
-            return self.store(folder, _read_local_file(path, LIMIT), path.suffix.lower(), pin)
+            key = self.store(folder, _read_local_file(path, LIMIT), path.suffix.lower(), pin)
+            self.watch(path, self.data["assets"][key])
+            return key
 
         for name, row in spec.get("sources", {}).items():
             manifest = source.parent / row["manifest_path"]
@@ -247,14 +291,17 @@ def create(name, directory=None, *, spec_path=None, spec_sha256=None, requiremen
             raw = read_pinned_file(spec_path, spec_sha256, LIMIT)
             atomic_write(stage / "sources/design.json", raw)
             p.data["assets"]["sources/design.json"] = spec_sha256.lower()
+            p.watch(spec_path, spec_sha256)
             for folder, assets in (("sources", spec.templates.values()), ("libraries", spec.libraries)):
                 for asset in assets:
                     suffix = Path(asset.path).suffix.lower()
                     key = p.store(folder, asset.data, suffix, asset.sha256)
                     p.data["spec_assets"][asset.sha256 + suffix] = key
+                    p.watch(asset.path, asset.sha256)
             p.publish(lambda out: compile_candidate(spec_path, spec_sha256, out / "candidate"), kind="compiled")
         elif manifest_path:
             original = load_candidate_manifest(manifest_path, manifest_sha256)
+            p.watch(original.path, original.sha256)
 
             def adopt(dest):
                 folder = dest / "candidate"
@@ -267,4 +314,4 @@ def create(name, directory=None, *, spec_path=None, spec_sha256=None, requiremen
 
             p.publish(adopt, kind="adopted")
         p.save()
-    return register(root)
+    return register(root, origins=p.origins)

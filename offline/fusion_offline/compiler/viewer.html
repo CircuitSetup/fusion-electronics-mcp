@@ -252,7 +252,8 @@ function render() {
   const s=model.status;
   $("checks").replaceChildren();
   for(const [label,value] of [["Required checks",s.validation],["Placement",s.placements],
-      ["Copper",s.routing_geometry],["Datasheets",s.datasheets],["ERC",s.native_erc],["DRC",s.native_drc],
+    ["Clearance",s.clearance||"unverified"],["Copper",s.routing_geometry],["Electrical",s.electrical||"unverified"],
+    ["Datasheets",s.datasheets],["ERC",s.native_erc],["DRC",s.native_drc],
       ["Manufacturing",s.manufacturing_review],["Import",s.import_eligible==null?"N/A":s.import_eligible?"eligible":"blocked"]]){
     const badge=make("span",null,"badge");
     badge.append(label,make("strong",value,value==="eligible"?"pass":value==="blocked"?"fail":value));

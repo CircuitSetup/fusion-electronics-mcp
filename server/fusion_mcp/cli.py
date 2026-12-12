@@ -306,6 +306,38 @@ def _emit_compiler_result(result):
     return _COMPILER_EXIT_CODES[status]
 
 
+def _project_parsers(sub):
+    import inspect
+    from typing import get_type_hints
+    from .workflows import TOOLS
+
+    for fn in TOOLS:
+        parser = sub.add_parser(fn.__name__.replace("_", "-"), help=fn.__doc__.splitlines()[0], description=fn.__doc__)
+        parser.set_defaults(workflow=fn)
+        hints = get_type_hints(fn)
+        for name, param in inspect.signature(fn).parameters.items():
+            flag = "--" + name.replace("_", "-")
+            if hints[name] is bool:
+                parser.add_argument(flag, action="store_true")
+            else:
+                convert = json.loads if name in ("selected_nets", "settings") else int if hints[name] is int else str
+                required = param.default is inspect.Parameter.empty
+                parser.add_argument(flag, type=convert, required=required, default=None if required else param.default)
+
+
+def _run_project(args):
+    from .bridge import BridgeOpError, BridgeUnavailable
+    from .fusion_lock import FusionBusy
+    from .session import WriteFailed
+    try:
+        result = args.workflow(**{k: v for k, v in vars(args).items() if k not in ("cmd", "workflow")})
+    except (OSError, ValueError, ParseError, KeyError, BridgeOpError, BridgeUnavailable, FusionBusy, WriteFailed) as exc:
+        print(json.dumps({"status": "error", "error": str(exc)}))
+        return 2
+    print(json.dumps(result))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="fusion-electronics-mcp",
                                 description="MCP server for Autodesk Fusion Electronics.")
@@ -318,6 +350,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("tools", help="list the MCP tools")
     sub.add_parser("serve", help="run the MCP server on stdio (the default)")
     _compiler_parsers(sub)
+    _project_parsers(sub)
     argv = sys.argv[1:] if argv is None else argv
     try:
         args = p.parse_args(argv)
@@ -326,6 +359,8 @@ def main(argv: list[str] | None = None) -> int:
             raise
         print(json.dumps({"status": "invalid_input"}))
         return _COMPILER_EXIT_CODES["invalid_input"]
+    if hasattr(args, "workflow"):
+        return _run_project(args)
     if args.cmd in _COMPILER_COMMANDS:
         return _run_compiler(args)
     if args.cmd == "install-addin":
