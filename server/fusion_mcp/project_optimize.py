@@ -4,7 +4,7 @@ from hashlib import sha256
 from time import monotonic
 import xml.etree.ElementTree as ET
 
-from fusion_offline import placement_plan, placement_check, requirements
+from fusion_offline import compiler, placement_plan, placement_check, requirements
 from fusion_offline.compiler.canonical import canonical_digest, canonical_json_bytes
 from fusion_offline.compiler.compile import compile_candidate
 from fusion_offline.compiler.layout_repair import repair_layout
@@ -105,7 +105,7 @@ def _attempt(stage, d, routing, selected, fixed, movable, deadline):
         for part in spec["parts"]:
             position = placements.get(part["ref"], part["board"])
             if position and part["ref"] in movable:
-                position["optimize_placement"] = True
+                position.setdefault("optimize_placement", True)
         raw = canonical_json_bytes(spec)
         source = stage / "variant.json"
         atomic_write(source, raw)
@@ -161,7 +161,8 @@ def optimize(p, selected, count):
     d = Design(p)
     original = Review(d)
     routing, selected, fixed = _scope(original, selected)
-    key = canonical_digest([p.head, d.row["files"], routing, selected, fixed, count, p.data["settings"]])
+    key = canonical_digest([p.head, d.row["files"], routing, selected, fixed, count, p.data["settings"],
+                            compiler.COMPILER_CONTRACT_VERSION, compiler.ROUTER_CONTRACT_VERSION])
     op = p.data["operations"].setdefault(key, dict(kind="optimization", revision=p.head, status="running",
         alternatives=[], rejected=[], accepted=[], attempts=0, recommended_revision=p.head, outcome="skipped"))
     p.data["last_optimization"] = key

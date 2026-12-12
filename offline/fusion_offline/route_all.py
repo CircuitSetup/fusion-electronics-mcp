@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from . import router as RT
 from .junctions import canonicalize_signal
 from .routing_budget import BudgetStop, RoutingBudget, RoutingJob, SearchDiagnostics, SearchProgress
+from .sch_plan import GROUND, SUPPLY
 
 
 @dataclass
@@ -184,7 +185,24 @@ def _bounded_route_all(root, conns, vias, rip_cost, policies, priorities, job, p
 
     progress = {c.id: SearchProgress(job, job.budget.max_vias_per_connection) for c in conns}
     rip_rounds = Counter()
-    queue = deque(sorted(conns, key=lambda c: (-priorities.get(c.net, 0), c.id)))
+    poured = {s.get("name") for s in work.iterfind("./drawing/board/signals/signal")
+              if any(p.get("pour") != "cutout" for p in s.iterfind("polygon"))}
+
+    def order(c):
+        settings = {**options, **policies.get(c.net, {})}
+        layers = settings.get("allowed_layers", settings.get("layers"))
+        can_switch = vias and settings.get("vias", True) and settings.get("via_spans") not in ([], ())
+        flexible = can_switch and (not layers or len(layers) > 1)
+        multi = any(len(set(end).intersection(layers) if layers else end) > 1
+                    for end in (c.start_layers, c.goal_layers))
+        rail = c.net in poured or GROUND.match(c.net) or SUPPLY.match(c.net)
+        width = max(c.width, settings.get("min_width_mm", 0))
+        # Give constrained signals first choice of corridors. A rail launched
+        # from a through hole can span several crossings with one transition.
+        return (-priorities.get(c.net, 0), flexible, multi, bool(multi and rail),
+                -width, math.dist(c.start, c.goal), c.id)
+
+    queue = deque(sorted(conns, key=order))
     while queue:
         c = queue.popleft()
         state = progress[c.id]

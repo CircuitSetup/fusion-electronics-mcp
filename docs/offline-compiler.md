@@ -228,11 +228,19 @@ to `true` to explicitly configure a 50 mil (1.27 mm) grid in both exports and al
 symbols to it. Supply an explicit `ref` for a part named in nets or placement overrides. Use
 `ref: null` to allocate the library device prefix for a part without those references.
 
-Set `"optimize_placement": true` on an individual board placement to let the compiler translate
-and rotate that part after it knows the netlist. It scores actual pad distances on the assigned
-side, favors peers reachable on the same copper layer, and scores a bypass capacitor against
-the supply and return pads of the same IC when available. Fixed placements,
-off-grid overrides, outside-board exemptions and explicit preroutes take precedence.
+The compiler uses the requested positions as starting points for movable two-pad resistors,
+capacitors, inductors and ferrite beads (`R`, `C`, `L`, `FB`) connected to IC pins. It places
+bypass capacitors first, favors a supply and return on the same IC, and spreads them across
+available supply pins. It then works along each IC edge in pin order. A pull-up's signal pad
+faces the IC, with the rail end facing out where space allows. The search stays on the assigned
+side and checks the board outline, pad gaps, courtyards and existing copper. On shared nets,
+start each passive close to the intended IC and review the chosen pin in the board preview.
+
+Set `"optimize_placement": false` to skip this step for a part. Set it to `true` to request
+placement optimization for other movable parts as well. Use `fixed: true` for an exact,
+locked location. The initial placement grid and conflict checks still apply to unlocked parts.
+Off-grid overrides, outside-board exemptions, explicit preroutes, protected nets and critical
+parts such as differential-pair components and members of non-default net classes take precedence.
 
 ## Export edits to an existing Fusion design
 
@@ -370,6 +378,20 @@ Per-net `allowed_layers` limits traces. Set `via_spans` to the full-stack endpoi
 every layer they cross, including any reserved reference plane. A pre-routed pad-to-via escape
 can serve as the launch point for an inner-layer routing job.
 New routes use horizontal, vertical, and 45-degree segments through the pad and via landings.
+The router plans constrained connections before flexible ones. Where choices are comparable it
+gives wider traces room first and closes short connections early. It checks both ends of each
+shortcut to keep turns gentle and avoids adding vias for small detours. It retains the widest
+existing trace on the permitted layers and only narrows a pad escape where clearance requires
+it and the width rules allow it. A positive documented current keeps the full calculated width.
+
+Declare power and ground polygons in `board.pours` before planning the route. The search uses the
+physical stack order, favors signal paths beside solid ground coverage, and accounts for cutouts.
+It penalizes cuts across other nets' pours and keeps through vias clear of foreign outer power
+pours. These preferences leave a legal route available when space is tight. For a four-layer
+stack `[1, 2, 15, 16]` with ground on 2 and power on 15, set a signal's `allowed_layers` to
+`[1, 16]` to keep its traces off both planes. Layer 2 can still guide the top trace as an
+adjacent reference. Include each pour's own layer in its net's allowed layers. Verify actual
+return paths, plane splits, remaining airwires and via capacity after native refill.
 
 Before routing, cross-reference the exact connected ICs' manufacturer datasheets and their pin
 functions. Record the greatest likely simultaneous load on the current path, including combined

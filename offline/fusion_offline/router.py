@@ -18,7 +18,6 @@ import heapq
 import math
 from dataclasses import replace
 from itertools import combinations
-import re
 from array import array
 import xml.etree.ElementTree as ET
 
@@ -26,6 +25,7 @@ import numpy as np
 from dataclasses import dataclass, field
 
 from .junctions import overlapping_runs
+from .sch_plan import GROUND, SUPPLY
 from .routing_budget import MAX_SEARCH_STATES, BudgetStop, RoutingBudget, RoutingJob, SearchDiagnostics, SearchProgress
 from .stitch import Obstacle, _mm, board_obstacles, drill_keepouts, outline_vertices, segments_intersect
 from .net_classes import _mm as rule_mm
@@ -150,12 +150,15 @@ class Grid:
         obs, rules, outline = cache if cache else board_obstacles(root)
         obs = [replace(o, trace_holes=()) if o.trace_holes and o.trace_holes_for[0] != net else o for o in obs]
         self.rules, self.outline, self.net, self.step = rules, outline, net, step
-        self.clear = clearance if clearance is not None else _mm(rules.get("mdWireWire"), 0.2)
+        self.clear = max(clearance or 0.0, _mm(rules.get("mdWireWire"), 0.2 if clearance is None else 0.0))
         self.edge = _mm(rules.get("mdCopperDimension"), 0.3)
-        # a via keeps the design's pad-via / wire-via rules where they are larger (seen: a via
-        # 0.123 mm from a pad against a 0.13 mm pad-via rule)
-        self.via_clear_pad = max(self.clear, _mm(rules.get("mdPadVia"), 0.0))
-        self.via_clear_wire = max(self.clear, _mm(rules.get("mdWireVia"), 0.0))
+        self.gaps = {kind: max(self.clear, rule_mm(rules.get("md" + kind)) or 0.0)
+                     for kind in ("WirePad", "WireSmd", "WireVia", "PadVia", "SmdVia", "ViaVia")}
+        if "mdSmdVia" not in rules:
+            self.gaps["SmdVia"] = self.gaps["PadVia"]
+        if "mdViaVia" not in rules:
+            self.gaps["ViaVia"] = self.gaps["WireVia"]
+        self.class_gaps = _class_gaps(root, net)
         self.half = width / 2
         # neck-down: within each neck circle (cx, cy, r) around a pad the trace may narrow to neck_width
         self.necks = [n for n in necks if neck_width and neck_width < width]
@@ -180,7 +183,8 @@ class Grid:
         bx0, by0, bx1, by1 = min(xs), min(ys), max(xs), max(ys)
         self.outside = lambda x, y: x < bx0 - 1e-6 or x > bx1 + 1e-6 or y < by0 - 1e-6 or y > by1 + 1e-6
         self.layers = layers
-        near = lambda o: _obs_near(o, bx0 - 3, by0 - 3, bx1 + 3, by1 + 3)
+        reach = max(3, max(self.half, self.via_r) + max(*self.gaps.values(), *self.class_gaps.values()))
+        near = lambda o: _obs_near(o, bx0 - reach, by0 - reach, bx1 + reach, by1 + reach)
         others = [o for o in obs if o.net != net and near(o)]
         # traces route_all laid may be crossed at a cost (they get ripped up and re-routed)
         st = soft_tags or set()
@@ -212,12 +216,12 @@ class Grid:
             b = ~inside | (edist < self.edge + self.half)
             for o in self.other:
                 if _layer_ok(o, l):
-                    self._mark(b, o, self.half + self.clear)
+                    self._mark(b, o, self.half + self.trace_gap(o))
             if self.necks:
                 bn = ~inside | (edist < self.edge + self.half_n)
                 for o in self.other:
                     if _layer_ok(o, l):
-                        self._mark(bn, o, self.half_n + self.clear)
+                        self._mark(bn, o, self.half_n + self.trace_gap(o))
                 b = np.where(self._neck_mask(XX, YY), bn, b)
             blocked[l] = b
         vb = ~inside | (edist < self.edge + self.via_r)
@@ -249,7 +253,7 @@ class Grid:
             for l in layers:
                 if _layer_ok(o, l):
                     m = np.zeros(XX.shape, bool)
-                    self._mark(m, o, self.half + self.clear)
+                    self._mark(m, o, self.half + self.trace_gap(o))
                     cost[l][m] += rip_cost
         self._hug = {}
         if hug > 0:
@@ -260,21 +264,81 @@ class Grid:
                 band = np.zeros(XX.shape, bool)
                 for o in self.other + self.ripable:
                     if o.kind == "seg" and not o.is_pad and _layer_ok(o, l):
-                        self._band(band, o, self.half + self.clear, step * 1.01)
+                        self._band(band, o, self.half + self.trace_gap(o), step * 1.01)
                 self._hug[l] = np.where(band, 0.0, hug)
-        for pnet, player, poly in _pours(root):
-            if pnet == net:
-                continue
-            ground = re.match(r"(?i)^(a|d|p)?gnd", pnet)
-            inside_p = _in_poly(poly, XX, YY, checkpoint)
-            if not ground and player in (copper_layers(root)[0], copper_layers(root)[-1]):
-                vb |= inside_p                 # no via punched through another net's outer power pour
-                                               # (inner planes are made for vias to pass)
-            if player in cost:
-                cost[player][inside_p] += plane_cost if ground else pour_cost
+        self._plan_pours(root, XX, YY, cost, vb, plane_cost, pour_cost)
         self.blocked = blocked
         self.via_blocked = vb
         self._cost = cost
+
+    def _plan_pours(self, root, xx, yy, cost, via_blocked, plane_cost, pour_cost):
+        """Use the full physical stack for reference coverage, even on a restricted route.
+
+        A polygon is planning intent only. Never join a route to an assumed fill.
+        """
+        from .pour_clearance import fills
+
+        pours = []
+        cutouts = {}
+        for signal in root.iterfind("./drawing/board/signals/signal"):
+            for polygon in signal.iterfind("polygon"):
+                layer = int(polygon.attrib["layer"])
+                ring = [(float(v.attrib["x"]), float(v.attrib["y"])) for v in polygon.iterfind("vertex")]
+                if polygon.get("pour") == "cutout":
+                    cutouts.setdefault(layer, []).append(ring)
+                else:
+                    pours.append((signal.get("name"), layer, [ring], float(polygon.get("width", 0)) / 2,
+                                  polygon.get("pour", "solid") == "solid"))
+        for fill in fills(root):
+            pours.append((fill["net"], fill["layer"], fill["rings"], 0, not fill.get("curved")))
+        if not pours:
+            return
+        stack = copper_layers(root)
+        ground = {}
+        for name, layer, rings, half, solid in pours:
+            if layer not in stack or name == self.net:
+                continue
+            holes = rings[1:] + cutouts.get(layer, [])
+            mask = _in_poly(rings[0], xx, yy, self.checkpoint)
+            for hole in holes:
+                mask &= ~_in_poly(hole, xx, yy, self.checkpoint)
+            is_ground = GROUND.match(name)
+            if is_ground and solid:
+                if layer not in ground:
+                    ground[layer] = mask
+                else:
+                    ground[layer] |= mask
+            inner = layer in stack[1:-1]
+            if not is_ground and not inner:
+                # Protect the full barrel land at the outside edge and inside cutouts.
+                via_blocked |= mask
+                gap = max(self.gaps["WireVia"], self.class_gaps.get(name, 0))
+                for ring in [rings[0], *holes]:
+                    for a, b in zip(ring, ring[1:] + ring[:1]):
+                        edge = Obstacle("seg", name, False, (*a, *b, half))
+                        self._mark(via_blocked, edge, self.via_radii.get(layer, self.via_r) + gap)
+            if layer in cost:
+                # Avoid splitting a buried plane for a small saving in signal length.
+                penalty = plane_cost * (4 if inner else 1) if is_ground else pour_cost
+                cost[layer][mask] += penalty
+        if not ground or GROUND.match(self.net) or SUPPLY.match(self.net):
+            return
+        for layer in cost:
+            i = stack.index(layer)
+            adjacent = [ground[n] for n in stack[max(0, i - 1):i + 2] if n != layer and n in ground]
+            if adjacent:
+                # Penalize gaps locally. A nearby ground island elsewhere on the board
+                # should not make this entire layer a preferred signal layer.
+                cost[layer][~np.logical_or.reduce(adjacent)] += plane_cost
+            else:
+                cost[layer] += plane_cost
+
+    def trace_gap(self, obstacle):
+        if obstacle.is_pad:
+            kind = "WireSmd" if obstacle.layers else "WirePad"
+        else:
+            kind = "WireVia" if obstacle.is_via else "WireWire"
+        return max(self.gaps.get(kind, self.clear), self.class_gaps.get(obstacle.net, 0))
 
     def via_radius(self, obstacle):
         if not obstacle.layers:
@@ -337,14 +401,19 @@ class Grid:
         return 0 <= i < self.nx and 0 <= j < self.ny and not self.blocked[layer][i, j]
 
 
-def _pours(root):
-    out = []
-    for sg in root.iterfind("./drawing/board/signals/signal"):
-        for pg in sg.iterfind("polygon"):
-            lay = int(pg.get("layer") or 1)
-            lay = 16 if lay in (16, 304) else lay
-            out.append((sg.get("name"), lay, [(float(v.get("x")), float(v.get("y"))) for v in pg.iterfind("vertex")]))
-    return out
+def _class_gaps(root, net):
+    """Class-pair clearances can be declared by either class."""
+    board = root.find("./drawing/board")
+    classes = {s.get("name"): s.get("class", "0") for s in board.iterfind("./signals/signal")}
+    own = classes.get(net, "0")
+    gaps = {}
+    for row in board.iterfind("./classes/class"):
+        for gap in row.iterfind("clearance"):
+            a, b = row.get("number"), gap.get("class")
+            if own in (a, b):
+                other = b if a == own else a
+                gaps[other] = max(gaps.get(other, 0), rule_mm(gap.get("value")) or 0)
+    return {name: gaps[n] for name, n in classes.items() if n in gaps and name != net}
 
 
 def _tht_bodies(root):
@@ -358,7 +427,11 @@ def _tht_bodies(root):
 
 
 def G_via_clear(G, o: Obstacle) -> float:
-    return G.via_clear_pad if o.is_pad else G.via_clear_wire
+    if o.is_pad:
+        kind = "SmdVia" if o.layers else "PadVia"
+    else:
+        kind = "ViaVia" if o.is_via else "WireVia"
+    return max(G.gaps[kind], G.class_gaps.get(o.net, 0))
 
 
 def route_minimums(board, class_number, rules):
@@ -402,7 +475,7 @@ SQ2 = math.sqrt(2)
 def route(root: ET.Element, net: str, start: tuple[float, float], start_layers: tuple,
           goal: tuple[float, float], goal_layers: tuple, width: float = 0.25, clearance: float | None = None,
           prefer_layer: int | None = None, vias: bool = True, via_drill: float | None = None, via_d: float | None = None,
-          step: float = 0.127, turn_cost: float = 0.6, via_cost: float = 8.0, layer_cost: float = 0.15,
+          step: float = 0.127, turn_cost: float = 0.6, via_cost: float | None = None, layer_cost: float = 0.15,
           max_nodes: int = 2_000_000, join_existing: bool = False, margin_mm: float | None = None,
           soft_cost: float = 4.0, tap_exclude: set | None = None, pour_cost: float = 30.0,
           plane_cost: float = 0.25, cache=None, h_weight: float = 1.0, soft_tags: set | None = None,
@@ -416,11 +489,11 @@ def route(root: ET.Element, net: str, start: tuple[float, float], start_layers: 
     it taps where it meets it (Fusion connects a trace ending part-way along another, verified
     on 2705.1.15). Costs per grid step: 1 (or sqrt 2) of length, a 45-degree turn, an extra cost
     inside through-hole pin fields (soft_cost), inside another net's power pour (pour_cost) or
-    ground plane (plane_cost) on that layer; a via costs via_cost.
+    ground plane (plane_cost) on that layer. The default via cost is at least eight
+    steps or 2.5 mm of travel, whichever is greater.
 
-    Neck-down: a trace wider than the pad it starts or ends on (a power trace on a fine-pitch
-    pin) narrows to the pad's short side (or neck_width) within neck_len of the pad, as a person
-    does it; the rest of the run keeps its width."""
+    A wide trace can neck down within neck_len of a narrow pad when full width lacks
+    clearance. The board, class and policy minima still apply to the escape."""
     progress = _progress
     if progress is None and budget is None and max_vias_per_connection is not None:
         budget = RoutingBudget(max_vias_per_connection=max_vias_per_connection)
@@ -459,7 +532,7 @@ def route(root: ET.Element, net: str, start: tuple[float, float], start_layers: 
 def _route(root: ET.Element, net: str, start: tuple[float, float], start_layers: tuple,
           goal: tuple[float, float], goal_layers: tuple, width: float = 0.25, clearance: float | None = None,
           prefer_layer: int | None = None, vias: bool = True, via_drill: float | None = None, via_d: float | None = None,
-          step: float = 0.127, turn_cost: float = 0.6, via_cost: float = 8.0, layer_cost: float = 0.15,
+          step: float = 0.127, turn_cost: float = 0.6, via_cost: float | None = None, layer_cost: float = 0.15,
           max_nodes: int = 2_000_000, join_existing: bool = False, margin_mm: float | None = None,
           soft_cost: float = 4.0, tap_exclude: set | None = None, pour_cost: float = 30.0,
           plane_cost: float = 0.25, cache=None, h_weight: float = 1.0, soft_tags: set | None = None,
@@ -497,6 +570,8 @@ def _route(root: ET.Element, net: str, start: tuple[float, float], start_layers:
     span = math.dist(start, goal)
     if span > 40 and step < 0.25:          # long runs: a coarser grid keeps the search small
         step = 0.254
+    if via_cost is None:
+        via_cost = max(8.0, 2.5 / step)
     m = margin_mm if margin_mm is not None else max(6.0, 0.6 * span)
     window = (min(start[0], goal[0]) - m, min(start[1], goal[1]) - m, max(start[0], goal[0]) + m, max(start[1], goal[1]) + m)
     if checkpoint:
@@ -662,7 +737,7 @@ def _route(root: ET.Element, net: str, start: tuple[float, float], start_layers:
     for o in G.ripable:
         if checkpoint:
             checkpoint()
-        for l, pts in r.legs:
+        for l, pts, size in r.pieces(width):
             if not _layer_ok(o, l):
                 continue
             for a, b in zip(pts, pts[1:]):
@@ -671,7 +746,7 @@ def _route(root: ET.Element, net: str, start: tuple[float, float], start_layers:
                 xs, ys = a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
                 if checkpoint:
                     checkpoint()
-                if (_dist_field(o, xs, ys, checkpoint) < G.half_at(xs, ys) + G.clear - 0.005).any():
+                if (_dist_field(o, xs, ys, checkpoint) < size / 2 + G.trace_gap(o) - 0.005).any():
                     r.conflicts.add(o.tag)
                     break
         for x, y in r.vias:
@@ -699,17 +774,17 @@ def _edge_clear(G, xs, ys, half) -> bool:
     return True
 
 
-def _seg_clear(G, l, a, b) -> bool:
+def _seg_clear(G, l, a, b, *, full_width=False) -> bool:
     n = max(2, int(math.dist(a, b) / 0.05))
     t = np.linspace(0.0, 1.0, n + 1)
     xs, ys = a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
-    h = G.half_at(xs, ys)
+    h = G.half if full_width else G.half_at(xs, ys)
     if not _edge_clear(G, xs, ys, h):
         return False
     for o in G.other + G.ripable:
         if G.checkpoint:
             G.checkpoint()
-        if _layer_ok(o, l) and (_dist_field(o, xs, ys, G.checkpoint) < h + G.clear - 0.005).any():
+        if _layer_ok(o, l) and (_dist_field(o, xs, ys, G.checkpoint) < h + G.trace_gap(o) - 0.005).any():
             return False
     return True
 
@@ -762,7 +837,18 @@ def _split_necks(G, legs):
         if len(cur) >= 2:
             out.append((l, cur))
             widths.append(2 * G.half_n if cur_in else None)
-    return out, widths
+    # The search may use a narrow escape. Restore full copper wherever the actual
+    # path has clearance, then remove the artificial joints at the neck circles.
+    merged, sizes = [], []
+    for (layer, points), width in zip(out, widths):
+        if width and all(_seg_clear(G, layer, a, b, full_width=True) for a, b in zip(points, points[1:])):
+            width = None
+        if merged and merged[-1][0] == layer and sizes[-1] == width and merged[-1][1][-1] == points[0]:
+            merged[-1] = layer, _corners(merged[-1][1] + points[1:], G.checkpoint)
+        else:
+            merged.append((layer, points))
+            sizes.append(width)
+    return merged, sizes
 
 
 def _seg_cost(G, l, a, b) -> float:
@@ -789,6 +875,11 @@ def _corner_options(a, b):
     return [(round(a[0] + sx * m, 4), round(a[1] + sy * m, 4)), (round(b[0] - sx * m, 4), round(b[1] - sy * m, 4))]
 
 
+def _gentle(a, b, c):
+    """On octilinear segments a positive dot product means straight or a 45° turn."""
+    return (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]) > 0
+
+
 def _smooth(G, l, pts):
     """Take out the grid's jogs and staircases: replace runs of corners by one octilinear segment,
     or by two (straight + 45 degrees), where that is clear and costs no more (pin fields, pours)."""
@@ -797,36 +888,39 @@ def _smooth(G, l, pts):
     out = [pts[0]]
     i = 0
     n = len(pts)
+    costs = [0.0]
+    for a, b in zip(pts, pts[1:]):
+        costs.append(costs[-1] + _seg_cost(G, l, a, b))
     while i < n - 1:
-        done = False
-        for j in range(n - 1, i + 1, -1):
+        for j in range(n - 1, i, -1):
             if G.checkpoint:
                 G.checkpoint()
-            old = sum(_seg_cost(G, l, p, q) for p, q in zip(pts[i:j], pts[i + 1:j + 1]))
             a, b = pts[i], pts[j]
-            slack = 0.5                         # a pad exit's first step may sit in its own pin field
-            if _octi(a, b) and _seg_clear(G, l, a, b) and _seg_cost(G, l, a, b) <= old + slack:
+            if j == i + 1 and _octi(a, b):
                 out.append(b)
-                i, done = j, True
+                i = j
                 break
-            for c in _corner_options(a, b):
-                if (math.dist(a, c) > 1e-6 and math.dist(c, b) > 1e-6 and _octi(a, c) and _octi(c, b)
-                        and _seg_clear(G, l, a, c) and _seg_clear(G, l, c, b)
-                        and _seg_cost(G, l, a, c) + _seg_cost(G, l, c, b) <= old + slack):
-                    out += [c, b]
-                    i, done = j, True
-                    break
-            if done:
+            choices = [[a, b]] if _octi(a, b) else [[a, c, b] for c in _corner_options(a, b)]
+            valid = []
+            for path in choices:
+                context = out[-2:-1] + path + pts[j + 1:j + 2]
+                if not all(_gentle(p, q, r) for p, q, r in zip(context, context[1:], context[2:])):
+                    continue
+                if not all(_octi(p, q) and _seg_clear(G, l, p, q) for p, q in zip(path, path[1:])):
+                    continue
+                cost = sum(_seg_cost(G, l, p, q) for p, q in zip(path, path[1:]))
+                if cost <= costs[j] - costs[i] + 0.5:
+                    valid.append((len(_corners(context)), cost, path))
+            if valid:
+                # Count turns at both joins. The first clear elbow can produce
+                # an extra zigzag, or cut a 90° corner into the next segment.
+                out.extend(min(valid, key=lambda row: row[:2])[2][1:])
+                i = j
                 break
-        if not done:
-            a, b = pts[i], pts[i + 1]
-            if not _octi(a, b):
-                for c in _corner_options(a, b):
-                    if _octi(a, c) and _octi(c, b) and _seg_clear(G, l, a, c) and _seg_clear(G, l, c, b):
-                        out.append(c)
-                        break
-            out.append(b)
+        else:
+            # No clear off-grid landing. Leave it for the final geometry check.
             i += 1
+            out.append(pts[i])
     return _corners(out, G.checkpoint)
 
 
@@ -1036,7 +1130,9 @@ def _aim(pts, goal):
 def check_route(G: Grid, r: Route) -> list[str]:
     """Exact clearance check of a route against the other nets' copper and the edge (vectorised
     over sample points every 0.05 mm)."""
-    for l, pts in r.legs:
+    for l, pts, width in r.pieces(G.half * 2):
+        if not all(_gentle(a, b, c) for a, b, c in zip(pts, pts[1:], pts[2:])):
+            return [f"layer {l} has a sharp or reversing turn"]
         for a, b in zip(pts, pts[1:]):
             if G.checkpoint:
                 G.checkpoint()
@@ -1045,16 +1141,16 @@ def check_route(G: Grid, r: Route) -> list[str]:
             n = max(2, int(math.dist(a, b) / 0.05))
             t = np.linspace(0.0, 1.0, n + 1)
             xs, ys = a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
-            if not _edge_clear(G, xs, ys, G.half_at(xs, ys)):
+            if not _edge_clear(G, xs, ys, width / 2):
                 return [f"layer {l} trace crosses the board outline or edge clearance"]
             for o in G.other:
                 if G.checkpoint:
                     G.checkpoint()
                 if not _layer_ok(o, l):
                     continue
-                dd = _dist_field(o, xs, ys, G.checkpoint) - G.half_at(xs, ys)
+                dd = _dist_field(o, xs, ys, G.checkpoint) - width / 2
                 k = int(np.argmin(dd))
-                if dd[k] < G.clear - 0.005:
+                if dd[k] < G.trace_gap(o) - 0.005:
                     return [f"layer {l} near ({xs[k]:.2f}, {ys[k]:.2f}) is {dd[k]:.3f} mm from "
                             f"{o.net or 'a hole/keepout'}"]
     for x, y in r.vias:

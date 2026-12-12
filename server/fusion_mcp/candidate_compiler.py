@@ -102,6 +102,8 @@ def workflow() -> dict:
             "Flat EAGLE schematic/board candidates from local hash-pinned empty templates and EAGLE libraries",
             "Paired Fusion archive output from matching .fsch and .fbrd templates",
             "Multiple sheets, multi-unit parts, explicit placements, nets, keepouts and pour declarations",
+            "Automatic placement of eligible two-pad passives in IC pin order. Use optimize_placement=false to opt out",
+            "Layer planning favors signals beside ground pours and avoids cutting through foreign power pours",
             "Bounded selected-net routing, immutable routing jobs, offline validation and SVG/HTML review",
             "repair_edited_fusion_pair places new parts and reconnects changed pads on an existing saved pair",
             "Horizontal, vertical and 45-degree routing with trace widths sized at 120% of documented load current",
@@ -129,6 +131,9 @@ def workflow() -> dict:
         "drc_baseline": ("Compilation captures the template rules before layout and records the effective rules "
                          "in drc-baseline.json. For an existing PCB, capture the exact saved revision with "
                          "capture-drc-baseline before editing. export-edited-pair checks for rule changes."),
+        "layer_planning": ("Declare the intended power and ground polygons in board.pours before routing. "
+                           "Use allowed_layers per net to reserve planes. A pour outline guides routing only. "
+                           "Check return paths and refill and verify copper in Fusion."),
         "current_evidence": ("Cross-reference the exact connected ICs' manufacturer datasheets and calculate the "
                              "maximum simultaneous load on each routed net. Record expected_a, basis, and datasheet "
                              "locations under routing.policies.<net>.current. Native templates require this evidence "

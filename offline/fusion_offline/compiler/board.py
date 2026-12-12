@@ -393,15 +393,21 @@ def build_board(
         _restrict_polygon(polygon, stack, f"{name} pour")
     overrides = {row["ref"]: row for row in spec.board["placements"]}
     prerouted = {pin["part"] for net in spec.nets if net.get("wires") or net.get("vias") for pin in net["pins"]}
-    optimize = []
+    protected = {pin["part"] for net in spec.nets if net["name"] in spec.routing["protected_nets"]
+                 for pin in net["pins"]}
+    optimize, automatic = [], []
     for part in spec.parts:
         placement = overrides.get(part["ref"], part["board"])
-        if (placement and placement.get("optimize_placement") and part["ref"] not in prerouted
-                and not any(placement.get(key) for key in ("fixed", "off_grid", "allow_outside"))):
+        if (not placement or part["ref"] in prerouted or part["ref"] in protected
+                or any(placement.get(key) for key in ("fixed", "off_grid", "allow_outside"))):
+            continue
+        if placement.get("optimize_placement"):
             optimize.append(part["ref"])
-    if optimize:
+        elif "optimize_placement" not in placement and libraries.parts[part["ref"]].physical:
+            automatic.append(part["ref"])
+    if optimize or automatic:
         from ..edit_placement import place_changed_parts
-        moved = {move["ref"] for move in place_changed_parts(root, optimize)}
+        moved = {move["ref"] for move in place_changed_parts(root, optimize, automatic=automatic)}
         for index, plan in enumerate(placement_plans):
             if plan["ref"] in moved:
                 element = elements.find(f"element[@name='{plan['ref']}']")

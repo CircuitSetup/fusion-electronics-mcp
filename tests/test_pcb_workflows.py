@@ -237,6 +237,15 @@ class WorkflowsTest(unittest.TestCase):
                 self.assertEqual(routing(revision)["selected_nets"], routing(base)["selected_nets"])
                 self.assertEqual(routing(revision)["budget"], routing(base)["budget"])
 
+    def test_optimizer_does_not_replay_results_from_a_previous_router(self):
+        initial = self.start()
+        uid, base = initial["project_id"], initial["revision"]
+        with patch("fusion_offline.compiler.ROUTER_CONTRACT_VERSION", 9):
+            first = self.w.optimize_layout(uid, base, selected_nets=["VCC"], max_alternatives=1)
+        next_run = self.w.optimize_layout(uid, base, selected_nets=["VCC"], max_alternatives=1)
+        self.assertNotEqual(first["recommended_revision"], next_run["recommended_revision"])
+        self.assertEqual(self.w.resume_project(uid)["revision"], base)
+
     def test_one_job_override_keeps_declared_default_nets(self):
         spec = minimal_design()
         spec["routing"]["selected_nets"] = ["GND"]

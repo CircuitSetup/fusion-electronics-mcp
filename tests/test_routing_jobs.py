@@ -169,6 +169,35 @@ class RoutingJobsTest(unittest.TestCase):
         for key in first.data["artifacts"]:
             self.assertEqual(first.read_artifact(key), second.read_artifact(key))
 
+    def test_shared_header_uses_one_layer_change_across_all_five_nets(self):
+        base = self.compile()
+        job = self.plan(base, ["CTRL", "LED_A", "LED_K", "VCC", "GND"])
+        final = self.promote(base, job)
+        self.assertEqual(json.loads(final.read_artifact("report"))["airwires"], 0)
+        routed = ET.fromstring(final.read_artifact("board"))
+        self.assertLessEqual(len(routed.findall(".//signals/signal/via")), 1)
+
+    def test_existing_signal_width_survives_a_new_pass_and_v9_job_is_still_readable(self):
+        spec = minimal_design()
+        spec["nets"][0].update(
+            wires=[{"x1": 4, "y1": 10, "x2": 10, "y2": 10, "width": .2, "layer": 1}],
+            vias=[{"x": 10, "y": 10, "drill": .3, "extent": "1-16"}],
+        )
+        source = self.root / "design.json"
+        raw = json.dumps(spec).encode()
+        source.write_bytes(raw)
+        base = compile_candidate(source, pin(raw), self.root / "base")
+        job = self.plan(base, ["VCC"])
+        with patch.object(self.service, "ROUTER_CONTRACT_VERSION", 9):
+            old = self.plan(base, ["VCC"])
+        self.assertNotEqual(job.path, old.path)
+        self.assertEqual(json.loads(old.read_artifact("request"))["connections"][0]["width"], .25)
+        self.assertEqual(self.promote(base, old, "old").read_artifact("board"), old.read_artifact("candidate_board"))
+        final = self.promote(base, job)
+        self.assertEqual(json.loads(final.read_artifact("report"))["airwires_by_net"]["VCC"], 0)
+        wires = ET.fromstring(final.read_artifact("board")).findall(".//signal[@name='VCC']/wire")
+        self.assertEqual({float(w.get("width")) for w in wires}, {.2})
+
     def test_identical_boards_from_distinct_base_manifests_get_separate_jobs(self):
         first = self.compile("first")
         second = self.compile("second", suffix=b"\n")

@@ -61,7 +61,7 @@ def _verify_job(path, pin):
                         "input_board_sha256", "candidate_board_sha256", "policy_sha256", "artifacts"}
             or type(data["job_version"]) is not int or data["job_version"] != _JOB_VERSION
             or type(data["router_contract_version"]) is not int
-            or data["router_contract_version"] not in (6, 7, 8, ROUTER_CONTRACT_VERSION)):
+            or data["router_contract_version"] not in (6, 7, 8, 9, ROUTER_CONTRACT_VERSION)):
         raise ValueError("unsupported routing job manifest")
     entries = data["artifacts"]
     if not isinstance(entries, dict) or entries.keys() != _JOB_FILES.keys():
@@ -192,8 +192,10 @@ def _request(base, board, selected_nets, prior, *, router_version=None):
                         route_minimums(document, classes[net], rules)[0])
             if router_version >= 7 and "current" in settings:
                 width = max(width, routing_width_mm(settings["current"], copper_by_layer(root), allowed))
-        else:
+        elif router_version == 9:
             width = max(widths[classes[net]] or 0.25, edit_trace_width(root, net, settings))
+        else:
+            width = edit_trace_width(root, net, settings)
         escapes = {}
         if net in signals and set(allowed).intersection(stack[1:-1]):
             for via in signals[net].findall("via"):

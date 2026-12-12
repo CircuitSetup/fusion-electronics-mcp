@@ -101,6 +101,26 @@ class CompilerBoardTest(unittest.TestCase):
                 self.assertEqual(place_changed_parts(after, ["R1"]), [])
                 self.assertEqual(placement_check.pad_gaps(placement_check.pads(after), {}), [])
 
+    def test_unlocked_ic_passive_is_placed_by_default_but_can_be_pinned(self):
+        from fusion_offline.placement_check import pads
+
+        self.data["parts"][2]["ref"] = "U1"
+        for net in self.data["nets"]:
+            for pin in net["pins"]:
+                if pin["part"] == "D1":
+                    pin["part"] = "U1"
+        _, root, _ = self.build()
+        contacts = [p for p in pads(root) if p.net == "LED_A"]
+        self.assertEqual(len(contacts), 2)
+        p, q = contacts
+        self.assertLess((p.x - q.x)**2 + (p.y - q.y)**2, 16)
+        self.data["parts"][1]["board"]["optimize_placement"] = False
+        _, pinned, _ = self.build()
+        self.assertEqual(float(pinned.find(".//element[@name='R1']").get("x")), 15.24)
+        del self.data["parts"][1]["board"]["optimize_placement"]
+        self.data["routing"]["protected_nets"] = ["LED_A"]
+        self.assertEqual(ET.tostring(self.build()[1]), ET.tostring(pinned))
+
     def test_placement_opt_in_preserves_explicit_position_constraints(self):
         for constraint in ("fixed", "off_grid", "allow_outside"):
             with self.subTest(constraint=constraint):

@@ -88,7 +88,7 @@
         "fixed": {"type":"boolean"},
           "allow_outside": {"type":"boolean","default":false},
           "off_grid": {"type":"boolean","default":false},
-          "optimize_placement": {"type":"boolean","default":false}
+          "optimize_placement": {"type":"boolean","description":"Omit for automatic placement of eligible two-pad passives by their IC pins. Set false to skip optimization or true to request it for this part."}
       }
     },
     "part": {
@@ -185,7 +185,7 @@
               "fixed": {"type":"boolean"},
           "allow_outside": {"type":"boolean","default":false},
           "off_grid": {"type":"boolean","default":false},
-          "optimize_placement": {"type":"boolean","default":false}
+          "optimize_placement": {"type":"boolean","description":"Omit for automatic placement of eligible two-pad passives by their IC pins. Set false to skip optimization or true to request it for this part."}
             }
           }
         },
