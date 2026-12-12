@@ -216,7 +216,7 @@ def _run_compiler(args):
     try:
         from fusion_offline.compiler.compile import compile_candidate
         from fusion_offline.compiler.manifest import load_candidate_manifest
-        from fusion_offline.compiler.render import render_candidate
+        from fusion_offline.compiler.render import candidate_status, render_candidate
         from fusion_offline.compiler.routing_job import plan_routing_job, promote_routing_job
 
         if args.cmd == "capture-drc-baseline":
@@ -255,7 +255,8 @@ def _run_compiler(args):
                                        output_directory=args.output_directory)
                 diagnostics = json.loads(job.read_artifact("diagnostics"))
                 result = _compiler_result(job, _routing_status(diagnostics))
-                return _emit_compiler_result(dict(result, diagnostics=diagnostics))
+                return _emit_compiler_result(dict(result, diagnostics=diagnostics,
+                                                  routing_skipped=not diagnostics, attempted=len(diagnostics)))
         elif args.cmd == "render-candidate":
             candidate = render_candidate(args.manifest, args.manifest_sha256)
         else:
@@ -263,6 +264,7 @@ def _run_compiler(args):
 
         data = candidate.data
         result = _compiler_result(candidate, data["status"])
+        result["review"] = candidate_status(candidate)
         for kind in ("board", "schematic"):
             entry = data["artifacts"].get(f"fusion_{kind}", data["artifacts"][kind])
             result[f"{kind}_path"] = str(candidate.path.parent / entry["path"])

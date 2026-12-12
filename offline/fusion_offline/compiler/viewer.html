@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>PCB review · Fusion Electronics</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f3f6f8,#12171e);--paper:light-dark(white,#1c242d);--ink:light-dark(#172b3a,#edf5fb);
+--muted:light-dark(#556777,#b6c6d5);--edge:light-dark(#d6e0e6,#384654);--accent:light-dark(#006d67,#7bddc8);
+--wash:light-dark(#e1f4f0,#133934);--warn:light-dark(#975000,#ffc179);--bad:light-dark(#ab3045,#ffa0ac)}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:var(--bg);font:14px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+header,.row,nav,.tools,#layers,.checks,footer,.badge{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+header,.checks,footer{padding:13px 2vw;background:var(--paper);border-bottom:1px solid var(--edge)}
+header{justify-content:space-between;gap:14px}h1,h2,p{margin:0}h1{font-size:19px;letter-spacing:-.025em;overflow-wrap:anywhere}h2{font-size:15px}
+small,.muted,summary{color:var(--muted);font-size:12px}strong{font-weight:600}button,select,input{font:inherit;color:inherit;padding:6px 10px;background:var(--paper);border:1px solid var(--edge);border-radius:6px;max-width:100%}
+button,select,summary,label{cursor:pointer}button:hover,button[aria-pressed=true]{color:var(--accent);background:var(--wash)}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--accent)}
+#logo{border:2px solid var(--accent);border-radius:7px;width:34px;height:34px;display:grid;place-items:center;color:var(--accent);font:bold 16px monospace}
+.checks{gap:12px 22px;font-size:13px}.badge{gap:6px}.pass{color:var(--accent)}.unverified{color:var(--warn)}.fail{color:var(--bad)}
+main{display:grid;grid-template-columns:minmax(0,1fr) minmax(305px,25vw);gap:15px;padding:15px 2vw}
+section,aside{min-width:0}section,aside,details{background:var(--paper);border:1px solid var(--edge);border-radius:10px;overflow:hidden}
+.tools,nav,#layers,.inset,details{padding:12px 14px}.tools{justify-content:space-between}#layers{gap:7px 16px;color:var(--muted);font-size:13px}
+#layers input{vertical-align:middle;margin:0 4px 2px 0;accent-color:var(--accent)}
+#stage{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));background:var(--edge);gap:1px;border-block:1px solid var(--edge)}
+.pane{min-width:0;position:relative;overflow:hidden;background-color:#fcfdfd;background-image:radial-gradient(#d6e2e7 .7px,transparent .7px);background-size:16px 16px}
+.pane>svg{display:block;width:100%;height:clamp(340px,56vh,750px);touch-action:none;cursor:grab;user-select:none}
+.pane>svg:active{cursor:grabbing}.pane [data-net],.pane [data-ref]{cursor:crosshair}
+.pane .fade{opacity:.14}.pane .hit{filter:drop-shadow(0 0 .08px #168f92)}
+#board .hit:is(path,circle,line){stroke:#008580!important;stroke-width:.32px}
+#board #pads .hit{fill:#ffd067!important}#schematic .hit :is(line,path,polyline),#schematic polyline.hit{stroke:#006cdb!important;stroke-width:2px}
+#board #layer-legend,#board #routing-diagnostics text{display:none}
+#board .added,#board .removed{stroke:#04755b!important;stroke-width:.32px;fill-opacity:.7}
+#board .removed{stroke:#c22946!important;stroke-dasharray:.4 .2;pointer-events:none}
+#board .airwire{fill:none;stroke:#ad661f;stroke-width:.14;stroke-dasharray:.4 .3}
+#board .marker{stroke:#b21f43;stroke-width:.18;fill:#e4475522;pointer-events:none}
+#selection{overflow-wrap:anywhere}#sheet{max-width:240px}nav{gap:4px;border-block:1px solid var(--edge)}nav button{border:0;flex:1;padding:6px;font-weight:500}
+#search{width:calc(100% - 24px);margin:12px}#items{max-height:56vh;overflow:auto}
+#items>*{display:block;width:100%;border:0;border-top:1px solid var(--edge);border-radius:0;text-align:left;padding:10px 14px;overflow-wrap:anywhere}
+#items .row{justify-content:space-between}#items small{display:block;margin-top:4px}
+#items button:focus-visible{outline-offset:-3px}#routing-status{font-weight:600;font-size:19px;letter-spacing:-.02em}
+details{margin:0 2vw 16px}summary{font-size:14px}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;overflow:auto}
+a{color:var(--accent);overflow-wrap:anywhere}footer{background:transparent;border:0;font-size:12px;color:var(--muted)}
+[hidden]{display:none!important}
+@media(max-width:950px){main{grid-template-columns:1fr}.pane>svg{height:43vh;min-height:245px}.tools{gap:8px}#items{max-height:52vh}}
+@media(max-width:550px){header,.checks{padding:12px}.checks{gap:8px 14px}main{padding:9px}.tools{padding:10px}.row{gap:6px}.pane>svg{height:33vh}#sheet{max-width:100%}button{min-height:38px}}
+</style>
+<header>
+  <div class="row"><span id="logo" aria-hidden="true">⌁</span><div><h1 id="name">PCB review</h1><small id="size"></small></div></div>
+  <div class="row"><select id="revision" aria-label="Compare revisions" hidden><option value="current">After</option><option value="before">Before</option><option value="overlay">Overlay changes</option></select>
+    <label>Theme <select id="theme"><option value="light dark">System</option><option>Light</option><option>Dark</option></select></label></div>
+</header>
+<div class="checks" id="checks"></div>
+<main>
+<section aria-label="Design">
+  <div class="tools">
+    <div class="row" id="views"><button value="board" aria-pressed="true">Board</button><button value="schematic">Schematic</button><button value="both">Both</button></div>
+    <select id="sheet" aria-label="Schematic sheet" hidden></select>
+    <div class="row"><button id="zoom-out" aria-label="Zoom out">−</button><span id="scale">100%</span><button id="zoom-in" aria-label="Zoom in">+</button><button id="fit">Fit</button></div>
+  </div>
+  <div id="stage"><div class="pane" id="board"></div><div class="pane" id="schematic" hidden></div></div>
+  <div id="layers"></div>
+  <div class="inset row"><strong id="selection" aria-live="polite">All nets</strong><button id="clear" hidden>Clear</button>
+  <small id="hint">Scroll to zoom · Drag to pan · 0 to fit · Esc to clear</small></div>
+</section>
+<aside aria-label="Inspection">
+  <div class="inset"><div id="routing-status"></div><p id="routing-detail" class="muted"></p></div>
+  <nav><button value="nets" aria-pressed="true">Nets</button><button value="findings">Findings</button><button value="changes" hidden>Changes</button></nav>
+  <input type="search" id="search" placeholder="Find a net, part or check" aria-label="Filter inspector">
+  <div id="items"></div>
+</aside>
+</main>
+<details><summary>Sources and reports</summary><p><!--SHEETS--></p><div class="row"><!--SOURCES--></div><pre id="summary"></pre></details>
+<footer id="native">Native Fusion ERC/DRC has not yet run. Offline results alone do not establish manufacturing readiness.</footer>
+<script id="model" type="application/json"><!--MODEL--></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const data = JSON.parse($("model").textContent);
+let model = data.current, tab = "nets", view = "board", zoom = 1, selected = {};
+const panes = [$("board"), $("schematic")];
+const make = (tag, text, cls) => {
+  const el = document.createElement(tag);
+  if (text != null) el.textContent = text;
+  if (cls) el.className = cls;
+  return el;
+};
+const svgNode = (tag, attrs) => {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, val] of Object.entries(attrs)) el.setAttribute(key, val);
+  return el;
+};
+function drawing(xml) {
+  const doc = new DOMParser().parseFromString(xml, "image/svg+xml");
+  return document.importNode(doc.documentElement, true);
+}
+function setView(value) {
+  view = value;
+  $("board").hidden = $("layers").hidden = view === "schematic";
+  $("schematic").hidden = $("sheet").hidden = view === "board";
+  for (const b of $("views").children) b.setAttribute("aria-pressed", b.value === view);
+}
+function camera(scale, center) {
+  zoom = Math.min(64, Math.max(.5, scale));
+  $("scale").textContent = Math.round(zoom * 100) + "%";
+  for (const pane of panes) {
+    const svg = pane.firstElementChild;
+    const [x,y,w,h] = pane.bounds;
+    const [cx,cy] = center && pane === $("board") ? center : pane.center;
+    pane.center = [cx,cy];
+    svg.setAttribute("viewBox", [cx-w/zoom/2,cy-h/zoom/2,w/zoom,h/zoom].join(" "));
+  }
+}
+function fit() {
+  for (const pane of panes) {
+    const [x,y,w,h] = pane.bounds;
+    pane.center = [x+w/2, y+h/2];
+  }
+  camera(1);
+}
+function mount(pane, xml) {
+  const svg = drawing(xml);
+  pane.replaceChildren(svg);
+  const box = svg.dataset.geometryBox || svg.getAttribute("viewBox");
+  pane.bounds = box.split(/\s+/).map(Number);
+  const [x,y,w,h] = pane.bounds;
+  pane.center = [x+w/2,y+h/2];
+  svg.setAttribute("aria-label",pane.id === "board" ? "PCB layout" : "Schematic drawing");
+  svg.setAttribute("role","img");
+  let start, moved;
+  svg.onpointerdown = e => { start = [e.clientX,e.clientY,...pane.center,e.target]; moved=false; svg.setPointerCapture(e.pointerId); };
+  svg.onpointermove = e => {
+    if (!start) return;
+    const dx=e.clientX-start[0], dy=e.clientY-start[1];
+    if (Math.hypot(dx,dy)<3 && !moved) return;
+    moved=true;
+    const k=svg.getScreenCTM().a;
+    pane.center=[start[2]-dx/k,start[3]-dy/k];
+    camera(zoom);
+  };
+  svg.onpointercancel = () => { start=null; };
+  svg.onpointerup = () => {
+    const target = start && start[4];
+    start=null;
+    if (!target || moved) return;
+    const hit=target.closest("[data-net],[data-ref]");
+    if (!hit) return highlight({});
+    const ref=hit.closest("[data-ref]")?.dataset.ref;
+    const pad=hit.dataset.pad;
+    const pads=hit.dataset.pads?.split(" ").filter(Boolean).map(p=>ref+"."+p);
+    highlight({net:hit.dataset.net,ref:ref || hit.dataset.part,pad,pads,pin:hit.dataset.pin});
+  };
+  svg.onwheel=e=>{
+    e.preventDefault();
+    const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse());
+    const next=Math.min(64,Math.max(.5,zoom*(e.deltaY<0?1.25:.8)));
+    pane.center=[p.x+(pane.center[0]-p.x)*zoom/next,p.y+(pane.center[1]-p.y)*zoom/next];
+    camera(next);
+  };
+  return svg;
+}
+function mountSheet() {
+  mount($("schematic"),model.sheets[Number($("sheet").value)].svg);
+  camera(zoom);
+}
+function highlight(selection,follow=true) {
+  selected=selection;
+  const {net,ref,pad,pin,pads}=selected;
+  if (follow && (ref || net)) {
+    const index=model.sheets.findIndex(s => ref ? s.refs.includes(ref) : s.nets.includes(net));
+    if (index>=0 && index!==Number($("sheet").value)) { $("sheet").value=String(index); mountSheet(); }
+  }
+  const active=!!(ref||net||pad);
+  for(const pane of panes) {
+    for (const el of pane.querySelectorAll("[data-ref],[data-net]")) {
+      const d=el.dataset;
+      const related=net && d.net===net || ref && (d.ref===ref || d.part===ref) ||
+        pad && d.pad===pad || pads?.includes(d.pad) ||
+        (d.pads && d.pads.split(" ").some(p=>pad===el.closest("[data-ref]")?.dataset.ref+"."+p));
+      const child=el.hasAttribute("data-ref") && el.querySelector("[data-net]");
+      el.classList.toggle("hit",!!related);
+      el.classList.toggle("fade",active&&!related&&!child);
+    }
+  }
+  for(const b of $("items").querySelectorAll("[data-net]")) b.setAttribute("aria-pressed",b.dataset.net===net);
+  $("selection").textContent=[pad || (pin ? ref+"."+pin : ref),net].filter(Boolean).join(" · ") || "All nets";
+  $("clear").hidden=!active;
+}
+function layerControls(svg) {
+  $("layers").replaceChildren();
+  const toggles = new Map();
+  for(const {id,name} of [...model.layers,{id:"air",name:"Airwires"},{id:"parts",name:"Components"}]){
+    const label=make("label"), input=make("input");
+    input.type="checkbox"; input.value=id; input.checked=true;
+    label.append(input,name); $("layers").append(label);
+    toggles.set(String(id),input);
+    input.onchange=()=>{
+      for(const e of svg.querySelectorAll("[data-layer]")) {
+        const ids=e.dataset.layer.split(",");
+        e.style.display=ids.some(n=>!toggles.has(n)||toggles.get(n).checked)?"":"none";
+      }
+      svg.querySelector("#parts").style.display=toggles.get("parts").checked?"":"none";
+    };
+  }
+}
+function overlay(svg) {
+  const old=drawing(data.before.board);
+  const nodes=":is(#routes,#pads,#vias,#pours,#parts,#outline) > *";
+  const previous=new Map([...old.querySelectorAll(nodes)].map(n=>[n.outerHTML,n]));
+  for(const el of svg.querySelectorAll(nodes)) if(!previous.delete(el.outerHTML)) el.classList.add("added");
+  for(const el of previous.values()) {
+    el.classList.add("removed"); el.removeAttribute("id"); svg.append(el);
+  }
+  $("hint").textContent="Green solid · added     Red dashed · removed";
+}
+function renderList() {
+  const box=$("items"), q=$("search").value.trim().toLowerCase();
+  box.replaceChildren();
+  const rows=tab==="changes" ? data.changes : model[tab];
+  for(const row of rows) {
+    if (!JSON.stringify(row).toLowerCase().includes(q)) continue;
+    const line=make("button"), top=make("span",null,"row");
+    const net=tab==="nets" ? row.name : row.net;
+    const status=tab==="nets" ? (row.open==null ? "Unverified" : row.open ? row.open+" open" : "Connected") : row.status;
+    top.append(make("strong",row.name || row.check.replaceAll("_"," ")),
+      make("span",status,tab==="nets" ? (row.open===0 ? "pass" : "unverified") : row.status));
+    line.append(top);
+    if(tab==="nets") {
+      line.append(make("small", [row.length+" mm", row.widths.length ? "Width "+row.widths.join(", ")+" mm" : "",
+        row.vias+" vias",row.plane==="unverified"?"Fill unverified":""].filter(Boolean).join(" · ")));
+      for(const link of row.links) line.append(make("small",link.pads.join(" ↔ ")));
+    } else if(row.detail) line.append(make("small",row.detail));
+    if(net) line.dataset.net=net;
+    line.onclick=()=>{
+      if(Number.isFinite(row.x_mm)&&Number.isFinite(row.y_mm)) {
+        setView("board");
+        $("board").querySelector(".marker")?.remove();
+        $("board").firstElementChild.append(svgNode("circle",{class:"marker",cx:row.x_mm,cy:-row.y_mm,r:1.2}));
+        camera(4,[row.x_mm,-row.y_mm]);
+      }
+      highlight({net,ref:row.ref});
+    };
+    box.append(line);
+  }
+  if(!box.children.length) box.append(make("p","No matching items","muted"));
+  highlight(selected,false);
+}
+function render() {
+  model=$("revision").value==="before"?data.before:data.current;
+  $("name").textContent=model.title;
+  $("size").textContent=[model.size ? model.size.join(" × ")+" mm" : "Size unverified",model.layers.length+" layers",
+    model.parts+" parts",model.nets.length+" nets"].join(" · ");
+  const s=model.status;
+  $("checks").replaceChildren();
+  for(const [label,value] of [["Required checks",s.validation],["Placement",s.placements],
+      ["Copper",s.routing_geometry],["Datasheets",s.datasheets],["ERC",s.native_erc],["DRC",s.native_drc],
+      ["Manufacturing",s.manufacturing_review],["Import",s.import_eligible==null?"N/A":s.import_eligible?"eligible":"blocked"]]){
+    const badge=make("span",null,"badge");
+    badge.append(label,make("strong",value,value==="eligible"?"pass":value==="blocked"?"fail":value));
+    $("checks").append(badge);
+  }
+  $("native").hidden=s.native_erc!=="unverified"||s.native_drc!=="unverified";
+  $("routing-status").textContent=s.open_connections+" open connection"+(s.open_connections===1?"":"s");
+  $("routing-detail").textContent="Routing "+s.routing+" · "+s.attempted+" attempted"+
+      (s.awaiting_fill?" · "+s.awaiting_fill+" awaiting native fill":"");
+  const svg=mount($("board"),model.board);
+  $("hint").textContent="Scroll to zoom · Drag to pan · 0 to fit · Esc to clear";
+  if($("revision").value==="overlay") overlay(svg);
+  for(const net of model.nets) for(const {a,b} of net.links)
+    svg.append(svgNode("line",{x1:a[0],y1:a[1],x2:b[0],y2:b[1],"data-layer":"air","data-net":net.name,class:"airwire","pointer-events":"none"}));
+  layerControls(svg);
+  $("sheet").replaceChildren();
+  model.sheets.forEach((sheet,i)=>$("sheet").add(new Option(sheet.name,i)));
+  mountSheet(); fit(); renderList();
+  $("summary").textContent=JSON.stringify(data.summary||s,null,2);
+}
+$("theme").onchange=e=>document.documentElement.style.colorScheme=e.target.value.toLowerCase();
+$("sheet").onchange=()=>{mountSheet();highlight(selected,false)};
+$("revision").hidden=!data.before;
+$("revision").onchange=render;
+$("search").oninput=renderList;
+$("zoom-in").onclick=()=>camera(zoom*1.25);
+$("zoom-out").onclick=()=>camera(zoom*.8);
+$("fit").onclick=fit;
+$("clear").onclick=()=>{highlight({});$("board").querySelector(".marker")?.remove()};
+for(const b of $("views").children) b.onclick=()=>setView(b.value);
+for(const b of document.querySelectorAll("nav button")){
+  if(b.value==="changes") b.hidden=!data.changes;
+  b.onclick=()=>{
+    tab=b.value;
+    for(const peer of b.parentNode.children) peer.setAttribute("aria-pressed",peer===b);
+    $("search").value=""; renderList();
+  };
+}
+document.addEventListener("keydown",e=>{
+  if(e.ctrlKey||e.altKey||e.metaKey||e.target.matches("select,input"))return;
+  const id={"+":"zoom-in","=":"zoom-in","-":"zoom-out","0":"fit","Escape":"clear"}[e.key];
+  if(id) $(id).click();
+  const delta={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];
+  if(delta) {
+    e.preventDefault();
+    for(const pane of panes) pane.center=pane.center.map((v,i)=>v+delta[i]*pane.bounds[2+i]/zoom/10);
+    camera(zoom);
+  }
+});
+render();
+</script>
+</html>

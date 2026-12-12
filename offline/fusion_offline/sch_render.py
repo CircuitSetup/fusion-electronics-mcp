@@ -19,7 +19,7 @@ def _readable(angle: float) -> float:
 
 
 def render_svg(d, geo: dict, values: dict, supply_geo: dict, scale: float = 4.0, title: str = "",
-               pad: float = 6.0, *, junctions=None) -> str:
+               pad: float = 6.0, *, junctions=None, identities=None) -> str:
     x0, y0, x1, y1 = d.extent()
     x0, y0, x1, y1 = x0 - pad, y0 - pad, x1 + pad, y1 + pad + (6 if title else 0)
     W, H = (x1 - x0) * scale, (y1 - y0) * scale
@@ -31,7 +31,7 @@ def render_svg(d, geo: dict, values: dict, supply_geo: dict, scale: float = 4.0,
         o.append(f'<text x="{X(x0 + pad)}" y="{Y(y1 - 4)}" font-size="{3.2 * scale}" font-weight="700" fill="{TXT}">'
                  f'{html.escape(title)}</text>')
 
-    def draw_geo(g, x, y, rot, mir, texts: dict, color=SYM):
+    def draw_geo(g, x, y, rot, mir, texts: dict, color=SYM, pins=None):
         for p in g.prims:
             k = p[0]
             if k == "wire":
@@ -71,6 +71,10 @@ def render_svg(d, geo: dict, values: dict, supply_geo: dict, scale: float = 4.0,
                 o.append(f'<text x="{X(t[0])}" y="{Y(t[1])}" font-size="{p[3] * scale:.1f}" fill="{col}" '
                          f'text-anchor="{anchor}" transform="rotate({-ang} {X(t[0])} {Y(t[1])})">{html.escape(s)}</text>')
         for pn in g.pins.values():
+            if pins is not None:
+                net, pads = pins.get(pn.name, ("", ""))
+                o.append(f'<g data-pin="{html.escape(pn.name)}" data-net="{html.escape(net)}" '
+                         f'data-pads="{html.escape(pads)}">')
             a = transform(pn.x, pn.y, x, y, rot, mir)
             b = transform(pn.x - pn.ox * pn.length, pn.y - pn.oy * pn.length, x, y, rot, mir)
             o.append(f'<line x1="{X(a[0])}" y1="{Y(a[1])}" x2="{X(b[0])}" y2="{Y(b[1])}" stroke="{PIN}" '
@@ -82,8 +86,17 @@ def render_svg(d, geo: dict, values: dict, supply_geo: dict, scale: float = 4.0,
                 o.append(f'<text x="{X(ix)}" y="{Y(iy) + 0.55 * scale}" font-size="{1.5 * scale:.1f}" fill="{TXT}" '
                          f'text-anchor="{anchor}">{html.escape(pn.name)}</text>')
 
+            if pins is not None:
+                o.append("</g>")
+
     for ref, (x, y, rot, mir) in d.parts.items():
-        draw_geo(geo[ref], x, y, rot, mir, {">NAME": ref, ">VALUE": values.get(ref, "")})
+        pins = None
+        if identities is not None:
+            part, gate, pins = identities[ref]
+            o.append(f'<g data-ref="{html.escape(part)}" data-gate="{html.escape(gate)}">')
+        draw_geo(geo[ref], x, y, rot, mir, {">NAME": ref, ">VALUE": values.get(ref, "")}, pins=pins)
+        if identities is not None:
+            o.append("</g>")
     for net, kind, x, y, facing in d.supplies:
         g = supply_geo[kind]
         pin = next(iter(g.pins.values()))
@@ -91,8 +104,8 @@ def render_svg(d, geo: dict, values: dict, supply_geo: dict, scale: float = 4.0,
         sx, sy, rot, mir = solve(g, pin.name, (x, y), (-facing[0], -facing[1]))
         draw_geo(g, sx, sy, rot, mir, {">VALUE": net}, PWR)
     count = Counter()
-    for _, pts in d.wires:
-        o.append(f'<polyline points="{" ".join(f"{X(p[0])},{Y(p[1])}" for p in pts)}" fill="none" stroke="{WIRE}" '
+    for net, pts in d.wires:
+        o.append(f'<polyline data-net="{html.escape(net)}" points="{" ".join(f"{X(p[0])},{Y(p[1])}" for p in pts)}" fill="none" stroke="{WIRE}" '
                  f'stroke-width="{0.3 * scale}" stroke-linejoin="round"/>')
         if junctions is None:
             for i, p in enumerate(pts):
@@ -113,7 +126,7 @@ def render_svg(d, geo: dict, values: dict, supply_geo: dict, scale: float = 4.0,
             tx = X(x) - 1.6 * s
             anchor = "end"
         o.append(f'<path d="{path}" fill="#eef3fb" stroke="{LBL}" stroke-width="{0.2 * s}"/>')
-        o.append(f'<text x="{tx}" y="{Y(y) + 0.6 * s}" font-size="{LABEL_SIZE * s:.1f}" fill="{LBL}" font-weight="600" '
+        o.append(f'<text data-net="{html.escape(net)}" x="{tx}" y="{Y(y) + 0.6 * s}" font-size="{LABEL_SIZE * s:.1f}" fill="{LBL}" font-weight="600" '
                  f'text-anchor="{anchor}">{html.escape(net)}</text>')
     o.append("</svg>")
     return "".join(o)
