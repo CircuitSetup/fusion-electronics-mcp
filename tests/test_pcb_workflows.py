@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
+import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
 from fusion_mcp import cli, projects, server
@@ -70,10 +71,13 @@ class WorkflowsTest(unittest.TestCase):
             self.assertEqual(submit.call_count, 1)
             with self.assertRaisesRegex(ValueError, "pending"):
                 self.w.optimize_layout(uid, receipt["revision"])
+            submit.return_value = {"status": "pending", "request_id": "b" * 32}
+            server.import_eagle_candidate(*args, local_project=uid)
+            self.assertEqual(self.w.resume_project(uid)["pending_imports"], {args[2]: "pending"})
             submit.return_value = {"status": "state_unknown", "request_id": args[2]}
             server.import_eagle_candidate(*args, local_project=uid)
             self.assertEqual(server.import_eagle_candidate(*args, local_project=uid)["status"], "state_unknown")
-            self.assertEqual(submit.call_count, 2)
+            self.assertEqual(submit.call_count, 3)
 
     def test_interrupted_job_and_selection_guard(self):
         receipt = self.start()
@@ -213,6 +217,43 @@ class WorkflowsTest(unittest.TestCase):
         self.assertEqual(fab["summary"]["orientation"], "unverified")
         self.assertNotEqual(fab["status"], "pass")
 
+    def test_one_job_scope_does_not_restrict_further_optimization(self):
+        initial = self.start()
+        uid, base = initial["project_id"], initial["revision"]
+        first = self.w.optimize_layout(uid, base, selected_nets=["VCC"], max_alternatives=1)
+        rev = first["recommended_revision"]
+        selected = self.w.optimize_layout(uid, base, select_revision=rev)
+        self.assertEqual(selected["summary"]["open_connections"], 4)
+        second = self.w.optimize_layout(uid, rev, max_alternatives=1)
+        self.assertEqual(second["status"], "recommended", second["outstanding_issues"])
+        last = self.w.optimize_layout(uid, rev, select_revision=second["recommended_revision"])
+        self.assertEqual(last["summary"]["open_connections"], 0)
+        self.assertTrue(last["summary"]["import_eligible"])
+        self.assertIn("manifest_sha256", last)
+        with projects.open_project(uid) as p:
+            def routing(revision):
+                return json.loads(p.candidate(revision).read_artifact("routing_intent"))["routing"]
+            for revision in (rev, last["revision"]):
+                self.assertEqual(routing(revision)["selected_nets"], routing(base)["selected_nets"])
+                self.assertEqual(routing(revision)["budget"], routing(base)["budget"])
+
+    def test_one_job_override_keeps_declared_default_nets(self):
+        spec = minimal_design()
+        spec["routing"]["selected_nets"] = ["GND"]
+        self.spec.write_bytes(json.dumps(spec).encode())
+        self.sha = sha256(self.spec.read_bytes()).hexdigest()
+        initial = self.start()
+        uid, base = initial["project_id"], initial["revision"]
+        first = self.w.optimize_layout(uid, base, selected_nets=["VCC"], max_alternatives=1)
+        rev = first["recommended_revision"]
+        self.w.optimize_layout(uid, base, select_revision=rev)
+        second = self.w.optimize_layout(uid, rev, max_alternatives=1)
+        self.assertEqual(second["status"], "recommended", second["outstanding_issues"])
+        self.assertEqual(second["alternatives"][0]["summary"]["open_connections"], 3)
+        with projects.open_project(uid) as p:
+            c = p.candidate(second["recommended_revision"])
+            self.assertEqual(json.loads(c.read_artifact("routing_request"))["policy"]["selected_nets"], ["GND"])
+
     def test_optimization_scope_protection_and_source_drift(self):
         initial = self.start(settings={"protected_nets": ["VCC"]})
         uid, base = initial["project_id"], initial["revision"]
@@ -227,6 +268,31 @@ class WorkflowsTest(unittest.TestCase):
         self.assertEqual(self.w.resume_project(uid)["status"], "stale")
         with self.assertRaisesRegex(ValueError, "changed"):
             self.w.optimize_layout(uid, base, select_revision=limited["recommended_revision"])
+
+    def test_invalid_edit_or_source_does_not_publish_or_watch_bad_geometry(self):
+        initial = self.start()
+        uid, rev = initial["project_id"], initial["revision"]
+        edit = self.w.prepare_design_edit(uid)
+        board = Path(edit["artifacts"]["work_board"])
+        sch = edit["artifacts"]["work_schematic"]
+        original = board.read_bytes()
+        xml = ET.fromstring(original)
+        xml.find("./drawing/board/elements/element").set("x", "bad")
+        board.write_bytes(ET.tostring(xml))
+        empty = self.w.start_project("New")["project_id"]
+        with self.assertRaisesRegex(ValueError, "bad"):
+            self.w.prepare_design_edit(uid, rev, edited_board=str(board))
+        with self.assertRaisesRegex(ValueError, "bad"):
+            self.w.prepare_design_edit(empty, source_board=str(board), source_schematic=sch)
+        board.write_bytes(original.replace(b"<board>", b"<board><!--corrected-->"))
+        with patch("fusion_mcp.project_design.Design.work_copy", side_effect=OSError("no space")):
+            with self.assertRaisesRegex(OSError, "no space"):
+                self.w.prepare_design_edit(uid, rev, edited_board=str(board))
+        self.assertEqual(self.w.resume_project(uid)["revision"], rev)
+        self.assertEqual(self.w.resume_project(empty)["status"], "empty")
+        self.assertEqual(self.w.prepare_design_edit(uid, rev, edited_board=str(board))["revision"], "rev-0002")
+        self.assertEqual(self.w.prepare_design_edit(empty, source_board=str(board),
+                                                    source_schematic=sch)["revision"], "rev-0001")
 
     def test_native_pair_edit_keeps_baseline_and_archives(self):
         self.start()

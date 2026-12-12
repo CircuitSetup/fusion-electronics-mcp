@@ -19,6 +19,7 @@ from .session import Snapshot
 XML = {"board": "design.brd", "schematic": "design.sch"}
 NATIVE = {"fusion_" + k: "design" + v for k, v in NATIVE_FORMATS.items()}
 BASELINE = "drc-baseline.json"
+DOCUMENT_FIELDS = ("kind", "name", "document_id", "project_id", "data_file_id", "version", "saved", "modified")
 
 
 def _read(path):
@@ -38,13 +39,17 @@ def _paired(files):
 class Design:
     """One pinned input to all review, optimization and manufacturing paths."""
 
-    def __init__(self, project, revision=None):
+    def __init__(self, project, revision=None, *, staged_pair=None):
         self.project = project
         self.revision = revision or project.head
-        if self.revision not in project.data["revisions"]:
-            raise ValueError("Unknown or absent revision. Use prepare_design_edit first.")
-        self.row = project.data["revisions"][self.revision]
-        self.candidate = project.candidate(self.revision)
+        if staged_pair:
+            stage, self.row = staged_pair
+            self.candidate = None
+        else:
+            if self.revision not in project.data["revisions"]:
+                raise ValueError("Unknown or absent revision. Use prepare_design_edit first.")
+            self.row = project.data["revisions"][self.revision]
+            self.candidate = project.candidate(self.revision)
         self.files = {}
         self.paths = {}
         self.intent = None
@@ -66,12 +71,15 @@ class Design:
                 self.diagnostics = json.loads(c.read_artifact("routing_diagnostics"))
                 self.request = json.loads(c.read_artifact("routing_request"))
         else:
+            def read(key):
+                return _read(stage / key) if staged_pair else project.file(self.revision, key)
+
             for kind, key in {**XML, **NATIVE, "drc_baseline": BASELINE}.items():
                 if key in self.row["files"]:
                     self.paths[kind] = key
-                    self.files[kind] = project.file(self.revision, key)
+                    self.files[kind] = read(key)
             if "intent.json" in self.row["files"]:
-                self.intent = json.loads(project.file(self.revision, "intent.json"))
+                self.intent = json.loads(read("intent.json"))
         self.paths = {key: f"revisions/{self.revision}/{value}" for key, value in self.paths.items()}
         self.snapshot = Snapshot(self.files["board"], self.files["schematic"])
         self.root = ET.fromstring(self.files["board"])
@@ -130,8 +138,7 @@ def _documents(session):
             raise ValueError("Activate the identified saved board or linked schematic in Fusion")
         if target.get("modified") is not False or target.get("saved") is not True:
             raise ValueError("Save modified Fusion documents before capturing a revision")
-        docs[kind] = {k: target.get(k) for k in ("kind", "name", "document_id", "project_id",
-                                                 "data_file_id", "version", "saved", "modified")}
+        docs[kind] = {k: target.get(k) for k in DOCUMENT_FIELDS}
     if (active.get("kind") not in docs or active.get("document_id") != docs[active["kind"]]["document_id"]
             or len({d["project_id"] for d in docs.values()}) != 1
             or any(len({d[field] for d in docs.values()}) != 2 for field in ("data_file_id", "document_id"))):
@@ -147,12 +154,38 @@ def _export(session, active, docs):
     return files
 
 
+def _matches_binding(design, docs):
+    if design.row.get("fusion") == docs:
+        return True
+    if not design.candidate:
+        return False
+    from .candidate_import import _saved
+
+    # Import receipts bind the immutable revision without modifying its source record.
+    for rid, record in design.project.data.get("imports", {}).items():
+        identity = record["identity"]
+        ticket = record.get("result", {})
+        destination = ticket.get("destination", {})
+        if (record["status"] != "saved_linked" or ticket.get("request_id") != rid
+                or identity["revision"] != design.revision
+                or identity["manifest_sha256"] != design.candidate.sha256
+                or destination.get("project_id") != identity["destination"]
+                or any(destination.get(k) != identity[k] for k in ("folder", "name"))
+                or not _saved(ticket)):
+            continue
+        saved = {doc["kind"]: {k: doc.get(k) for k in DOCUMENT_FIELDS}
+                 for doc in ticket["documents"] if doc["kind"] in XML}
+        if docs == saved:
+            return True
+    return False
+
+
 def fusion_read(design=None, *, checks=False):
     """Never infer a matching design from its name, or a native archive from an export."""
     from .server import session
     with session.bridge.lock.hold("Project revision check"):
         first, docs = _documents(session)
-        if design and docs != design.row.get("fusion"):
+        if design and not _matches_binding(design, docs):
             raise ValueError("Fusion identity or version changed, or this revision has no live binding")
         files = _export(session, first, docs)
         if design and any(files[k] != design.files[k] for k in XML):
@@ -184,6 +217,17 @@ def fusion_read(design=None, *, checks=False):
 
 
 def prepare(p, source_schematic, source_board, from_fusion, edited_schematic, edited_board):
+    from .project_review import Review
+
+    prepared = None
+
+    def check(stage, revision, record):
+        # The pair must be readable by the next resume, even when its review has open findings.
+        nonlocal prepared
+        staged = Design(p, revision, staged_pair=(stage, record))
+        summary = Review(staged).summary
+        prepared = staged.work_copy(), summary
+
     if bool(source_schematic) != bool(source_board):
         raise ValueError("Supply both saved board and schematic files")
     if edited_board or edited_schematic:
@@ -193,7 +237,7 @@ def prepare(p, source_schematic, source_board, from_fusion, edited_schematic, ed
         board = _read(edited_board) if edited_board else design.files["board"]
         sch = _read(edited_schematic) if edited_schematic else design.files["schematic"]
         if board != design.files["board"] or sch != design.files["schematic"]:
-            p.publish(lambda stage: design.write_edit(stage, board, sch), kind="edited")
+            p.publish(lambda stage: design.write_edit(stage, board, sch), kind="edited", check=check)
     elif source_board or from_fusion:
         if p.head:
             raise ValueError("This project already has a source. Supply edited XML or start a new project.")
@@ -224,6 +268,6 @@ def prepare(p, source_schematic, source_board, from_fusion, edited_schematic, ed
                 files[k] = xml
                 p.watch(path, sha256(raw).hexdigest())
         rules = _paired(files)
+        p.publish(lambda stage: _write_pair(stage, files, rules, files), kind="source", fusion=docs, check=check)
         p.save_origins()
-        p.publish(lambda stage: _write_pair(stage, files, rules, files), kind="source", fusion=docs)
-    return Design(p).work_copy()
+    return prepared or (Design(p).work_copy(), None)

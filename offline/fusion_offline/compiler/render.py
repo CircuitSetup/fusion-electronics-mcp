@@ -119,9 +119,13 @@ def review_status(report, diagnostics=None, *, eligible=None):
 
 
 def candidate_status(candidate):
-    return review_status(json.loads(candidate.read_artifact("report")),
+    from .validate import revalidate_candidate
+
+    report, _, _ = revalidate_candidate(candidate)
+    return review_status(report,
                          json.loads(candidate.read_artifact("routing_diagnostics"))
-                         if candidate.data["routing_job"] else None)
+                         if candidate.data["routing_job"] else None,
+                         eligible=candidate.data["status"] == report["status"] == "pass")
 
 
 def review_model(title, board, schematic, report, *, request=None, diagnostics=None,

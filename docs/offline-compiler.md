@@ -58,6 +58,8 @@ The arrow keys pan, `+` and `-` zoom, `0` fits the view and Escape clears the se
 The report embeds the drawings and interaction code. You can copy it separately.
 For a historical candidate, supply `--manifest-path` and `--manifest-sha256` to
 `start-project`, then run `review-design`. The pinned original stays unchanged.
+Project summaries recheck the saved pair and routing evidence with the current compiler.
+Import eligibility requires both the archived and current required checks to pass.
 
 **Reading results.** Required validation, import eligibility, routing completion, open
 connections and unverified pours are independent. A skipped job attempted zero connections.
@@ -71,6 +73,7 @@ Pass its ID, `--source-schematic Controller.fsch --source-board Controller.fbrd`
 `artifacts.work_schematic` and `artifacts.work_board`. Submit the resulting XML with
 `--edited-schematic`, `--edited-board` and `--expected-revision`. The tool checks the
 paired design and DRC baseline and republishes paired Fusion archives when available.
+If the new pair cannot be reviewed or copied, the current revision stays unchanged.
 To capture from Fusion, verify the exact target with `get_context` and activate its
 saved, unmodified board or schematic. Use `--from-fusion` to capture both XML exports
 and separate version IDs. To include original native archives, supply both saved files
@@ -82,7 +85,8 @@ archive metadata. Use `resume-project --check-fusion` for a fresh identity check
 object at creation where needed. Supported fields are `fixed_parts`, `protected_nets`,
 `policies`, `budget`, `require_current_evidence` and `via_plating_mm`. Policies and
 budget follow the compiler schema. The optimizer uses the design's selected nets if set,
-otherwise eligible open nets. Override with a JSON array in `--selected-nets`. An explicit
+otherwise eligible open nets. Override with a JSON array in `--selected-nets` for one job.
+Selecting an alternative preserves the design's defaults for the next job. An explicit
 empty array skips routing. The search preserves protected nets, fixed parts, pairs and
 board rules, and rejects required validation failures and regressions. Lower scores win
 in order of open connections, clearance conflicts, vias, trace length and displacement.
@@ -104,6 +108,11 @@ uncertain request using the existing native ticket and recovery tools. To reconc
 resolved request, pass the original import arguments and `reconcile_only=true`. The
 project updates only after a matching journal or ticket establishes a terminal result.
 This call never starts an import, advances a file picker or saves a document.
+If Fusion reports a different pending request ID, resolve that earlier request first.
+After a tracked import returns `saved_linked`, activate its board or schematic to use
+`--check-fusion` or `--native-checks` on that revision. Both documents must still match
+the verified identities and versions, be saved and unmodified, and export the exact
+pinned XML.
 
 **Storage and recovery.** Keep the whole project together, including `project.json`,
 pinned assets, revisions, work copies and reports. To move it, close any writers, move the

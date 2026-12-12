@@ -72,7 +72,6 @@ def _scope(view, selected):
         raise ValueError("selected_nets must be a list of board net names")
     if blocked := set(selected) & protected:
         raise ValueError("Cannot change protected nets: " + ", ".join(sorted(blocked)))
-    routing["selected_nets"] = sorted(set(selected))
     routing["protected_nets"] = sorted(protected & signals.keys())
     routing["require_current_evidence"] = bool(
         routing.get("require_current_evidence") or opts.get("require_current_evidence", "fusion_board" in d.files))
@@ -88,16 +87,20 @@ def _scope(view, selected):
             fixed.add(el.get("name"))
     for net in signals.keys() - set(selected):
         fixed.update(ref for ref, _ in signals[net].contacts)
-    return routing, sorted(fixed)
+    return routing, sorted(set(selected)), sorted(fixed)
 
 
-def _attempt(stage, d, routing, fixed, movable, deadline):
+def _attempt(stage, d, routing, selected, fixed, movable, deadline):
     c = d.candidate
+    pinned = {"require_current_evidence": False, **d.intent["routing"]}
     # Recompile placement variants from the actual pinned spec only on the initial compiled
     # revision. Never rebuild a previously edited board from a superseded design spec.
     if d.row["kind"] == "compiled":
         spec = d.project.design()
-        spec["routing"] = routing
+        # A project protection may temporarily exclude a declared default. Keep the
+        # default intact and enforce that exclusion in the job selection and guard.
+        spec["routing"] = dict(routing, protected_nets=sorted(
+            set(routing["protected_nets"]) - set(routing["selected_nets"])))
         placements = {row["ref"]: row for row in spec["board"]["placements"]}
         for part in spec["parts"]:
             position = placements.get(part["ref"], part["board"])
@@ -107,11 +110,11 @@ def _attempt(stage, d, routing, fixed, movable, deadline):
         source = stage / "variant.json"
         atomic_write(source, raw)
         c = compile_candidate(source, sha256(raw).hexdigest(), stage / "base")
-    else:
+    elif not c or movable or routing != pinned:
         # Existing copper is repaired in place on a private copy, including paired native archives.
         opts = d.project.data["settings"]
         options = {key: routing[key] for key in ("policies", "protected_nets", "require_current_evidence", "budget")}
-        options.update(extra_nets=routing["selected_nets"], movable_nets=routing["selected_nets"],
+        options.update(extra_nets=selected, movable_nets=selected,
                        fixed_parts=fixed, movable_parts=movable, via_plating_mm=opts.get("via_plating_mm"))
         sch, board = d.files["schematic"], d.files["board"]
         edited, receipt = repair_layout(sch, board, sch, board, options, deadline=deadline)
@@ -121,7 +124,8 @@ def _attempt(stage, d, routing, fixed, movable, deadline):
         return
     if monotonic() >= deadline:
         raise ValueError("Routing budget exhausted before search")
-    job = plan_routing_job(c.path, c.sha256, routing["selected_nets"], output_directory=stage, deadline=deadline)
+    # Routing an unchanged candidate keeps both its manifest and prior copper provenance.
+    job = plan_routing_job(c.path, c.sha256, selected, output_directory=stage, deadline=deadline)
     promote_routing_job(c.path, c.sha256, job.path, job.sha256, stage / "candidate")
 
 
@@ -156,8 +160,8 @@ def optimize(p, selected, count):
         raise ValueError("max_alternatives must be from 1 to 3")
     d = Design(p)
     original = Review(d)
-    routing, fixed = _scope(original, selected)
-    key = canonical_digest([p.head, d.row["files"], routing, fixed, count, p.data["settings"]])
+    routing, selected, fixed = _scope(original, selected)
+    key = canonical_digest([p.head, d.row["files"], routing, selected, fixed, count, p.data["settings"]])
     op = p.data["operations"].setdefault(key, dict(kind="optimization", revision=p.head, status="running",
         alternatives=[], rejected=[], accepted=[], attempts=0, recommended_revision=p.head, outcome="skipped"))
     p.data["last_optimization"] = key
@@ -173,19 +177,17 @@ def optimize(p, selected, count):
         plans.append(free)
         if len(free) > 1:
             plans.append(free[::2])
-    plans = plans[:count] if routing["selected_nets"] else []
+    plans = plans[:count] if selected else []
     for index in range(op["attempts"], len(plans)):
         if monotonic() >= deadline:
             op["rejected"].append("Shared routing time budget exhausted")
             break
-        variant = deepcopy(routing)
-        variant["budget"]["max_seconds_per_job"] = min(budget, max(0.001, deadline - monotonic()))
         try:
             def build(stage):
-                _attempt(stage, d, variant, fixed, plans[index], deadline)
+                _attempt(stage, d, routing, selected, fixed, plans[index], deadline)
             revision = p.publish(build, kind="alternative", select=False, operation=key, attempt=index)
             after = Review(Design(p, revision))
-            _guard(original, after, variant, fixed)
+            _guard(original, after, routing, fixed)
             if any(after.design.files["board"] == Design(p, other).files["board"] for other in op["accepted"]):
                 raise ValueError("Duplicate layout")
             op["accepted"].append(revision)

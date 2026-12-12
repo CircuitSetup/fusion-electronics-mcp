@@ -7,7 +7,7 @@ from fusion_offline import bompnp, gerbers, placement_check, requirements, revie
 from fusion_offline.compiler.canonical import canonical_json_bytes
 from fusion_offline.compiler.render import review_model, review_page
 from fusion_offline.compiler.roundtrip import board_rule_snapshot, changed_board_rules
-from fusion_offline.compiler.validate import validate_candidate
+from fusion_offline.compiler.validate import revalidate_candidate, validate_candidate
 
 from . import design_requirements
 from .project_design import Design, fusion_read
@@ -63,7 +63,7 @@ class Review:
         p = design.project
         c = design.candidate
         board, sch = design.files["board"], design.files["schematic"]
-        report = (json.loads(c.read_artifact("report")) if c else
+        report = (revalidate_candidate(c)[0] if c else
                   validate_candidate(sch, board, design.intent))
         native = fusion_read(design, checks=True)[2] if native_checks else {}
         placement = placement_check.check(design.root, derive_missing=True, top=None)
@@ -107,7 +107,7 @@ class Review:
         nets = self.model["nets"]
         self.summary = self.model["status"]
         self.summary.update(
-            import_eligible=c.data["status"] == "pass" if c else None,
+            import_eligible=c.data["status"] == report["status"] == "pass" if c else None,
             electrical="fail" if any(x["severity"] == "error" for x in electrical) else
                        "unverified" if electrical else "pass",
             clearance=clearance, clearance_count=len(violations), vias=sum(n["vias"] for n in nets),

@@ -58,10 +58,21 @@ def tracked_import(project, submit, manifest_path, pin, request_id, project_id, 
             if reconcile_only:
                 raise ValueError("No such tracked request to reconcile")
             _ready(p)
+        previous = record
         if not reconcile_only:
             record = imports[request_id] = dict(identity=identity, status="interrupted")
             p.save()
         result = submit(manifest_path, pin, request_id, project_id, name, folder)
+        if result["request_id"] != request_id:
+            # A session-wide blocker belongs to another ticket. Undo only our provisional
+            # entry, preserving any prior evidence for the requested ID.
+            if not reconcile_only:
+                if previous:
+                    imports[request_id] = previous
+                else:
+                    del imports[request_id]
+                p.save()
+            return result
         if reconcile_only and result["status"] not in ("failed", "saved_linked"):
             return result
         record["status"] = result["status"]
@@ -79,7 +90,8 @@ def _ready(p):
     _settings(p.data["settings"])
 
 
-def _receipt(p, status, action, *, revision=None, summary=None, paths=None, issues=(), details=None):
+def _receipt(p, status, action, *, revision=None, summary=None, paths=None, issues=(), details=None,
+             cached=False):
     revision = revision or p.head
     artifacts = {}
     out = dict(project_id=p.id, project=p.name, directory=str(p.root), revision=revision, current=p.head,
@@ -91,6 +103,12 @@ def _receipt(p, status, action, *, revision=None, summary=None, paths=None, issu
             out["manifest_sha256"] = d.candidate.sha256
             if summary is None:
                 summary = candidate_status(d.candidate)
+            elif cached:
+                # Keep the last report's separate native and datasheet evidence, but
+                # never carry forward an earlier compiler's validation or eligibility.
+                current = candidate_status(d.candidate)
+                summary = {**summary, **{k: v for k, v in current.items()
+                                         if k not in ("native_erc", "native_drc", "datasheets", "manufacturing_review")}}
         if summary is None:
             summary = Review(d).summary
     artifacts.update(paths or {})
@@ -147,7 +165,7 @@ def resume_project(project: str, check_fusion: bool = False, detailed: bool = Fa
         if search.get("alternatives") and search.get("artifacts"):
             paths["comparison"] = search["artifacts"]["html"]
         out = _receipt(p, status, action, summary=last.get("summary") if not last.get("summary", {}).get("before")
-                       else None, paths=paths, issues=changed, details=p.data if detailed else None)
+                       else None, paths=paths, issues=changed, details=p.data if detailed else None, cached=True)
         if search.get("status") == "complete":
             out["recommended_revision"] = search["recommended_revision"]
             out["alternatives"] = [row["revision"] for row in search["alternatives"]]
@@ -164,9 +182,9 @@ def prepare_design_edit(project: str, expected_revision: str | None = None,
         _ready(p)
         if (edited_board or edited_schematic) and not expected_revision:
             raise ValueError("Supply the expected_revision of the edited pair")
-        paths = prepare(p, source_schematic, source_board, from_fusion, edited_schematic, edited_board)
+        paths, summary = prepare(p, source_schematic, source_board, from_fusion, edited_schematic, edited_board)
         return _receipt(p, "ready", "Edit the work copies and submit edited XML, or run review_design.",
-                        paths=paths, details=p.data["revisions"][p.head] if detailed else None)
+                        paths=paths, summary=summary, details=p.data["revisions"][p.head] if detailed else None)
 
 
 def review_design(project: str, revision: str | None = None, native_checks: bool = False,

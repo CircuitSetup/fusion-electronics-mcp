@@ -181,7 +181,7 @@ class Project:
         if key in row["files"]:
             return load_candidate_manifest(self.path(f"revisions/{revision}/{key}"), row["files"][key])
 
-    def publish(self, build, *, kind, select=True, **metadata):
+    def publish(self, build, *, kind, select=True, check=None, **metadata):
         """Publish bytes before changing the index. Never reuse an orphan after a crash."""
         n = len(self.data["revisions"]) + 1
         while self.path(f"revisions/rev-{n:04d}").exists():
@@ -193,7 +193,9 @@ class Project:
             files = _files(stage)
             if not files:
                 raise ValueError("Cannot publish an empty revision")
-        record = dict(kind=kind, parent=self.head, files=files, **metadata)
+            record = dict(kind=kind, parent=self.head, files=files, **metadata)
+            if check:
+                check(stage, revision, record)
         self.data["revisions"][revision] = record
         if select:
             self.data["current"] = revision

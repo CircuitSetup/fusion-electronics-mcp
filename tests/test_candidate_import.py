@@ -1,5 +1,6 @@
 """Candidate import exercises real pins, journals, picker guards and bridge locking."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from copy import deepcopy
 from hashlib import sha256
 import json
@@ -7,7 +8,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
 
 from fusion_mcp import eagle_pair_picker as picker, server
@@ -104,13 +105,72 @@ class CandidateImportTest(unittest.TestCase):
     def terminate(self):
         self.events.append("commandTerminated", command_id="ImportSCHAndBRDCmd")
 
-    def submit_pair(self):
-        self.assertEqual(self.import_()["status"], "pending")
+    def submit_pair(self, **args):
+        self.assertEqual(self.import_(**args)["status"], "pending")
         self.open_picker()
-        self.assertEqual(self.import_()["status"], "pending")
+        self.assertEqual(self.import_(**args)["status"], "pending")
         self.native.identity = [20, 21, 22]
-        self.assertEqual(self.import_()["status"], "pending")
+        self.assertEqual(self.import_(**args)["status"], "pending")
         self.assertEqual(self.native.posts, [[10, 11, 12], [20, 21, 22]])
+
+    def adopt(self, candidate):
+        from fusion_mcp import projects, workflows
+        self.enterContext(patch.object(projects, "data_dir", self.data))
+        project = workflows.start_project("Local", str(self.root / "local"), manifest_path=str(candidate.path),
+                                          manifest_sha256=candidate.sha256)
+        return project, dict(local_project=project["project_id"], manifest_path=project["artifacts"]["manifest"],
+                             expected_manifest_sha256=project["manifest_sha256"])
+
+    def test_prior_ticket_does_not_lock_an_unsubmitted_project(self):
+        from fusion_mcp import workflows
+        self.import_()
+        project, args = self.adopt(self.candidate)
+        uid, rid = project["project_id"], "b" * 32
+        for native, status in (("queued", "pending"), ("state_unknown", "state_unknown")):
+            self.ticket["status"] = native
+            result = self.import_(**args, request_id=rid)
+            self.assertEqual(result["request_id"], "a" * 32)
+            self.assertEqual(result["status"], status)
+            self.assertFalse((self.root / "candidate-imports" / (rid + ".json")).exists())
+            self.assertNotIn("pending_imports", workflows.resume_project(uid))
+        self.ticket["status"] = "not_started"
+        self.assertEqual(self.import_()["status"], "failed")
+        self.assertIn("work_board", workflows.prepare_design_edit(uid)["artifacts"])
+        self.assertEqual(self.calls.count("start_eagle_pair_import"), 1)
+
+    def test_tracked_import_binds_only_verified_saved_pair_to_imported_revision(self):
+        from fusion_mcp import workflows
+        project, args = self.adopt(self.candidate)
+        uid = project["project_id"]
+        for version, doc in enumerate(self.docs, 1):
+            doc.update(version=version, name="Product " + doc["kind"])
+        self.submit_pair(**args)
+        self.terminate()
+        self.assertEqual(self.import_(**args)["status"], "saved_linked")
+        docs = {doc["kind"]: doc for doc in self.docs}
+        xml = {kind: Path(project["artifacts"][kind]).read_bytes() for kind in ("board", "schematic")}
+        session = Mock()
+        session.bridge.lock.hold.side_effect = lambda *args: nullcontext()
+        active = ["board"]
+        session.context.side_effect = lambda kind: dict(active_document=docs[active[0]], target_document=docs[kind])
+        session.export.side_effect = lambda kind, **kw: xml[kind]
+        session.activate.side_effect = lambda kind, **kw: active.__setitem__(0, kind)
+        session.errors.return_value = {"errors": []}
+        with patch.object(server, "session", session):
+            self.assertEqual(workflows.resume_project(uid, check_fusion=True)["status"], "ready")
+            summary = workflows.review_design(uid, native_checks=True)["summary"]
+            self.assertEqual((summary["native_erc"], summary["native_drc"]), ("pass", "pass"))
+            self.assertEqual(active, ["board"])
+            for field, other in (("version", 77), ("document_id", "other"), ("project_id", "another"),
+                                 ("data_file_id", "different"), ("modified", True)):
+                with patch.dict(docs["schematic"], {field: other}):
+                    self.assertEqual(workflows.resume_project(uid, check_fusion=True)["status"], "stale")
+                    with self.assertRaises(ValueError):
+                        workflows.review_design(uid, native_checks=True)
+            xml["board"] += b" "
+            with self.assertRaisesRegex(ValueError, "geometry"):
+                workflows.review_design(uid, native_checks=True)
+            self.assertEqual(session.run.call_count, 2)
 
     def test_rejects_unapproved_and_unpinned_input_before_bridge_access(self):
         nonimportable = self.compile("unrouted", full=True)
@@ -185,6 +245,20 @@ class CandidateImportTest(unittest.TestCase):
             if status == "failed":
                 self.assertIn("J1.2", result["error"])
                 self.assertFalse(self.calls)
+                from fusion_mcp import projects, workflows
+                project, _ = self.adopt(published)
+                uid = project["project_id"]
+                review = workflows.review_design(uid, detailed=True)
+                # Simulate a project last reviewed under the older validation contract.
+                with projects.open_project(uid) as p:
+                    cached = p.data["operations"][p.data["last_output"]]["summary"]
+                    cached.update(import_eligible=True, validation="pass")
+                    p.save()
+                for receipt in (project, review, workflows.resume_project(uid)):
+                    self.assertFalse(receipt["summary"]["import_eligible"])
+                    self.assertEqual(receipt["summary"]["validation"], "fail")
+                self.assertIn("J1.2", str(review["details"]["validation"]["findings"]))
+                self.assertEqual(json.loads(published.read_artifact("report"))["status"], "pass")
 
     def test_import_uses_existing_pair_reader_before_start(self):
         with patch.object(eagle_import, "read_pair", side_effect=ValueError("signature refused")):
