@@ -46,10 +46,10 @@ def _title(parent, text):
 
 class _Drawing:
     def __init__(self):
-        self.svg = ET.Element("svg", xmlns="http://www.w3.org/2000/svg", role="img")
+        self.svg = ET.Element("svg", xmlns="http://www.w3.org/2000/svg", role="img", attrib={"class": "pcb-drawing"})
         _title(self.svg, "Candidate board")
         _node(self.svg, "style").text = """
-text{font:1.1px sans-serif;fill:#172331}
+.pcb-drawing text{font:1.1px sans-serif;fill:#172331}
 .fixed text{font-weight:bold;fill:#572686}
 .protected-mark{fill:none;stroke:#572686;stroke-dasharray:.2 .25}
 .failed-endpoint,.failed-link{fill:none;stroke:#9d174d}

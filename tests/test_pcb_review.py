@@ -64,6 +64,8 @@ class PCBReviewTest(unittest.TestCase):
             self.assertTrue(page.locator('#schematic [data-pin].hit[data-net="GND"]').count())
             self.assertFalse(page.locator('#board [data-pad="J1.1"].hit').count())
             page.click('button[value="both"]')
+            self.assertAlmostEqual(page.locator("#schematic text").first.evaluate(
+                "el => parseFloat(getComputedStyle(el).fontSize)"), 12.8)
             page.select_option("#sheet", "1")
             self.assertIn("Extra", page.inner_text("#sheet"))
             page.click("#zoom-in")
@@ -101,6 +103,8 @@ class PCBReviewTest(unittest.TestCase):
             page.select_option("#revision", "overlay")
             self.assertIn("4 open", page.inner_text("#routing-status"))
             self.assertTrue(page.locator("#board .added").count())
+            self.assertEqual(page.locator("#board #parts text").first.evaluate(
+                "el => {el.parentNode.classList.add('removed'); return getComputedStyle(el).stroke}"), "none")
             page.click("button[value=changes]")
             page.click("#items button")
             self.assertEqual(page.locator("#board .marker").count(), 1)
