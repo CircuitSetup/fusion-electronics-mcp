@@ -4,7 +4,7 @@ from hashlib import sha256
 from time import monotonic
 import xml.etree.ElementTree as ET
 
-from fusion_offline import placement_plan, placement_check, requirements
+from fusion_offline import compiler, placement_plan, placement_check, requirements
 from fusion_offline.compiler.canonical import canonical_digest, canonical_json_bytes
 from fusion_offline.compiler.compile import compile_candidate
 from fusion_offline.compiler.layout_repair import repair_layout
@@ -15,6 +15,7 @@ from fusion_offline.edit_placement import component_role
 
 from .project_design import Design
 from .project_review import Review, compare
+from . import passive_options as variants
 
 
 def _scope(view, selected):
@@ -90,13 +91,16 @@ def _scope(view, selected):
     return routing, sorted(set(selected)), sorted(fixed)
 
 
-def _attempt(stage, d, routing, selected, fixed, movable, deadline):
+def _attempt(stage, d, routing, selected, fixed, movable, deadline, options=None):
     c = d.candidate
     pinned = {"require_current_evidence": False, **d.intent["routing"]}
     # Recompile placement variants from the actual pinned spec only on the initial compiled
     # revision. Never rebuild a previously edited board from a superseded design spec.
     if d.row["kind"] == "compiled":
         spec = d.project.design()
+        if options:
+            variants.substitute(spec, d, options, fixed)
+            atomic_write(stage / "passive-options.json", canonical_json_bytes(options))
         # A project protection may temporarily exclude a declared default. Keep the
         # default intact and enforce that exclusion in the job selection and guard.
         spec["routing"] = dict(routing, protected_nets=sorted(
@@ -105,7 +109,7 @@ def _attempt(stage, d, routing, selected, fixed, movable, deadline):
         for part in spec["parts"]:
             position = placements.get(part["ref"], part["board"])
             if position and part["ref"] in movable:
-                position["optimize_placement"] = True
+                position.setdefault("optimize_placement", True)
         raw = canonical_json_bytes(spec)
         source = stage / "variant.json"
         atomic_write(source, raw)
@@ -129,12 +133,13 @@ def _attempt(stage, d, routing, selected, fixed, movable, deadline):
     promote_routing_job(c.path, c.sha256, job.path, job.sha256, stage / "candidate")
 
 
-def _guard(before, after, routing, fixed):
+def _guard(before, after, routing, fixed, options=None):
     old, new = before.design, after.design
     if after.summary["validation"] != "pass" or after.summary["routing"] == "unverified":
         raise ValueError("Required checks or routing geometry unverified")
-    if before.sites.keys() != after.sites.keys() or old.files["schematic"] != new.files["schematic"]:
+    if before.sites.keys() != after.sites.keys() or (not options and old.files["schematic"] != new.files["schematic"]):
         raise ValueError("Part list or schematic changed")
+    changes = variants.verify_variant(old, new, options) if options else []
     if changed_board_rules(board_rule_snapshot(old.root), board_rule_snapshot(new.root)):
         raise ValueError("Board rules changed")
     def geometry(root, path):
@@ -153,15 +158,26 @@ def _guard(before, after, routing, fixed):
         raise ValueError("Requirement regression: " + ", ".join(failed))
     if after.score(before) >= before.score(before):
         raise ValueError("No improvement over the original layout")
+    return changes
 
 
-def optimize(p, selected, count):
+def optimize(p, selected, count, passive_options=None):
     if type(count) is not int or not 1 <= count <= 3:
         raise ValueError("max_alternatives must be from 1 to 3")
     d = Design(p)
+    if passive_options is None:
+        passive_options = []
+    if (not isinstance(passive_options, list) or len(passive_options) >= count
+            or any(not isinstance(group, dict) or not group or
+                   not all(isinstance(ref, str) and isinstance(opt, dict) for ref, opt in group.items())
+                   for group in passive_options)):
+        raise ValueError("Supply at most max_alternatives - 1 groups of passive options, keyed by reference")
+    if passive_options and d.row["kind"] != "compiled":
+        raise ValueError("Package comparisons require the original compiled revision and pinned library")
     original = Review(d)
     routing, selected, fixed = _scope(original, selected)
-    key = canonical_digest([p.head, d.row["files"], routing, selected, fixed, count, p.data["settings"]])
+    key = canonical_digest([p.head, d.row["files"], routing, selected, fixed, count, p.data["settings"],
+                            compiler.COMPILER_CONTRACT_VERSION, compiler.ROUTER_CONTRACT_VERSION, passive_options])
     op = p.data["operations"].setdefault(key, dict(kind="optimization", revision=p.head, status="running",
         alternatives=[], rejected=[], accepted=[], attempts=0, recommended_revision=p.head, outcome="skipped"))
     p.data["last_optimization"] = key
@@ -177,21 +193,36 @@ def optimize(p, selected, count):
         plans.append(free)
         if len(free) > 1:
             plans.append(free[::2])
-    plans = plans[:count] if selected else []
+    plans = [(plan, None) for plan in plans[:count - len(passive_options)]]
+    plans += [([], options) for options in passive_options]
+    if not selected:
+        plans = []
     for index in range(op["attempts"], len(plans)):
         if monotonic() >= deadline:
             op["rejected"].append("Shared routing time budget exhausted")
             break
         try:
+            movable, options = plans[index]
+            if options and "baseline" not in op:
+                raise ValueError("Missing same-scope routing baseline for package comparison")
             def build(stage):
-                _attempt(stage, d, routing, selected, fixed, plans[index], deadline)
+                _attempt(stage, d, routing, selected, fixed, movable, deadline, options)
             revision = p.publish(build, kind="alternative", select=False, operation=key, attempt=index)
             after = Review(Design(p, revision))
-            _guard(original, after, routing, fixed)
+            if not index and passive_options and after.summary["validation"] == "pass":
+                op.update(baseline=after.summary, baseline_score=after.score(original))
+            changes = _guard(original, after, routing, fixed, options)
+            if options and not variants.improves(op["baseline"], after.summary):
+                raise ValueError("No material routing benefit over unchanged packages")
             if any(after.design.files["board"] == Design(p, other).files["board"] for other in op["accepted"]):
                 raise ValueError("Duplicate layout")
             op["accepted"].append(revision)
-            op["alternatives"].append(dict(revision=revision, summary=after.summary, score=after.score(original)))
+            row = dict(revision=revision, summary=after.summary, score=after.score(original))
+            if changes:
+                row["package_changes"] = changes
+            elif passive_options and ("baseline_score" not in op or row["score"] < op["baseline_score"]):
+                op.update(baseline=after.summary, baseline_score=row["score"])
+            op["alternatives"].append(row)
         except ValueError as exc:
             op["rejected"].append(f"Option {index + 1}: {exc}")
         op.update(attempts=index + 1, elapsed=budget - (deadline - monotonic()))

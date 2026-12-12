@@ -50,7 +50,7 @@ fusion-electronics-mcp tools
 
 ### 1. Install the server
 
-Requires **Python 3.12+** and **Git**. Live editing and native import also require Autodesk Fusion desktop on Windows or macOS. Use server **0.4.0+** and bundled add-in **0.14.27+** for the current document-bound workflows.
+Requires **Python 3.12+** and **Git**. Live editing and native import also require Autodesk Fusion desktop on Windows or macOS. CircuitSetup server **0.5.0** includes the offline routing and placement improvements. It uses the same Fusion add-in **0.14.27**.
 
 ```bash
 git clone https://github.com/CircuitSetup/fusion-electronics-mcp.git
@@ -117,6 +117,10 @@ Give your AI assistant the [detailed offline compiler instructions](docs/offline
 4. **Validate and import.** Use `render-candidate` and `validate-candidate` to review the final preview and findings. Required `fail` or `unverified` findings block import. Set `routing.require_fully_routed` when all connections must be routed.
 
 Pass the final manifest path and hash to `import_eagle_candidate` through MCP. If your assistant uses MCP for the build itself, the offline tools below run the same compiler with Fusion closed. Call `get_offline_compiler_workflow()` to locate the schema and workspace, then use a fresh output directory within that workspace.
+
+The compiler places eligible two-pad passives in pin order near their ICs. It tries the board grid first, checks nearby escape paths and can stagger a crowded row. Set `optimize_placement` to `false` on a placement to opt out. Schematic symbols and wires use a 50 mil grid by default. You can [compare approved smaller passives](docs/offline-compiler.md#compare-smaller-passives) before selecting a revision.
+
+Declare power and ground pours before routing so the router can favor signal paths beside ground and avoid cutting up planes. Use per-net `allowed_layers` to reserve layers and `current` to size traces from the documented load. Tight channels can use a finer routing grid under the same design rules. See [placement and routing guidance](docs/offline-compiler.md#routing-limits-and-saved-jobs).
 
 | Step | MCP tools |
 | --- | --- |

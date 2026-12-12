@@ -209,9 +209,11 @@ def compare_revisions(project: str, before: str, after: str, detailed: bool = Fa
 
 def optimize_layout(project: str, expected_revision: str, selected_nets: list[str] | None = None,
                     max_alternatives: int = 3, select_revision: str | None = None,
-                    detailed: bool = False) -> dict[str, Any]:
+                    detailed: bool = False, passive_options: list[dict[str, dict]] | None = None) -> dict[str, Any]:
     """Rank up to three offline routing and placement alternatives. Omit selected_nets for eligible
-    open nets. An empty list skips routing. Only select_revision changes the local current revision."""
+    open nets. An empty list skips routing. Only select_revision changes the local current revision.
+    For a compiled project, passive_options can compare prequalified smaller library variants.
+    Supply one reference-to-option mapping per trial. Reserve one attempt for the original packages."""
     from .project_optimize import optimize
     with projects.open_project(project, expected_revision) as p:
         _ready(p)
@@ -224,7 +226,7 @@ def optimize_layout(project: str, expected_revision: str, selected_nets: list[st
             p.data["current"] = select_revision
             p.save()
             return _receipt(p, "selected", "Run review_design on the selected revision.")
-        result = optimize(p, selected_nets, max_alternatives)
+        result = optimize(p, selected_nets, max_alternatives, passive_options)
         best = result["recommended_revision"]
         paths = result.get("artifacts", {})
         action = ("Inspect the comparison and pass select_revision to adopt the preferred alternative."

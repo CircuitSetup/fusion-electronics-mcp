@@ -33,16 +33,25 @@ def normalize_mm(value: int | float) -> float:
     return round(float(value), 4) or 0.0
 
 
+def ensure_grid(root, *, force_50mil=False):
+    """Establish the editing grid before layout so preview and saved coordinates agree."""
+    drawing = root.find("drawing")
+    grid = drawing.find("grid")
+    if grid is None:
+        grid = ET.Element("grid", style="lines", display="no", altdistance="0.01",
+                          altunitdist="inch", altunit="inch", distance="0.25", unitdist="mm", unit="mm", multiple="1")
+        drawing.insert(int(drawing.find("settings") is not None), grid)
+        force_50mil |= drawing.find("schematic") is not None
+    if force_50mil:
+        grid.attrib.update(distance="50", unitdist="mil", unit="mil", multiple="1")
+        for key in ("originx", "originy"):
+            grid.attrib.pop(key, None)
+
+
 def eagle_xml_bytes(root: ET.Element, template_xml: bytes, *, align_50mil: bool = False) -> bytes:
     """Serialize UTF-8 EAGLE XML with the pinned template's original prolog."""
     if align_50mil:
-        drawing = root.find("drawing")
-        grid = drawing.find("grid")
-        if grid is None:
-            grid = ET.Element("grid", style="lines", display="no", altdistance="0.01",
-                              altunitdist="inch", altunit="inch")
-            drawing.insert(int(drawing.find("settings") is not None), grid)
-        grid.attrib.update(distance="50", unitdist="mil", unit="mil", multiple="1")
+        ensure_grid(root, force_50mil=True)
     prolog = re.match(
         rb"(?:\xef\xbb\xbf)?(?:\s+|<\?.*?\?>|<!--.*?-->|<!DOCTYPE\s+eagle\b[^>]*>)*",
         template_xml, flags=re.DOTALL,

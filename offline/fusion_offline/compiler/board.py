@@ -11,7 +11,7 @@ from ..junctions import canonicalize_signal
 from .. import part_placement
 from ..stitch import _inside_poly, _restrict_polygon, _restrict_shape, segments_intersect
 from ..symbols import Geo, symbol_prims
-from .canonical import canonical_digest, eagle_xml_bytes
+from .canonical import canonical_digest, eagle_xml_bytes, ensure_grid
 from .libraries import ResolvedLibraries
 from .model import DesignSpec, ROUTING_BUDGET_DEFAULTS
 from .schematic import apply_net_classes, emit_part_labels
@@ -351,11 +351,7 @@ def build_board(
             board_library = ET.SubElement(embedded, "library", library.attrib)
             board_library.append(deepcopy(packages))
     classes = apply_net_classes(document, spec.board["net_classes"])
-    if spec.align_50mil:
-        grid = root.find("./drawing/grid")
-        if grid is not None:
-            grid.attrib.update(distance="50", unitdist="mil", unit="mil")
-    centres, placement_plans = _emit_elements(root, elements, spec, libraries, stack)
+    ensure_grid(root, force_50mil=spec.align_50mil)
 
     design = parse_schematic_design(sch_root)
     nets = {row["name"]: row for row in spec.nets}
@@ -363,6 +359,7 @@ def build_board(
         raise ValueError("schematic parts and nets must match the design spec")
     _check_schematic_parts(design, libraries.parts)
     board_signals = {}
+    contacts_by_net = {}
     poured_nets = {pour["net"] for pour in spec.board["pours"]}
     assigned = set()
     for name, net in sorted(design.nets.items()):
@@ -380,6 +377,11 @@ def build_board(
         board_signals[name] = signal
         for ref, pad in contacts:
             ET.SubElement(signal, "contactref", element=ref, pad=pad)
+        contacts_by_net[name] = contacts
+    # Placement needs the pin-to-net assignments to apply class-pair clearances.
+    centres, placement_plans = _emit_elements(root, elements, spec, libraries, stack)
+    for name, signal in board_signals.items():
+        contacts = contacts_by_net[name]
         _emit_preroute(signal, nets[name], stack, spec.routing, [centres[contact] for contact in contacts], rules,
                        has_pour=name in poured_nets)
     for pour in spec.board["pours"]:
@@ -393,20 +395,27 @@ def build_board(
         _restrict_polygon(polygon, stack, f"{name} pour")
     overrides = {row["ref"]: row for row in spec.board["placements"]}
     prerouted = {pin["part"] for net in spec.nets if net.get("wires") or net.get("vias") for pin in net["pins"]}
-    optimize = []
+    protected = {pin["part"] for net in spec.nets if net["name"] in spec.routing["protected_nets"]
+                 for pin in net["pins"]}
+    optimize, automatic = [], []
     for part in spec.parts:
         placement = overrides.get(part["ref"], part["board"])
-        if (placement and placement.get("optimize_placement") and part["ref"] not in prerouted
-                and not any(placement.get(key) for key in ("fixed", "off_grid", "allow_outside"))):
+        if (not placement or part["ref"] in prerouted or part["ref"] in protected
+                or any(placement.get(key) for key in ("fixed", "off_grid", "allow_outside"))):
+            continue
+        if placement.get("optimize_placement"):
             optimize.append(part["ref"])
-    if optimize:
+        elif "optimize_placement" not in placement and libraries.parts[part["ref"]].physical:
+            automatic.append(part["ref"])
+    if optimize or automatic:
         from ..edit_placement import place_changed_parts
-        moved = {move["ref"] for move in place_changed_parts(root, optimize)}
+        moved = {move["ref"]: move for move in place_changed_parts(root, optimize, automatic=automatic)}
         for index, plan in enumerate(placement_plans):
             if plan["ref"] in moved:
                 element = elements.find(f"element[@name='{plan['ref']}']")
                 at = tuple(float(element.get(axis)) for axis in "xy")
                 placement_plans[index] = part_placement.plan(root, plan["ref"], at, exact=True)
+                placement_plans[index]["off_grid_reason"] = moved[plan["ref"]].get("off_grid_reason")
     for plan in placement_plans:
         try:
             plan["label"] = part_placement.plan_label(root, plan["ref"], allow_outside=plan["allow_outside"])

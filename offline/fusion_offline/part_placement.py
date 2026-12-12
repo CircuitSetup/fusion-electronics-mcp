@@ -31,10 +31,10 @@ def next_reference(prefix, occupied):
             return ref
 
 
-def placement_grid(root):
+def placement_grid(root, *, default=(0.25, (0.0, 0.0))):
     grid = root.find("./drawing/grid")
     if grid is None:
-        return None
+        return default
     unit = grid.get("unitdist", grid.get("unit", "mm"))
     pitch = _mm(grid.attrib["distance"] + unit)
     if not pitch or pitch <= 0:
@@ -91,19 +91,18 @@ def _copper_shapes(obstacles, layer):
         if o.restrict_layer == 43 or o.is_pad and not o.is_npth and not o.restrict_layer:
             continue
         if o.kind == "circle":
-            yield PC._circle(*o.data), o.net or "hole or restriction", bool(o.restrict_layer)
+            yield PC._circle(*o.data), o
         elif o.kind == "seg":
-            yield PC._stadium(*o.data), o.net or "copper", False
+            yield PC._stadium(*o.data), o
         elif o.kind == "polygon":
-            yield FP.convex_hull(o.data[2]), "copper restriction", True
+            yield FP.convex_hull(o.data[2]), o
 
 
 def _points(preferred, grid, exact):
-    if exact or grid is None:
-        yield preferred
     if exact:
+        yield preferred
         return
-    pitch, origin = grid or (0.5, preferred)
+    pitch, origin = grid
     base = [int((Decimal(str((coord - offset) / pitch))).to_integral_value(rounding=ROUND_HALF_UP))
             for coord, offset in zip(preferred, origin)]
     radius = min(24, max(2, math.ceil(8 / pitch)))
@@ -113,7 +112,7 @@ def _points(preferred, grid, exact):
 
 
 def plan(root, ref, preferred, *, exact=False, allow_outside=False, check_copper=True):
-    """Search grid points first, using the requested point for a local copper-clearance exception."""
+    """Search grid points first and require the same checks at an exact position."""
     board = root.find("./drawing/board")
     element = next(el for el in board.findall("./elements/element") if el.get("name") == ref)
     preferred = tuple(round(float(v), 4) for v in preferred)
@@ -130,7 +129,11 @@ def plan(root, ref, preferred, *, exact=False, allow_outside=False, check_copper
     pads = PC.pads(root)
     stack = parse_board_design(root).copper_layers
     copper = {side: list(_copper_shapes(obstacles, layer)) for side, layer in zip(("top", "bottom"), (stack[0], stack[-1]))}
-    minimum = _mm(rules.get("mdWirePad")) or 0.0
+    from .router import _class_gaps
+    class_gaps = {p.net: _class_gaps(root, p.net) for p in pads if p.ref == ref and p.net}
+
+    def gap(pad, net, key, fallback=None):
+        return max(_mm(rules.get(key, rules.get(fallback))) or 0, class_gaps.get(pad.net, {}).get(net, 0))
 
     def conflict(at):
         delta = tuple(b - a for a, b in zip(origin, at))
@@ -153,13 +156,18 @@ def plan(root, ref, preferred, *, exact=False, allow_outside=False, check_copper
                 if other.ref == ref or not pad.sides & other.sides:
                     continue
                 key = "mdSmdSmd" if pad.smd and other.smd else "mdSmdPad" if pad.smd or other.smd else "mdPadPad"
-                gap = _mm(rules.get(key)) or 0.0
-                if FP.separation(moved, other.poly) < gap - 1e-6:
+                if FP.separation(moved, other.poly) < gap(pad, other.net, key) - 1e-6:
                     return f"pad {other.ref}.{other.name}"
             for side in pad.sides if check_copper else ():
-                for poly, net, restriction in copper[side]:
-                    if (restriction or not pad.net or pad.net != net) and FP.separation(moved, poly) < minimum + 1e-6:
-                        return f"routing clearance at {ref}.{pad.name} beside {net}"
+                for poly, obstacle in copper[side]:
+                    if pad.net and pad.net == obstacle.net and not obstacle.restrict_layer:
+                        continue
+                    if obstacle.is_via:
+                        minimum = gap(pad, obstacle.net, "mdSmdVia" if pad.smd else "mdPadVia", "mdPadVia")
+                    else:
+                        minimum = gap(pad, obstacle.net, "mdWireSmd" if pad.smd else "mdWirePad", "mdWirePad")
+                    if FP.separation(moved, poly) < minimum + 1e-6:
+                        return f"routing clearance at {ref}.{pad.name} beside {obstacle.net or 'hole or restriction'}"
         return None
 
     grid = placement_grid(root)
@@ -172,9 +180,9 @@ def plan(root, ref, preferred, *, exact=False, allow_outside=False, check_copper
         first_conflict = first_conflict or reason
         if reason.startswith("routing clearance"):
             routing_conflict = routing_conflict or reason
-    if grid and not exact and routing_conflict and conflict(preferred) is None:
+    if not exact and conflict(preferred) is None:
         return {"ref": ref, "at": list(preferred), "rotation": element.get("rot", "R0"),
-                "off_grid_reason": routing_conflict, "allow_outside": allow_outside}
+                "off_grid_reason": routing_conflict or first_conflict, "allow_outside": allow_outside}
     raise ValueError(f"{ref}: no legal nearby placement at {preferred}. Conflict with {first_conflict}")
 
 
