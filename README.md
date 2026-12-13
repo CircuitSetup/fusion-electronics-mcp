@@ -51,7 +51,7 @@ fusion-electronics-mcp tools
 
 ### 1. Install the server
 
-Requires **Python 3.12+** and **Git**. Live editing and native import also require Autodesk Fusion desktop on Windows or macOS. CircuitSetup server **0.5.0** shipped with add-in **0.14.27**. This source tree bundles add-in **0.14.28** for the new event hooks and faster editor switches.
+Requires **Python 3.12+** and **Git**. Live editing and native import also require Autodesk Fusion desktop on Windows or macOS. CircuitSetup server **0.6.0** bundles add-in **0.14.28** for the new event hooks and faster editor switches.
 
 ```bash
 git clone https://github.com/CircuitSetup/fusion-electronics-mcp.git

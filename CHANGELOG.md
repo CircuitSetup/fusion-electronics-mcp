@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (Unreleased)
 
 - Size single traces and differential pairs against a reviewed manufacturer stackup with `match_impedance`.
 - Preview and apply new controlled routes with `route_impedance`. Check saved reference copper before writing and verify the routed geometry afterward.
@@ -10,6 +10,7 @@
 - Finish editor switches early when Fusion confirms the workspace, active document and editor.
 - Follow document creation, deactivation, save start, workspace changes and completed uploads with `get_fusion_events` in add-in 0.14.28.
 - Track the latest selection change separately so clicks preserve command history.
+- Open offline candidates from `0.5.0`, `0.4.0` and `0.3.0+workflow.35` with their original manifest hashes.
 
 ## 0.5.0 (2026-12-12)
 
