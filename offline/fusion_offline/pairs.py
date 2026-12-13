@@ -795,7 +795,7 @@ def plan_pair(root: ET.Element, p_net: str, n_net: str, centreline, width: float
               tune_at: str = "longest", same_net_gap: float = 0.25, min_width: float = 0.09,
               neck_down: bool = False, add_length: float = 0.0, detour_style: str = "45",
               detour_max_depth: float = 1.0, detour_radius: float | None = None, detour_side: str = "auto",
-              layer_depths: dict | None = None) -> dict:
+              layer_depths: dict | None = None, wire_clearances: dict | None = None) -> dict:
     """Plan a coupled route for one pair. centreline: [[x, y], ...] from the
     start pads' end to the end pads' end (the trunk; fan-ins are added).
     p_head / n_head: optional explicit path from that trace's start pad to its
@@ -811,7 +811,8 @@ def plan_pair(root: ET.Element, p_net: str, n_net: str, centreline, width: float
     coupled with the same width and gap on the new layer.
     Clearances: each check uses the largest of `clearance` (default: the
     board's wire rules), the obstacle net's class clearance (net_clearance)
-    and the pair's class clearance (pair_clearance), plus `margin`.
+    the pair's class clearance (pair_clearance) and the applicable WirePad, WireSmd
+    or WireVia rule (wire_clearances), plus `margin`.
     Tuning adds bumps to the shorter trace on a straight run on ANY layer
     (tails after vias included): tune_style "rounded" (default) or "45",
     tune_radius / tune_flat / tune_gap / tune_max_height set the shape, and
@@ -900,7 +901,13 @@ def plan_pair(root: ET.Element, p_net: str, n_net: str, centreline, width: float
     pc = pair_clearance or 0.0
 
     def need(o):                                           # clearance DRC enforces to this obstacle
-        return max(clearance, net_clearance.get(o.net, 0.0) if o.net else 0.0, pc) + margin
+        obstacle_gap = 0.0
+        if wire_clearances:
+            if o.is_pad:
+                obstacle_gap = wire_clearances.get("WireSmd" if o.layers else "WirePad", 0.0)
+            elif o.is_via:
+                obstacle_gap = wire_clearances.get("WireVia", 0.0)
+        return max(clearance, net_clearance.get(o.net, 0.0) if o.net else 0.0, pc, obstacle_gap) + margin
     # P and N are in the same class: DRC holds their vias apart by the class-to-class clearance too
     # (eth_100's 0.15 mm on the PoE board; 0.73 mm spacing from the 0.12 mm board rule failed it)
     via_clear = max(via_clearance if via_clearance is not None else max(_mm(rules.get("mdViaVia"), 0.0), clearance),

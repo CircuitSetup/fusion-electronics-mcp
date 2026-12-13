@@ -145,7 +145,7 @@ class Grid:
                  soft_cost: float = 4.0, pour_cost: float = 30.0, plane_cost: float = 0.25,
                  soft_tags: set | None = None, rip_cost: float = 15.0, necks=(), neck_width: float | None = None,
                  hug: float = 0.0, progress: SearchProgress | None = None, via_states: int = 1,
-                 via_radii=None, via_drill=None):
+                 via_radii=None, via_drill=None, wire_clearances=None, net_clearance=None):
         checkpoint = self.checkpoint = progress.checkpoint if progress else None
         obs, rules, outline = cache if cache else board_obstacles(root)
         obs = [replace(o, trace_holes=()) if o.trace_holes and o.trace_holes_for[0] != net else o for o in obs]
@@ -161,6 +161,10 @@ class Grid:
         if "mdViaVia" not in rules:
             self.gaps["ViaVia"] = self.gaps["WireVia"]
         self.class_gaps = _class_gaps(root, net)
+        for kind, distance in (wire_clearances or {}).items():
+            self.gaps[kind] = max(self.gaps[kind], distance)
+        for other, distance in (net_clearance or {}).items():
+            self.class_gaps[other] = max(self.class_gaps.get(other, 0), distance)
         self.half = width / 2
         # neck-down: within each neck circle (cx, cy, r) around a pad the trace may narrow to neck_width
         self.necks = [n for n in necks if neck_width and neck_width < width]
@@ -485,7 +489,8 @@ def route(root: ET.Element, net: str, start: tuple[float, float], start_layers: 
           layers: tuple | None = None, via_spans: list | None = None, *,
           budget: RoutingBudget | None = None, max_vias_per_connection: int | None = None,
           clock=None, _progress: SearchProgress | None = None, _tap_exclude=None, min_width_mm=0.0,
-          auto_via_diameter: bool = True) -> Route:
+          auto_via_diameter: bool = True, wire_clearances: dict | None = None,
+          net_clearance: dict | None = None) -> Route:
     """Route `net` from pad centre `start` (on any of start_layers) to pad centre `goal`, or
     (join_existing) to whichever is nearer: the goal pad or any trace the net already has, which
     it taps where it meets it (Fusion connects a trace ending part-way along another, verified
@@ -495,7 +500,9 @@ def route(root: ET.Element, net: str, start: tuple[float, float], start_layers: 
     steps or 2.5 mm of travel, whichever is greater.
 
     A wide trace can neck down within neck_len of a narrow pad when full width lacks
-    clearance. The board, class and policy minima still apply to the escape."""
+    clearance. The board, class and policy minima still apply to the escape.
+    wire_clearances raises individual WirePad, WireSmd or WireVia minima.
+    net_clearance supplies additional separation by obstacle net."""
     progress = _progress
     if progress is None and budget is None and max_vias_per_connection is not None:
         budget = RoutingBudget(max_vias_per_connection=max_vias_per_connection)
@@ -517,7 +524,8 @@ def route(root: ET.Element, net: str, start: tuple[float, float], start_layers: 
                         prefer_layer, vias, via_drill, via_d, step, turn_cost, via_cost, layer_cost,
                         max_nodes, join_existing, margin_mm, soft_cost, tap_exclude, pour_cost, plane_cost,
                         cache, h_weight, soft_tags, rip_cost, neck_width, neck_len, hug, layers, via_spans, progress,
-                        min_width_mm=min_width_mm, auto_via_diameter=auto_via_diameter)
+                        min_width_mm=min_width_mm, auto_via_diameter=auto_via_diameter,
+                        wire_clearances=wire_clearances, net_clearance=net_clearance)
         if progress is not None:
             progress.checkpoint()
             termination = ("routed" if result.legs and not result.problems else
@@ -540,7 +548,8 @@ def _route(root: ET.Element, net: str, start: tuple[float, float], start_layers:
           plane_cost: float = 0.25, cache=None, h_weight: float = 1.0, soft_tags: set | None = None,
           rip_cost: float = 15.0, neck_width: float | None = None, neck_len: float = 1.5, hug: float = 0.0,
           layers: tuple | None = None, via_spans: list | None = None, progress: SearchProgress | None = None,
-          *, min_width_mm=0.0, auto_via_diameter=True, _fine_origin=None) -> Route:
+          *, min_width_mm=0.0, auto_via_diameter=True, _fine_origin=None,
+          wire_clearances=None, net_clearance=None) -> Route:
     checkpoint = progress.checkpoint if progress else None
     if checkpoint:
         checkpoint()
@@ -624,7 +633,8 @@ def _route(root: ET.Element, net: str, start: tuple[float, float], start_layers:
     G = Grid(root, net, width, clearance, step, origin, layers=layers, via_d=effective_diameter, window=window, cache=obs_all,
              soft_cost=soft_cost, pour_cost=pour_cost, plane_cost=plane_cost, soft_tags=soft_tags, rip_cost=rip_cost,
              necks=necks, neck_width=nw, hug=hug, progress=progress, via_states=via_states,
-             via_radii=via_radii, via_drill=via_drill if vias and len(layers) > 1 else None)
+             via_radii=via_radii, via_drill=via_drill if vias and len(layers) > 1 else None,
+             wire_clearances=wire_clearances, net_clearance=net_clearance)
     si, sj = G.ij(*start)
     gi, gj = G.ij(*goal)
     r = Route(net, via_drill=via_drill, via_diameter=diameters['outer'] if via_d is None else via_d,
@@ -717,6 +727,7 @@ def _route(root: ET.Element, net: str, start: tuple[float, float], start_layers:
                                soft_cost, tap_exclude, pour_cost, plane_cost, obs_all, h_weight,
                                None, rip_cost, neck_width, neck_len, hug, common, (), progress,
                                min_width_mm=min_width_mm, auto_via_diameter=auto_via_diameter,
+                               wire_clearances=wire_clearances, net_clearance=net_clearance,
                                _fine_origin=_channel_origin(G, common, start, goal, origin, .05))
             except BudgetStop as exc:
                 if exc.termination != "node_limit":

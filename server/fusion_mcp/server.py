@@ -1499,7 +1499,7 @@ def check_trace_impedance(plan_file: str, nets: list[str], target_ohm: float, to
     with session.bridge.lock.hold("check_trace_impedance"):
         data = CheckedBoard(session, plan_file, nets)
         native = data.measured_board()
-        width, gap = data.limits()
+        width, gap, _, _ = data.limits()
     return {**data.evidence(), **audit(data.board, data.stack, native, nets,
                                        target_ohm, tolerance_pct, return_via_radius_mm,
                                        min_gap_mm=gap, min_width_mm=width)}

@@ -234,6 +234,73 @@ class ToolTest(unittest.TestCase):
         self.assertLess(abs(result['deviation_pct']), .5)
 
     @unittest.skipUnless(find_spec('shapely'), "requires power extra")
+    def test_wire_to_smd_clearance_blocks_preview_and_write_without_changing_pair_gap(self):
+        root = ET.fromstring(self.bridge.xml)
+        ET.SubElement(root.find('.//elements'), 'element', name='X1', library='L', package='SMD1',
+                      x='10', y='1')
+        other = ET.SubElement(root.find('.//signals'), 'signal', name='OBS')
+        ET.SubElement(other, 'contactref', element='X1', pad='1')
+        self.bridge.xml = ET.tostring(root)
+        args = dict(self.args, centreline_mm=[[1, 0], [19, 0]])
+        rule = ET.SubElement(self.bridge.rules, 'rule', type='Copper Clearance',
+                             onescope='is_wire_polygon', otherscope='is_smd', value='0.8mm')
+        preview = S.route_impedance(**args)
+        self.assertEqual(preview['match']['min_gap_mm'], .12)
+        self.assertEqual(preview['status'], 'blocked')
+        self.assertIn('OBS', [c['with'] for c in preview['plan']['conflicts']])
+        rule.attrib.update(onescope='is_smd', otherscope='is_wire_polygon')
+        self.assertFalse(S.route_impedance(**args, dry_run=False)['written'])
+        self.assertFalse(S.route_impedance(self.p, ['DP'], 50, from_pad='P1.1', to_pad='P2.1',
+                                           dry_run=False)['written'])
+        self.assertFalse(self.bridge.ran)
+        for attrs in (dict(enabled='no'), dict(enabled='yes', samesignal='yes'),
+                      dict(samesignal='no', onescope='is_pad')):
+            rule.attrib.update(attrs)
+            self.assertEqual(S.route_impedance(**args)['status'], 'preview')
+
+    @unittest.skipUnless(find_spec('shapely'), "requires power extra")
+    def test_cross_class_and_object_rules_apply_to_obstacles_only(self):
+        root = ET.fromstring(self.bridge.xml)
+        classes = root.find('.//classes')
+        ET.SubElement(classes, 'class', number='0', name='default')
+        ET.SubElement(classes, 'class', number='3', name='power')
+        ground = root.find(".//signal[@name='GND']")
+        ground.set('class', '3')
+        ET.SubElement(ground, 'via', x='10', y='1.35', drill='.3', diameter='.6', extent='1-16')
+        self.bridge.xml = ET.tostring(root)
+        args = dict(self.args, centreline_mm=[[1, 0], [19, 0]])
+        rule = ET.SubElement(self.bridge.rules, 'rule', type='Copper Clearance',
+                             onescope='classes=0', otherscope='is_via', value='0.8mm')
+        self.assertEqual(S.match_impedance(**self.args)['min_gap_mm'], .12)
+        rule.set('otherscope', 'classes=3')
+        self.assertEqual(S.match_impedance(**self.args)['min_gap_mm'], .12)
+        pair = S.route_impedance(**args)
+        self.assertIn('GND', [c['with'] for c in pair['plan']['conflicts']])
+        one = S.route_impedance(self.p, ['DP'], 50, from_pad='P1.1', to_pad='P2.1')
+        self.assertGreater(one['length_mm']['DP'], 20)
+        rule.set('samesignal', 'yes')
+        self.assertEqual(S.route_impedance(**args)['status'], 'preview')
+        self.assertFalse(self.bridge.ran)
+
+    @unittest.skipUnless(find_spec('shapely'), "requires power extra")
+    def test_wire_to_via_rule_keeps_pad_gap_and_routes_single_around_barrel(self):
+        args = dict(self.args, centreline_mm=[[1, 0], [19, 0]])
+        ET.SubElement(self.bridge.rules, 'rule', type='Copper Clearance',
+                      onescope='is_via', otherscope='is_wire_polygon', value='800um')
+        self.assertEqual(S.route_impedance(**args)['status'], 'preview')
+        root = ET.fromstring(self.bridge.xml)
+        ground = root.find(".//signal[@name='GND']")
+        ET.SubElement(ground, 'via', x='10', y='1.35', drill='.3', diameter='.6', extent='1-16')
+        self.bridge.xml = ET.tostring(root)
+        pair = S.route_impedance(**args, dry_run=False)
+        self.assertEqual(pair['status'], 'blocked')
+        self.assertIn('GND', [c['with'] for c in pair['plan']['conflicts']])
+        one = S.route_impedance(self.p, ['DP'], 50, from_pad='P1.1', to_pad='P2.1')
+        self.assertEqual(one['status'], 'preview')
+        self.assertGreater(one['length_mm']['DP'], 20)
+        self.assertFalse(self.bridge.ran)
+
+    @unittest.skipUnless(find_spec('shapely'), "requires power extra")
     def test_pair_preview_then_verified_write_with_real_solved_geometry(self):
         args = dict(self.args, centreline_mm=[[1,0],[19,0]])
         preview = S.route_impedance(**args)
@@ -260,7 +327,9 @@ class ToolTest(unittest.TestCase):
                                    min_gap_mm=.23, tolerance_pct=40, dry_run=False)
         self.assertFalse(self.bridge.ran)
         self.assertEqual(result['status'], 'blocked')
-        self.assertIn('below_minimum_gap', result['audit']['segments'][0]['issues'])
+        conflict = result['plan']['conflicts'][0]
+        self.assertEqual((conflict['net'], conflict['with']), ('DP', 'DN'))
+        self.assertAlmostEqual(conflict['short_by_mm'], .04)
 
     @unittest.skipUnless(find_spec('shapely'), "requires power extra")
     def test_readback_cannot_cross_minimum_gap_within_path_tolerance(self):

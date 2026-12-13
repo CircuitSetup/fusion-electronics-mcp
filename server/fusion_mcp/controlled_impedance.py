@@ -14,6 +14,12 @@ from fusion_offline import design, impedance, impedance_check, net_classes, pair
 from . import design_requirements as requirements
 
 
+_OBSTACLE_RULES = {
+    "is_smd": ("WireSmd",), "is_pad": ("WirePad",),
+    "is_pad_smd": ("WirePad", "WireSmd"), "is_via": ("WireVia",),
+}
+
+
 def read_plan(plan_file):
     """Recheck both source and extracted preset. An earlier successful check can go stale."""
     try:
@@ -42,31 +48,46 @@ def read_plan(plan_file):
 def _rule_limits(documents, classes):
     """Use the strictest applicable trace rule, including V2 rules absent from the export."""
     width = gap = 0
+    obstacles = dict.fromkeys(("WireSmd", "WirePad", "WireVia"), 0.0)
+    by_class = {}
 
     def wire(scope):
         # Keep unrecognized expressions conservative. Known non-wire scopes cannot
         # set the spacing between two signal traces.
-        if scope in ("is_via", "is_smd", "is_pad_smd", "is_pad", "is_hole"):
+        if scope in _OBSTACLE_RULES or scope == "is_hole":
             return False
         ids = net_classes._class_numbers(scope)
         return not ids or not classes.isdisjoint(ids)
 
     for root in documents:
-        for row in root.iter("param"):
-            key = row.get("name")
-            if key == "msWidth":
-                width = max(width, net_classes._mm(row.get("value")) or 0)
-            elif key == "mdWireWire":
-                gap = max(gap, net_classes._mm(row.get("value")) or 0)
+        # Older exports use the pad clearance for SMDs unless a separate value exists.
+        params = {p.get("name"): p.get("value") for p in root.iter("param")}
+        params.setdefault("mdWireSmd", params.get("mdWirePad"))
+        for kind in obstacles:
+            obstacles[kind] = max(obstacles[kind], net_classes._mm(params.get("md" + kind)) or 0)
+        width = max(width, net_classes._mm(params.get("msWidth")) or 0)
+        gap = max(gap, net_classes._mm(params.get("mdWireWire")) or 0)
         for row in root.iter("rule"):
-            if row.get("enabled", "yes") != "yes" or not wire(row.get("onescope")):
+            if row.get("enabled", "yes") != "yes":
                 continue
-            if row.get("type") == "Minimum Copper Width":
+            one, other = row.get("onescope"), row.get("otherscope")
+            if row.get("type") == "Minimum Copper Width" and wire(one):
                 width = max(width, impedance.positive(net_classes._mm(row.get("value")), "width rule"))
-            if (row.get("type") == "Copper Clearance" and row.get("samesignal") != "yes"
-                    and wire(row.get("otherscope"))):
+            if row.get("type") != "Copper Clearance" or row.get("samesignal") == "yes":
+                continue
+            if wire(one) and wire(other):
                 gap = max(gap, impedance.positive(net_classes._mm(row.get("value")), "spacing rule"))
-    return width, gap
+            # Either side can be the trace. Keep obstacle spacing out of the impedance solver.
+            for trace, obstacle in ((one, other), (other, one)):
+                if not wire(trace):
+                    continue
+                for kind in _OBSTACLE_RULES.get(obstacle, ()):
+                    distance = impedance.positive(net_classes._mm(row.get("value")), "spacing rule")
+                    obstacles[kind] = max(obstacles[kind], distance)
+                for number in net_classes._class_numbers(obstacle):
+                    distance = impedance.positive(net_classes._mm(row.get("value")), "spacing rule")
+                    by_class[number] = max(by_class.get(number, 0), distance)
+    return width, gap, obstacles, by_class
 
 
 class CheckedBoard:
@@ -142,12 +163,14 @@ class CheckedBoard:
 
     def limits(self, layer=None, min_width=None, min_gap=None):
         """Use the same lower bounds for planned traces and actual copper."""
-        xml = self.rules["xml"]
-        native = ET.fromstring(xml)
-        classes = net_classes.effective(self.root, xml)
+        native = ET.fromstring(self.rules["xml"])
+        # Resolve native rules by both scopes below. The generic class summary
+        # flattens rules to other classes and object types into one clearance.
+        classes = net_classes.effective(self.root, None)
         ids = {s.get('class') or '0' for s in self.root.iterfind('./drawing/board/signals/signal')
                if s.get('name') in self.nets}
-        width, gap = _rule_limits((self.root.find('./drawing/board/designrules'), native, self.source), ids)
+        documents = self.root.find('./drawing/board/designrules'), native, self.source
+        width, gap, obstacles, by_class = _rule_limits(documents, ids)
         if len(self.nets) == 2:
             gap = max(gap, router._class_gaps(self.root, self.nets[0]).get(self.nets[1], 0))
         if min_width is not None:
@@ -162,7 +185,16 @@ class CheckedBoard:
             if layer is not None and 'layers' in opts and layer not in opts['layers']:
                 raise ValueError(f"Bound requirements exclude {net} from layer {layer}")
             gap = opts['clearance']
-        return width, gap
+        return width, gap, obstacles, by_class
+
+    def _net_clearances(self, match):
+        by_class = match['class_clearances_mm']
+        limits = {s.get('name'): by_class.get(s.get('class') or '0', 0)
+                  for s in self.root.iterfind('./drawing/board/signals/signal')}
+        for name in self.nets:
+            for other, distance in router._class_gaps(self.root, name).items():
+                limits[other] = max(limits[other], distance)
+        return limits
 
     def solve(self, layer, target, tolerance, grid, min_width, min_gap, max_width, max_gap):
         section = self.stack.section(layer)
@@ -171,7 +203,7 @@ class CheckedBoard:
                 raise ValueError("A routed signal cannot be its own reference plane")
             if name not in self.board.signals:
                 raise ValueError(f"Reference net {name!r} is missing from the saved board")
-        width, gap = self.limits(layer, min_width, min_gap)
+        width, gap, obstacles, by_class = self.limits(layer, min_width, min_gap)
         if not width or not gap:
             raise ValueError("Define trace and spacing limits in the board rules or pass min_width_mm and min_gap_mm")
         pitch = None
@@ -184,7 +216,7 @@ class CheckedBoard:
                                  min_gap_mm=gap, max_width_mm=max_width, max_gap_mm=max_gap,
                                  grid_mm=grid, tolerance_pct=tolerance, pad_pitch_mm=pitch)
         return dict(**self.evidence(), **solved, layer=layer, section=asdict(section),
-                    pad_pitch_mm=pitch,
+                    pad_pitch_mm=pitch, obstacle_clearances_mm=obstacles, class_clearances_mm=by_class,
                     limitations=["Nominal cross-section estimate. Confirm with the manufacturer's solver.",
                                  "Reference coverage needs saved native fill and check_trace_impedance."])
 
@@ -204,7 +236,9 @@ class CheckedBoard:
         width = match['width_mm']
         result = router.route(self.root, name, pad(start), (layer,), pad(end), (layer,),
                               width=width, clearance=match['min_gap_mm'], layers=(layer,), vias=False,
-                              neck_len=0, min_width_mm=width, auto_via_diameter=False)
+                              neck_len=0, min_width_mm=width, auto_via_diameter=False,
+                              wire_clearances=match['obstacle_clearances_mm'],
+                              net_clearance=self._net_clearances(match))
         traces = [(name, pts) for _, pts, _ in result.pieces(width)]
         ok = (traces and not result.problems and not result.vias and
               all(lay == layer and w == width for lay, _, w in result.pieces(width)))
@@ -219,12 +253,10 @@ class CheckedBoard:
         layer = match['layer']
         if layer not in (self.stack.layers[0], self.stack.layers[-1]):
             raise ValueError("Coupled routing requires an outer layer. Inner-layer sizing remains available")
-        classes = net_classes.effective(self.root, self.rules['xml'])
-        limits = {n: classes.get(s.net_class, {}).get('clearance_mm') or 0
-                  for n, s in self.board.signals.items()}
         plan = pairs.plan_pair(self.root, *self.nets, centreline, match['width_mm'], match['gap_mm'],
                                layer=layer, other_layer=self.stack.layers[-1] if layer == 1 else 1,
-                               max_skew_mm=max_skew_mm, margin=.01, net_clearance=limits,
+                               max_skew_mm=max_skew_mm, margin=.01, net_clearance=self._net_clearances(match),
+                               clearance=match['min_gap_mm'], wire_clearances=match['obstacle_clearances_mm'],
                                pair_clearance=match['min_gap_mm'], min_width=match['min_width_mm'],
                                layer_depths=self.stack.depth, neck_down=False)
         if not plan['ok'] or any(plan[k]['vias'] or not plan[k]['traces'] for k in ('p','n')):
