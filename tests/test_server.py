@@ -333,6 +333,7 @@ EXPECTED_TOOLS = {
     "get_layer_stack", "get_design_rules",
     "prepare_layer_stack", "check_layer_stack",
     "run_drc", "run_erc", "review_schematic", "list_diff_pairs", "check_length_match", "check_impedance",
+    "match_impedance", "check_trace_impedance", "route_impedance",
     "estimate_impedance", "export_bom", "export_cpl", "check_gerbers", "check_jlc_orientation", "add_part", "connect_pins", "rename_net", "label_nets",
     "new_sheet", "set_part_variant", "set_part_value", "move_part", "rotate_part", "add_via", "add_trace", "route_pair",
     "set_board_outline", "add_hole", "add_text", "set_text_style", "rip_up", "add_pour", "list_pours", "set_pour_thermals", "add_keepout",

@@ -34,6 +34,7 @@ Build complete PCB candidates with an AI coding assistant using the **offline EA
 - **Placement and routing:** Arrange support components around ICs, align inline parts, and move components in batches. Route individual nets, differential pairs, parallel buses, and remaining connections; add copper pours, ground vias, and stitching.
 - **Keepouts:** Route around supported package and board restrictions, define explicitly authorized header connection corridors, and preflight library keepout changes. Corridors affect offline planning only and do not waive native DRC.
 - **Design checks:** Inspect parts, nets, placement, ERC/DRC findings, annular rings, solder mask, and pour clearances. Check differential-pair lengths, estimate impedance and trace widths, and compare designs with reviewed datasheet evidence and project requirements.
+- **Controlled impedance** sizing and routing use a [verified manufacturer stackup](#match-trace-impedance). Check local width, pair spacing, layer changes and return-plane coverage on saved traces.
 - **Power integrity:** Estimate DC voltage drop and locate current-density peaks across traces, pads, filled planes, and plated barrels. [Check a power rail](#check-a-power-rail)
 - **Parts and libraries:** Search Fusion libraries and the local component catalog. Create symbols and device mappings from KiCad footprints, add package variants and STEP models, and update parts and models in existing designs.
 - **Design reuse:** Import schematic connectivity, placement, and routing from KiCad boards. Reuse reviewed circuit blocks with explicit ports and separate internal nets.
@@ -170,6 +171,40 @@ Example requests:
 - “Check the USB and Ethernet differential-pair lengths and impedance.”
 - “Route USB_DP/USB_DN as a 90-ohm pair, matched to 0.1 mm.”
 - “Export the JLCPCB BOM and CPL, then check the Gerber ZIP.”
+
+### Match trace impedance
+
+Start with the manufacturer's stack for the exact build you intend to order. The MCP checks the source files and the saved Fusion stack on every call. You supply the reviewed manufacturer data and confirm that it applies to the order. For routing and detailed checks, install `python -m pip install ".[power]"` in the server environment.
+
+1. Activate the PCB. Choose a matching `.edru` or `.estackup` from `list_design_rules()` or supply one from your manufacturer. Compare bundled presets with the [current JLCPCB stackup table](https://jlcpcb.com/impedance).
+2. Call `prepare_layer_stack(stackup_file, layer_roles, rationale, source_url)` with the inspected HTTPS source. Keep the original file, the returned preset and its `plan_file` together. Assign one role per copper layer from top to bottom. References use physical positions starting at 1. The four-layer example below assumes both inner planes are GND.
+3. Open the returned `file` in Fusion's **Layer Stack Manager → Layer Stack → Open Preset File** if the stack needs changing. Apply it, create or check the reference planes, refill and save. Run `check_layer_stack(plan_file)` and resolve any mismatch.
+
+```json
+[
+  {"role": "signal", "references": [2]},
+  {"role": "ground", "net": "GND"},
+  {"role": "ground", "net": "GND"},
+  {"role": "signal", "references": [3]}
+]
+```
+
+Use the actual net names, pad names and board coordinates in millimetres. These calls show independent examples.
+
+```python
+match_impedance(plan_file, ["RF"], 50, layer="top")
+route_impedance(plan_file, ["RF"], 50, from_pad="U1.2", to_pad="J1.1")
+route_impedance(plan_file, ["USB_DP", "USB_DN"], 90, centreline_mm=[[1, 0], [19, 0]])
+check_trace_impedance(plan_file, ["TX_P", "TX_N"], 100, tolerance_pct=5)
+```
+
+`match_impedance` returns a width and, for a pair, an edge-to-edge gap. Set `grid_mm` (default 0.005), width and gap bounds to suit the fab. Supplied minima can tighten the board and rule-file limits. If no legal dimensions meet `tolerance_pct` (default 5), the result is `no_match`.
+
+`route_impedance` calculates the dimensions and previews a route on one layer for unrouted two-pad nets. Pairs use an outer-layer centreline in positive, negative net order. Review the preview and repeat with `dry_run=False` to write and check the result. The tool leaves saving to you. It blocks routes across gaps in the reference plane or without usable saved fill. It does not rip up copper, add vias or narrow a trace to escape a pad.
+
+Refill, run native DRC, save and call `check_trace_impedance`. Inspect each segment for neck-downs, impedance excursions, pair spacing and gaps in the reference copper. Inspect transitions for via stubs and nearby return vias. The default `return_via_radius_mm` is 1. A nearby via is a candidate for inspection. Missing or unsupported fill remains unverified.
+
+The IPC-2141 estimates cover plain microstrip and symmetric stripline with adjacent planes. Pair spacing is sampled along each trace. Solder mask, coplanar coupling, via impedance and electrical return continuity need separate verification. Confirm final dimensions and tolerance with the manufacturer.
 
 ### Check a power rail
 

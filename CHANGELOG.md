@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Size single traces and differential pairs against a reviewed manufacturer stackup with `match_impedance`.
+- Preview and apply new controlled routes with `route_impedance`. Check saved reference copper before writing and verify the routed geometry afterward.
+- Inspect local impedance, pair spacing, neck-downs, reference-plane gaps, layer changes, via stubs and nearby return vias with `check_trace_impedance`.
 - Inspect up to 100 parts and nets from one fresh board and schematic export with `inspect_parts_and_nets`.
 - Skip redundant file reference lookups when Fusion identifies one linked editor.
 - Finish editor switches early when Fusion confirms the workspace, active document and editor.
