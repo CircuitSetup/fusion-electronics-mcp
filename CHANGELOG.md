@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Inspect up to 100 parts and nets from one fresh board and schematic export with `inspect_parts_and_nets`.
+- Skip redundant file reference lookups when Fusion identifies one linked editor.
+- Finish editor switches early when Fusion confirms the workspace, active document and editor.
+- Follow document creation, deactivation, save start, workspace changes and completed uploads with `get_fusion_events` in add-in 0.14.28.
+- Track the latest selection change separately so clicks preserve command history.
+
 ## 0.5.0 (2026-12-12)
 
 ### Offline layout

@@ -37,7 +37,7 @@ import uuid
 import adsk.core  # type: ignore
 import adsk.electron  # type: ignore
 
-ADDIN_VERSION = "0.14.27"
+ADDIN_VERSION = "0.14.28"
 PROTOCOL = 1
 EVENT_ID = "fusion_electronics_mcp_bridge"
 DEFAULT_TIMEOUT = 60.0
@@ -343,6 +343,32 @@ def _settle(n=10):
         time.sleep(0.05)
 
 
+def _activate_and_wait(doc, kind):
+    """Shorten only confirmed switches. Keep the full wait on older Fusion builds."""
+    events = _events
+    before = events.sequence if events is not None else None
+    doc.activate()
+    if events is None:
+        _settle(20)
+        return
+    stable = None
+    for _ in range(20):
+        _settle(1)
+        activation = events.workspace_activation
+        if not activation or activation[0] <= before:
+            stable = None
+            continue
+        # Fusion can finish switching workspaces before switching the active product.
+        try:
+            ready = (doc.isActive and _app.activeDocument == doc and _product_kind() == kind
+                     and _ui.activeWorkspace.id == activation[1])
+        except (AttributeError, RuntimeError):
+            ready = False
+        if ready and stable == activation:
+            return
+        stable = activation if ready else None
+
+
 def op_ping(args):
     return {"addin_version": ADDIN_VERSION, "protocol": PROTOCOL, "fusion_version": _app.version,
             "pid": os.getpid(), "import_dispatch_probe": dict(_pair_dispatch_probe)}
@@ -373,10 +399,16 @@ def _editor_document(active, kind):
     if _kind_of(active) not in _DESIGN_PRODUCTS or kind not in _DESIGN_PRODUCTS:
         return None
     docs = _docs()
+    # A direct link is conclusive only without competing revisions or owners.
+    # Avoid the native documentReferences and cloud childReferences walks in this case.
+    kinds = [_kind_of(doc) for doc in docs]
+    peer = _family_peer(active, kind, docs)
+    if (peer is not None and getattr(peer, "isValid", True)
+            and kinds.count(kind) == 1 and kinds.count("design") <= 1):
+        return peer
     families = list(_family_keys(docs))
     active_key = next((key for doc, key in families if _same_document(doc, active)),
                       (active, _family_design(active)))
-    peer = _family_peer(active, kind, docs)
     matches = [doc for doc, key in families if _kind_of(doc) == kind
                and (_same_document(doc, peer) or _same_family(key, active_key))]
     if len(matches) > 1:
@@ -420,8 +452,7 @@ def op_activate(args):
     if not cand:
         raise BridgeError("not_open", f"no open {kind} document named {name!r}")
     if not _same_document(active, cand[0]):
-        cand[0].activate()
-        _settle(20)
+        _activate_and_wait(cand[0], kind)
     if _product_kind() != kind or not _same_document(_app.activeDocument, cand[0]):
         raise BridgeError("activate_failed", f"Fusion did not activate {kind} document {cand[0].name!r}")
     return op_context({})
@@ -1621,8 +1652,7 @@ def op_open_design(args):
         doc = min((d for d, key in families if _same_family(key, roots[0])),
                   key=lambda d: kinds.index(_kind_of(d)))
         if not doc.isActive:
-            doc.activate()
-            _settle(20)
+            _activate_and_wait(doc, _kind_of(doc))
             if not doc.isActive and getattr(_app, "activeDocument", None) != doc:
                 raise BridgeError("activate_failed", f"Fusion did not activate {doc.name!r}")
         res = op_context({})

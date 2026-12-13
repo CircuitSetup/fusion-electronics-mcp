@@ -98,16 +98,34 @@ class EventLog:
         self.session_id = uuid.uuid4().hex; self.sequence = 0
         self.events = deque(maxlen=capacity); self.lock = threading.Lock()
         self.handlers = []; self.supported = []; self.unavailable = []
+        self.selection_change = None
+        self.workspace_activation = None
 
     def append(self, kind, **fields):
         with self.lock:
+            now = datetime.now(timezone.utc).isoformat()
+            if kind == 'activeSelectionChanged':
+                # Clicks can outnumber the entire log during a single native operation.
+                # Never let them overwrite the paired importer's command evidence.
+                revision = self.selection_change['revision'] + 1 if self.selection_change else 1
+                self.selection_change = {'revision': revision, 'time': now, **fields}
+                return
             self.sequence += 1
-            self.events.append({'seq': self.sequence, 'time': datetime.now(timezone.utc).isoformat(), 'event': kind, **fields})
+            if kind == 'workspaceActivated' and fields.get('workspace'):
+                self.workspace_activation = (self.sequence, fields['workspace'])
+            elif kind in ('workspaceActivated', 'workspaceDeactivated'):
+                self.workspace_activation = None
+            self.events.append({'seq': self.sequence, 'time': now, 'event': kind, **fields})
 
     def start(self, app, core):
+        ui = app.userInterface
         endpoints = [(app, name, 'DocumentEventHandler') for name in
-                     ('documentActivated', 'documentOpened', 'documentClosing', 'documentClosed', 'documentSaved')]
-        endpoints += [(app.userInterface, name, 'ApplicationCommandEventHandler') for name in ('commandStarting', 'commandTerminated')]
+                     ('documentCreated', 'documentActivated', 'documentDeactivated', 'documentOpened',
+                      'documentClosing', 'documentClosed', 'documentSaving', 'documentSaved')]
+        endpoints += [(ui, name, 'ApplicationCommandEventHandler') for name in ('commandStarting', 'commandTerminated')]
+        endpoints += [(ui, name, 'WorkspaceEventHandler') for name in ('workspaceActivated', 'workspaceDeactivated')]
+        endpoints += [(app, 'dataFileComplete', 'DataEventHandler'),
+                      (ui, 'activeSelectionChanged', 'ActiveSelectionEventHandler')]
         for owner, name, base in endpoints:
             try:
                 event = getattr(owner, name)
@@ -117,6 +135,15 @@ class EventLog:
                         if kind.startswith('command'):
                             fields['command_id'] = str(args.commandId)[:256]
                             if kind == 'commandTerminated': fields['reason'] = str(args.terminationReason)[:256]
+                        elif kind.startswith('workspace'):
+                            fields['workspace'] = str(args.workspace.id)[:256]
+                        elif kind == 'activeSelectionChanged':
+                            # Avoid constructing a Python wrapper for every selected entity.
+                            fields['count'] = ui.activeSelections.count
+                        elif kind == 'dataFileComplete':
+                            file = args.file
+                            if file is not None:
+                                fields.update(data_file_id=str(file.id)[:512], version=file.versionNumber)
                         elif kind != 'documentClosed':
                             doc = args.document
                             fields['document'] = {'name': str(doc.name)[:512], 'type': str(doc.objectType)[:128]}
@@ -148,6 +175,7 @@ class EventLog:
             return {'session_id': self.session_id, 'events': rows, 'reset': reset, 'dropped': after_seq < oldest-1,
                     'oldest_seq': oldest, 'latest_seq': self.sequence,
                     'next_after_seq': rows[-1]['seq'] if rows else after_seq,
+                    'selection_change': dict(self.selection_change) if self.selection_change else None,
                     'supported_events': self.supported[:], 'unavailable_events': self.unavailable[:]}
 
 

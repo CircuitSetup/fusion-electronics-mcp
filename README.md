@@ -50,7 +50,7 @@ fusion-electronics-mcp tools
 
 ### 1. Install the server
 
-Requires **Python 3.12+** and **Git**. Live editing and native import also require Autodesk Fusion desktop on Windows or macOS. CircuitSetup server **0.5.0** includes the offline routing and placement improvements. It uses the same Fusion add-in **0.14.27**.
+Requires **Python 3.12+** and **Git**. Live editing and native import also require Autodesk Fusion desktop on Windows or macOS. CircuitSetup server **0.5.0** shipped with add-in **0.14.27**. This source tree bundles add-in **0.14.28** for the new event hooks and faster editor switches.
 
 ```bash
 git clone https://github.com/CircuitSetup/fusion-electronics-mcp.git
@@ -138,6 +138,21 @@ After import, refill polygons where needed, run native ERC/DRC, and inspect airw
 ### Work on an existing Fusion design
 
 Open the design and call `get_context()` to confirm the document and editor. Use `get_eagle_command_guide()` for supported tools, Electronics commands, and scripts.
+
+For several lookups, call `inspect_parts_and_nets(refs=["U1", "C2"], nets=["VCC", "GND"])`.
+It reads the board and schematic once per request and returns the same details as `get_part`
+and `get_net`. Use up to 100 exact names in total. The result lists missing names separately
+and reports which documents were available. Pass `expected_document_id` from
+`get_context().active_document.document_id` to reject a switch since your last read.
+
+With add-in 0.14.28, call `get_fusion_events()` to follow document creation, tab and workspace
+changes, save progress and completed uploads. Check `supported_events` for hooks available in
+your Fusion build. Pass the returned `session_id` and use `next_after_seq` as `after_seq` on
+the next call. Refresh context if `reset` or `dropped` is true.
+
+The latest change from Fusion's Select command appears separately in `selection_change`.
+When its `revision` changes within the same session, use `get_fusion_selection()` for details.
+A count of zero means the selection cleared. Always check the live document before editing.
 
 For reviewed schematic changes:
 
