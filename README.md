@@ -139,6 +139,12 @@ After import, refill polygons where needed, run native ERC/DRC, and inspect airw
 
 Open the design and call `get_context()` to confirm the document and editor. Use `get_eagle_command_guide()` for supported tools, Electronics commands, and scripts.
 
+For several lookups, call `inspect_parts_and_nets(refs=["U1", "C2"], nets=["VCC", "GND"])`.
+It reads the board and schematic once per request and returns the same details as `get_part`
+and `get_net`. Use up to 100 exact names in total. The result lists missing names separately
+and reports which documents were available. Pass `expected_document_id` from
+`get_context().active_document.document_id` to reject a switch since your last read.
+
 For reviewed schematic changes:
 
 1. Call `preview_schematic_edits` or `preview_circuit_block` to generate a preview and plan without changing CAD.
