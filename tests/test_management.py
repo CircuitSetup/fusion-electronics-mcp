@@ -95,6 +95,68 @@ class ManagementTest(unittest.TestCase):
         log.close(); self.assertEqual(app.documentActivated.handlers, [])
         self.assertEqual(app.userInterface.commandStarting.handlers, [])
 
+    def test_optional_document_workspace_and_upload_hooks_are_metadata_only(self):
+        ui = types.SimpleNamespace(workspaceActivated=Event(), workspaceDeactivated=Event())
+        app = types.SimpleNamespace(userInterface=ui, documentCreated=Event(), documentDeactivated=Event(),
+                                    documentSaving=Event(), dataFileComplete=Event())
+        core = types.SimpleNamespace(DocumentEventHandler=object, WorkspaceEventHandler=object, DataEventHandler=object)
+        log = self.M.EventLog()
+        log.start(app, core)
+        doc = types.SimpleNamespace(document=types.SimpleNamespace(name='PCB', objectType='BoardDocument'))
+        ws = types.SimpleNamespace(workspace=types.SimpleNamespace(id='board-editor'))
+        app.documentCreated.fire(doc)
+        app.documentSaving.fire(doc)
+        app.documentDeactivated.fire(doc)
+        ui.workspaceDeactivated.fire(ws)
+        ui.workspaceActivated.fire(ws)
+        file = types.SimpleNamespace(id='cloud-id', versionNumber=7)
+        app.dataFileComplete.fire(types.SimpleNamespace(file=file, filename='private/path'))
+        data = log.read()
+        kinds = ['documentCreated', 'documentSaving', 'documentDeactivated', 'workspaceDeactivated',
+                 'workspaceActivated', 'dataFileComplete']
+        self.assertEqual([e['event'] for e in data['events']], kinds)
+        self.assertCountEqual(data['supported_events'], kinds)
+        self.assertIn('activeSelectionChanged', data['unavailable_events'])
+        self.assertEqual(data['events'][1]['document']['name'], 'PCB')
+        self.assertEqual(data['events'][4]['workspace'], 'board-editor')
+        self.assertEqual(data['events'][5]['data_file_id'], 'cloud-id')
+        self.assertEqual(data['events'][5]['version'], 7)
+        self.assertNotIn('private/path', str(data))
+        app.dataFileComplete.fire(types.SimpleNamespace(file=None))
+        self.assertEqual(log.read(log.session_id, 6)['events'][0]['event'], 'dataFileComplete')
+        log.close()
+        for event in (app.documentCreated, app.documentSaving, app.documentDeactivated, app.dataFileComplete,
+                      ui.workspaceActivated, ui.workspaceDeactivated):
+            self.assertFalse(event.handlers)
+
+    def test_selection_bursts_do_not_evict_or_advance_command_history(self):
+        ui = types.SimpleNamespace(activeSelectionChanged=Event(), activeSelections=types.SimpleNamespace(count=2))
+        log = self.M.EventLog(capacity=2)
+        log.start(types.SimpleNamespace(userInterface=ui), types.SimpleNamespace(ActiveSelectionEventHandler=object))
+        log.append('commandStarting', command_id='ImportSCHAndBRDCmd')
+        for _ in range(501):
+            ui.activeSelectionChanged.fire(None)
+        log.append('commandTerminated', command_id='ImportSCHAndBRDCmd')
+        data = log.read()
+        self.assertFalse(data['dropped'])
+        self.assertEqual(data['latest_seq'], 2)
+        self.assertEqual([e['event'] for e in data['events']], ['commandStarting', 'commandTerminated'])
+        self.assertEqual(data['selection_change']['count'], 2)
+        self.assertEqual(data['selection_change']['revision'], 501)
+        ui.activeSelections.count = 0
+        ui.activeSelectionChanged.fire(None)
+        cleared = log.read(log.session_id, data['next_after_seq'])
+        self.assertEqual(cleared['events'], [])
+        self.assertEqual(cleared['selection_change']['count'], 0)
+        self.assertEqual(cleared['selection_change']['revision'], 502)
+        self.assertEqual(data['selection_change']['count'], 2)
+        del ui.activeSelections
+        ui.activeSelectionChanged.fire(None)
+        self.assertEqual(log.read()['latest_seq'], 2)
+        self.assertIn('detail_error', log.read()['selection_change'])
+        log.close()
+        self.assertFalse(ui.activeSelectionChanged.handlers)
+
     def test_reload_helper_checks_deadline_and_old_instance_before_stopping(self):
         M = self.M; target = Script(self.owner, identity=M.MAIN_ID); target.isRunning = True
         self.app.scripts.values.append(target)

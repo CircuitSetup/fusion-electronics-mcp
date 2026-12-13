@@ -53,6 +53,7 @@ mcp = MCPServer(
         "(Preferences > General > API) or the FusionElectronicsMCP add-in. "
         "Coordinates are millimetres. Reads reflect the design as "
         "exported at call time. Use inspect_parts_and_nets for multiple part or net lookups in one read. "
+        "With the add-in, use get_fusion_events to follow workspace, save and selection changes. "
         "Normal edits are verified by reading the design back. "
         "For live edits, use command-backed tools before using UI clicks. Read the target design. "
         "Use refill_pours for Fusion's native copper refill and "
@@ -207,10 +208,11 @@ def stop_fusion_script(folder: str, expected_id: str) -> dict:
 
 @tool(READ)
 def get_fusion_events(session_id: str | None = None, after_seq: int = 0, limit: int = 100) -> dict:
-    """Read the bounded 500-entry in-memory Fusion document/command/lifecycle event log.
-    Pass returned session_id and next_after_seq to continue. reset means the add-in restarted;
-    dropped means entries were overwritten. Metadata only, not a design diff or durable audit.
-    Reports unsupported event subscriptions. This does not export or modify a design."""
+    """Read up to 200 entries from Fusion's 500-entry document, command and workspace log.
+    Continue with session_id and next_after_seq. reset indicates a restart and dropped indicates
+    overwritten history. Check supported_events for available hooks like dataFileComplete.
+    The latest selection_change has a separate revision within this session. When it changes,
+    call get_fusion_selection for details. Events are hints. Verify live state before editing."""
     return session.bridge.call('events', dict(session_id=session_id, after_seq=after_seq, limit=limit))
 
 
