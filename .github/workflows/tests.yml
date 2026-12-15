@@ -28,7 +28,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install ".[render,documents,power]"
+      # Avoid compiling MuPDF from source when a release lacks an Intel Mac wheel.
+      - run: python -m pip install --only-binary=PyMuPDF ".[render,documents,power]"
       - name: Install the browser for offline report checks
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
         run: |
