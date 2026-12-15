@@ -50,7 +50,8 @@ class AutorouteLockTest(unittest.TestCase):
                     mock.patch.object(bridge, "_info", return_value={"pid": 1}), \
                     mock.patch.object(bridge, "_call", side_effect=transport), \
                     mock.patch.object(AR.dg, "supported", return_value=True), \
-                    mock.patch.object(AR.dg, "windows", side_effect=lambda pid: [dialog] if dispatched.is_set() else []), \
+                    mock.patch.object(AR.dg, "windows", side_effect=lambda pid: [
+                        dialog] if dispatched.is_set() and not applied.is_set() else []), \
                     mock.patch.object(AR.dg, "read", return_value={"items": ["1 completed Optimize4: 100.0% Vias: 0"]}), \
                     mock.patch.object(AR.dg, "act", side_effect=action):
                 with bridge.lock.hold("autoroute"):
@@ -110,6 +111,17 @@ class AutorouteLockTest(unittest.TestCase):
                     mock.patch.object(AR.dg, "act", side_effect=action):
                 with bridge.lock.hold("autoroute"), self.assertRaisesRegex(AR.AutorouteStateUnknown, "missing"):
                     AR.run(bridge, timeout_s=1, poll_s=0.01, expected_document_id="board")
+
+    def test_open_dialog_at_deadline_leaves_outcome_unknown(self):
+        bridge = mock.Mock()
+        bridge._info.return_value = {"pid": 1}
+        dialog = SimpleNamespace(title="Routing Variants", is_toast=False)
+        with (mock.patch.object(AR, "Bridge", return_value=bridge),
+              mock.patch.object(AR.dg, "supported", return_value=True),
+              mock.patch.object(AR.dg, "windows", side_effect=lambda pid: [dialog] if bridge.call.called else []),
+              mock.patch.object(AR.dg, "read", return_value={"items": []})):
+            with self.assertRaisesRegex(AR.AutorouteStateUnknown, "routing dialog closed"):
+                AR.run(bridge, timeout_s=0.1, poll_s=0.01, expected_document_id="board")
 
     def test_dialog_read_that_outlasts_watcher_does_not_click(self):
         stop = threading.Event()
