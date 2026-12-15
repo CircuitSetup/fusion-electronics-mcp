@@ -31,6 +31,7 @@ from . import commands as C
 from . import staleness
 from . import dialogs
 from .bridge import BridgeOpError, BridgeUnavailable
+from .design_lookup import DesignLookup
 from .fusion_lock import FusionBusy
 from .library import Library, build_script, same_package, validate_pad_names
 from .session import Session, Snapshot, WriteFailed, WriteUncertain
@@ -42,13 +43,18 @@ mcp = MCPServer(
     instructions=(
         "Follow the user's workflow choice. If unspecified, start new PCBs and substantial PCB edits offline. "
         "Call get_offline_compiler_workflow for the offline tools and the handoff for existing designs. "
+        "Use start_project or resume_project for persistent work. Use prepare_design_edit for saved pairs, "
+        "review_design to inspect findings, optimize_layout and compare_revisions before explicit selection, "
+        "and prepare_manufacturing for BOM, CPL and supplied CAM checks. "
         "Use live Fusion for context, targeted edits to the active design, importing reviewed candidates, "
         "refilling copper, and native ERC/DRC. Start live work with get_context. Before each live write, "
         "verify the exact target design and revision or the import destination. Live tools need Fusion running "
         "with its MCP server turned on "
         "(Preferences > General > API) or the FusionElectronicsMCP add-in. "
         "Coordinates are millimetres. Reads reflect the design as "
-        "exported at call time. Normal edits are verified by reading the design back. "
+        "exported at call time. Use inspect_parts_and_nets for multiple part or net lookups in one read. "
+        "With the add-in, use get_fusion_events to follow workspace, save and selection changes. "
+        "Normal edits are verified by reading the design back. "
         "For live edits, use command-backed tools before using UI clicks. Read the target design. "
         "Use refill_pours for Fusion's native copper refill and "
         "start_via_stitching or apply_via_stitching for editable native Via Stitching features. "
@@ -202,10 +208,11 @@ def stop_fusion_script(folder: str, expected_id: str) -> dict:
 
 @tool(READ)
 def get_fusion_events(session_id: str | None = None, after_seq: int = 0, limit: int = 100) -> dict:
-    """Read the bounded 500-entry in-memory Fusion document/command/lifecycle event log.
-    Pass returned session_id and next_after_seq to continue. reset means the add-in restarted;
-    dropped means entries were overwritten. Metadata only, not a design diff or durable audit.
-    Reports unsupported event subscriptions. This does not export or modify a design."""
+    """Read up to 200 entries from Fusion's 500-entry document, command and workspace log.
+    Continue with session_id and next_after_seq. reset indicates a restart and dropped indicates
+    overwritten history. Check supported_events for available hooks like dataFileComplete.
+    The latest selection_change has a separate revision within this session. When it changes,
+    call get_fusion_selection for details. Events are hints. Verify live state before editing."""
     return session.bridge.call('events', dict(session_id=session_id, after_seq=after_seq, limit=limit))
 
 
@@ -615,26 +622,12 @@ def list_parts(filter: str = "", limit: int = 500) -> list[dict]:
 
 @tool(READ)
 def get_part(ref: str) -> dict:
-    """Everything about one part: board placement, schematic device, attributes, and each pin's net."""
-    s = _snap()
-    fab = s.fab()
-    el = next((e for e in fab.elements if e.name == ref), None)
-    out: dict[str, Any] = {"ref": ref}
-    if el:
-        out["board"] = {"x_mm": el.x, "y_mm": el.y, "angle": el.angle, "side": "bottom" if el.mirror else "top",
-                        "package": el.package, "library": el.library, "attributes": el.attrs}
-    if s.sch_xml:
-        sch = s.schematic()
-        p = sch.parts.get(ref)
-        if p:
-            out["schematic"] = {"deviceset": p.deviceset, "device": p.device, "library": p.library,
-                                "value": p.value, "user_value": p.user_value, "attributes": p.attributes,
-                                "pins": [{"pin": x.pin, "pad": x.pad, "direction": x.direction,
-                                          "net": sch.net_of(x.part, x.pin, x.gate), "sheet": x.sheet,
-                                          "x_mm": x.x, "y_mm": x.y} for x in sch.pins if x.part == ref]}
-    if len(out) == 1:
+    """One part's board placement, schematic device, attributes and pin nets.
+    Use inspect_parts_and_nets to look up several items together."""
+    part = DesignLookup(_snap()).part(ref)
+    if part is None:
         raise KeyError(f"no part {ref!r} on the board or schematic")
-    return out
+    return part
 
 
 @tool(READ)
@@ -667,33 +660,47 @@ def list_nets(filter: str = "", limit: int = 1000) -> list[dict]:
 
 @tool(READ)
 def get_net(name: str) -> dict:
-    """One net: its schematic pins (with direction) and its board routing by layer (length_mm is
-    routed copper; unrouted_mm the air wires). Overbar markup gets a readable form."""
-    from fusion_offline import review as RV
-    s = _snap()
-    b = s.board()
-    sch = s.schematic() if s.sch_xml else None
-    out: dict[str, Any] = {"name": name}
-    if "!" in name:
-        out["overbar"] = RV.overbar(name)
-    if sch and name in sch.nets:
-        n = sch.nets[name]
-        out["schematic"] = {"class": n.net_class, "sheets": sorted(set(n.sheets)),
-                            "pins": [{"part": r.part, "pin": r.pin,
-                                      "direction": (sch.pin(r.part, r.pin, r.gate).direction if sch.pin(r.part, r.pin, r.gate) else None)}
-                                     for r in n.pins]}
-    if name in b.signals:
-        g = b.signals[name]
-        out["board"] = {"class": g.net_class, "contacts": [f"{e}.{p}" for e, p in g.contacts],
-                        "length_mm": round(sum(w.length for w in g.wires if w.layer != 19), 3),
-                        "unrouted_mm": round(sum(w.length for w in g.wires if w.layer == 19), 3),
-                        "length_by_layer_mm": {_layer_name(b, k): round(v, 3) for k, v in g.length_by_layer().items()},
-                        "widths_mm": sorted({round(w.width, 4) for w in g.wires}),
-                        "vias": [{"x_mm": v.x, "y_mm": v.y, "drill_mm": v.drill, "extent": v.extent} for v in g.vias],
-                        "polygons": g.polygons}
-    if "schematic" not in out and "board" not in out:
+    """One net's schematic pins and board routing by layer, including unrouted air wires.
+    Use inspect_parts_and_nets to look up several items together."""
+    net = DesignLookup(_snap()).net(name)
+    if net is None:
         raise KeyError(f"no net {name!r}")
-    return out
+    return net
+
+
+@tool(READ)
+def inspect_parts_and_nets(refs: list[str] | None = None, nets: list[str] | None = None,
+                           expected_document_id: str | None = None) -> dict[str, Any]:
+    """Inspect up to 100 exact part references and net names combined in one fresh Fusion read.
+    Supply refs, nets or both. Results match get_part and get_net in first-requested order,
+    with duplicates removed and missing names listed separately. To guard against a tab switch
+    since get_context, pass its active_document.document_id as expected_document_id."""
+    refs = [] if refs is None else refs
+    nets = [] if nets is None else nets
+    if (not 1 <= len(refs) + len(nets) <= 100
+            or any(not name.strip() for name in (*refs, *nets))):
+        raise ValueError("Supply 1 to 100 nonempty part references or net names")
+    with session.bridge.lock.hold("inspect_parts_and_nets"):
+        active = session.context().get("active_document") or {}
+        source = active.get("document_id")
+        if not source or active.get("kind") not in ("board", "schematic", "design"):
+            raise ValueError("Activate an Electronics design, board or schematic in Fusion")
+        if expected_document_id is not None and source != expected_document_id:
+            raise ValueError("The active document changed. Check get_context before inspecting it.")
+        snapshot = session.snapshot(expected_document_id=source)
+    lookup = DesignLookup(snapshot)
+    result = {"document_id": source, "board_available": snapshot.board_xml is not None,
+              "schematic_available": snapshot.sch_xml is not None}
+    for key, names, find in (("parts", refs, lookup.part), ("nets", nets, lookup.net)):
+        items, missing = [], []
+        for name in dict.fromkeys(names):
+            item = find(name)
+            if item is None:
+                missing.append(name)
+            else:
+                items.append(item)
+        result[key], result["missing_" + key] = items, missing
+    return result
 
 
 @tool(READ)
@@ -1544,13 +1551,17 @@ def _jlc_orientation(snap, refs=None, fetch: bool = False) -> dict:
 
 def _jlc(apply_orientation: bool = False):
     snap = _snap(schematic=apply_orientation)      # pin names come from the schematic
+    return _jlc_from_snapshot(snap, _jlc_orientation(snap) if apply_orientation else None)
+
+
+def _jlc_from_snapshot(snap, orientation):
     overrides, review = None, {}
     from_library = {e.name: {k: e.attrs.get(k) for k in ("JLC-ROTATION", "JLC-X-OFFSET", "JLC-Y-OFFSET")}
                     for e in snap.fab().elements
                     if any(e.attrs.get(k) for k in ("JLC-ROTATION", "JLC-X-OFFSET", "JLC-Y-OFFSET"))}
-    if apply_orientation:
+    if orientation is not None:
         overrides = {}
-        for ref, r in _jlc_orientation(snap).items():
+        for ref, r in orientation.items():
             d = r.get("derived")
             if not d or ref in from_library:      # the library's attributes win (bompnp)
                 continue
@@ -5976,7 +5987,8 @@ def validate_eagle_candidate(manifest_path: str, manifest_sha256: str) -> dict[s
 
 @mcp.tool(annotations=ADDITIVE)
 def import_eagle_candidate(manifest_path: str, expected_manifest_sha256: str, request_id: str,
-                           project_id: str, name: str, folder: str = "") -> dict[str, Any]:
+                           project_id: str, name: str, folder: str = "",
+                           local_project: str | None = None, reconcile_only: bool = False) -> dict[str, Any]:
     """Import one reviewed, passing compiler candidate into a new linked Electronics family.
 
     Pin the exact manifest SHA-256 and supply a fresh 32-character lowercase hex request ID,
@@ -5986,11 +5998,27 @@ def import_eagle_candidate(manifest_path: str, expected_manifest_sha256: str, re
     select the returned staged schematic and board in Fusion. A recorded state_unknown ends
     automated advancement for that request. Inspect the existing ticket with the low-level
     status and recovery tools. saved_linked returns verified native identities and can be
-    read again with the same pins.
+    read again with the same pins. Set local_project to the offline project ID to track
+    the request against its current revision. project_id always identifies the Fusion destination.
+    Use reconcile_only with an existing local request to record a verified terminal result
+    without starting or advancing an import.
     """
-    from .candidate_import import import_candidate
+    from .candidate_import import import_candidate, inspect_terminal
+    if reconcile_only and not local_project:
+        raise ValueError("Reconciliation requires a tracked local_project")
+    if local_project is not None:
+        operation = inspect_terminal if reconcile_only else import_candidate
+        return _workflows.tracked_import(local_project, functools.partial(operation, session.bridge),
+                                         manifest_path, expected_manifest_sha256, request_id, project_id, name, folder,
+                                         reconcile_only=reconcile_only)
     return import_candidate(session.bridge, manifest_path, expected_manifest_sha256, request_id,
                             project_id, name, folder)
+
+
+from . import workflows as _workflows
+
+for _entry in _workflows.TOOLS:
+    globals()[_entry.__name__] = tool(READ if _entry is _workflows.resume_project else ADDITIVE)(_entry)
 
 
 def main() -> None:

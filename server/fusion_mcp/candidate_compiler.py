@@ -13,7 +13,7 @@ from fusion_offline.compiler import SPEC_VERSION
 from fusion_offline.compiler.compile import compile_candidate
 from fusion_offline.compiler.manifest import MANIFEST_FILENAME, ArtifactManifest, CandidateManifest, load_candidate_manifest
 from fusion_offline.compiler.paths import _checked_stat, _local_path, normalize_artifact_path
-from fusion_offline.compiler.render import render_candidate
+from fusion_offline.compiler.render import candidate_status, render_candidate
 from fusion_offline.compiler.routing_job import JOB_MANIFEST_FILENAME, plan_routing_job, promote_routing_job
 from fusion_offline.routing_budget import MAX_SEARCH_STATES, ROUTING_BUDGET_DEFAULTS, ROUTING_BUDGET_MAXIMUMS
 
@@ -79,6 +79,13 @@ def workflow() -> dict:
         "schema_path": str(Path(__file__).with_name("data") / "offline-design.schema.json"),
         "schema_version": SPEC_VERSION,
         "workspace": str(_workspace()),
+        "project_workflow": [
+            "Use start_project for a pinned spec, an existing candidate or an empty project. Keep the returned ID.",
+            "Use prepare_design_edit for a saved pair. Live XML exports alone cannot provide native archives.",
+            "Use resume_project to verify the revision and pending requests, then review_design to inspect the HTML.",
+            "Use optimize_layout and compare_revisions. Select explicitly with select_revision and expected_revision.",
+            "Use prepare_manufacturing for BOM, CPL and supplied Gerbers. Native acceptance is separate.",
+        ],
         "tool_selection": {
             "default": "Honor the user's workflow choice. Otherwise select the workflow by the task.",
             "new_board": "Build new PCBs offline, including schematic, placement, and routing.",
@@ -95,6 +102,10 @@ def workflow() -> dict:
             "Flat EAGLE schematic/board candidates from local hash-pinned empty templates and EAGLE libraries",
             "Paired Fusion archive output from matching .fsch and .fbrd templates",
             "Multiple sheets, multi-unit parts, explicit placements, nets, keepouts and pour declarations",
+            "Automatic placement of eligible two-pad passives in IC pin order. Use optimize_placement=false to opt out",
+            "Board grid placement, 50 mil schematic symbols and 5 mil routing with local refinement under the same design rules",
+            "Use optimize_layout with passive_options to compare approved smaller library variants before explicit selection",
+            "Layer planning favors signals beside ground pours and avoids cutting through foreign power pours",
             "Bounded selected-net routing, immutable routing jobs, offline validation and SVG/HTML review",
             "repair_edited_fusion_pair places new parts and reconnects changed pads on an existing saved pair",
             "Horizontal, vertical and 45-degree routing with trace widths sized at 120% of documented load current",
@@ -122,6 +133,9 @@ def workflow() -> dict:
         "drc_baseline": ("Compilation captures the template rules before layout and records the effective rules "
                          "in drc-baseline.json. For an existing PCB, capture the exact saved revision with "
                          "capture-drc-baseline before editing. export-edited-pair checks for rule changes."),
+        "layer_planning": ("Declare the intended power and ground polygons in board.pours before routing. "
+                           "Use allowed_layers per net to reserve planes. A pour outline guides routing only. "
+                           "Check return paths and refill and verify copper in Fusion."),
         "current_evidence": ("Cross-reference the exact connected ICs' manufacturer datasheets and calculate the "
                              "maximum simultaneous load on each routed net. Record expected_a, basis, and datasheet "
                              "locations under routing.policies.<net>.current. Native templates require this evidence "
@@ -153,7 +167,7 @@ def _routing_outcome(handle: ArtifactManifest, prefix: str = "") -> dict:
 def _candidate_receipt(candidate: CandidateManifest) -> dict:
     data = candidate.data
     result = _receipt(candidate, data)
-    result.update(candidate_id=data["candidate_id"], status=data["status"],
+    result.update(candidate_id=data["candidate_id"], status=data["status"], review=candidate_status(candidate),
                   validation_status=data["status"], findings=data["findings"])
     if job := data["routing_job"]:
         result.update(job_id=job["job_id"], job_manifest_sha256=job["manifest_sha256"],
@@ -187,6 +201,7 @@ def plan_routing(manifest_path: str, manifest_sha256: str, selected_nets: list[s
     result = _receipt(job, data)
     result.update(_routing_outcome(job))
     return dict(result, status=result["routing_status"], job_id=data["job_id"],
+                routing_skipped=not result["diagnostics"], attempted=len(result["diagnostics"]),
                 job_manifest_path=result["manifest_path"], job_manifest_sha256=job.sha256)
 
 

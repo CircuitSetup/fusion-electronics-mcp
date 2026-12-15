@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from fusion_mcp.addin.FusionElectronicsMCP.management import EventLog
 from test_server import load_addin
 
 
@@ -172,6 +173,117 @@ class LifecycleTest(unittest.TestCase):
         self.addin.op_activate({"kind": "board"})
         self.assertTrue(board.isActive)
         self.assertFalse(unrelated.isActive)
+
+    def test_single_linked_peer_skips_reference_walk_and_still_checks_pinned_id(self):
+        design, schematic, board = family()
+        a = self.addin
+        a._docs = lambda: [design, schematic, board]
+        with patch.object(a, "_reference_files", side_effect=AssertionError("unneeded file lookup")):
+            self.assertIs(a._editor_document(schematic, "board"), board)
+            self.assertIs(a._editor_document(board, "schematic"), schematic)
+            self.assertIs(a._editor_document(design, "board"), board)
+            with self.assertRaisesRegex(a.BridgeError, "changed"):
+                a._check_export_target(schematic, "board", {"target_document_id": "another"})
+
+    def test_fast_peer_requires_a_link_and_never_bypasses_competing_parents(self):
+        design, schematic, board = family()
+        other, _, unrelated = family()
+        other.name = other.ecadDesign.name = "Other"
+        a = self.addin
+        a._docs = lambda: [design, schematic, unrelated]
+        schematic.schematic.linkedBoard = None
+        unrelated.board.parentDesign = None
+        self.assertIsNone(a._editor_document(schematic, "board"))
+        schematic.schematic.linkedBoard = board.board
+        a._docs = lambda: [design, other, schematic, board]
+        for parent in (design, other):
+            parent.documentReferences = types.SimpleNamespace(
+                count=1, item=lambda i: types.SimpleNamespace(referencedDocument=board))
+        with self.assertRaisesRegex(a.BridgeError, "more than one"):
+            a._editor_document(schematic, "board")
+
+    def _activation(self):
+        design, schematic, board = family()
+        a = self.addin
+        a._events = EventLog()
+        a._docs = lambda: [design, schematic, board]
+        a._app = types.SimpleNamespace(activeDocument=schematic)
+        a._ui = types.SimpleNamespace(activeWorkspace=types.SimpleNamespace(id="sch-ws"))
+        a._product_kind = lambda: a._app.activeDocument.kind
+        def activate():
+            board.isActive = True
+            a._app.activeDocument = board
+        board.activate = activate
+        return board
+
+    def test_switch_finishes_after_new_workspace_and_two_stable_observations(self):
+        board = self._activation()
+        a = self.addin
+        ticks = []
+        def pump(n):
+            ticks.extend([1] * n)
+            if len(ticks) == 1:
+                a._events.append("workspaceActivated", workspace="brd-ws")
+            if len(ticks) == 3:
+                a._ui.activeWorkspace.id = "brd-ws"
+        a._settle = pump
+        a.op_activate({"kind": "board", "target_document_id": a._document_id(board)})
+        self.assertEqual(len(ticks), 4)
+
+    def test_old_or_unrelated_event_preserves_full_activation_wait(self):
+        self._activation()
+        a = self.addin
+        a._events.append("workspaceActivated", workspace="brd-ws")
+        ticks = []
+        def pump(n):
+            ticks.extend([1] * n)
+            a._ui.activeWorkspace.id = "brd-ws"
+            a._events.append("commandTerminated", command_id="other")
+        a._settle = pump
+        a.op_activate({"kind": "board"})
+        self.assertEqual(len(ticks), 20)
+
+    def test_activation_without_event_log_keeps_original_wait(self):
+        self._activation()
+        a = self.addin
+        a._events = None
+        with patch.object(a, "_settle") as settle:
+            a.op_activate({"kind": "board"})
+            settle.assert_called_once_with(20)
+
+    def test_deactivation_cancels_early_confirmation(self):
+        self._activation()
+        a = self.addin
+        ticks = []
+        def pump(n):
+            ticks.extend([1] * n)
+            a._ui.activeWorkspace.id = "brd-ws"
+            if len(ticks) == 1:
+                a._events.append("workspaceActivated", workspace="brd-ws")
+            if len(ticks) == 2:
+                a._events.append("workspaceDeactivated", workspace="brd-ws")
+        a._settle = pump
+        a.op_activate({"kind": "board"})
+        self.assertEqual(len(ticks), 20)
+
+    def test_workspace_event_cannot_confirm_wrong_document_or_editor(self):
+        for wrong in ("document", "editor"):
+            board = self._activation()
+            a = self.addin
+            ticks = []
+            def pump(n):
+                ticks.extend([1] * n)
+                a._ui.activeWorkspace.id = "brd-ws"
+                if len(ticks) == 1:
+                    a._events.append("workspaceActivated", workspace="brd-ws")
+                if wrong == "document":
+                    a._app.activeDocument = Document(board.name, "board")
+                else:
+                    a._product_kind = lambda: "schematic"
+            a._settle = pump
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(a.BridgeError, "did not activate"):
+                a.op_activate({"kind": "board"})
+            self.assertEqual(len(ticks), 20)
 
     def test_guarded_activate_and_reads_refuse_another_family(self):
         first, second = family(), family()

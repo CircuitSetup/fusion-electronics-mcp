@@ -1,10 +1,11 @@
 """Cross-file validation over saved EAGLE documents."""
 from collections import Counter, defaultdict
 from itertools import pairwise
+import json
 import math
 import xml.etree.ElementTree as ET
 
-from fusion_mcp.addin.FusionElectronicsMCP.eagle_import import signature
+from fusion_mcp.addin.FusionElectronicsMCP import eagle_import
 
 from ..annular import copper as annular_copper
 from ..current import copper_by_layer, routing_width_mm
@@ -20,9 +21,9 @@ from ..part_placement import verify_names
 from ..router import route_minimums
 from ..stitch import _inside_poly, _restrict_polygon, board_obstacles, outline_vertices, segments_intersect
 from .board import route_geometry, route_owners
-from .canonical import canonical_digest
+from .canonical import canonical_digest, canonical_json_bytes
 from .manifest import finding_status
-from .model import _validate_source_xml
+from .model import ROUTING_BUDGET_DEFAULTS, _routing, _validate_source_xml
 from .trace_contacts import check_trace_contacts, smd_layer
 
 _RESTRICT = {"41", "42", "43"}
@@ -592,6 +593,44 @@ def _trace_overlaps(board, design, stack):
     check_trace_contacts(board, design, stack, by_layer)
 
 
+def revalidate_candidate(candidate):
+    """Apply the current import checks to pinned bytes without changing the archived report."""
+    data = candidate.data
+    pair = {}
+    for kind in ("schematic", "board"):
+        artifact = data["artifacts"][kind]
+        pair[f"{kind}_path"] = str(candidate.path.parent / artifact["path"])
+        pair[f"{kind}_sha256"] = artifact["sha256"]
+    raw, signature = eagle_import.read_pair(pair)
+    intent_bytes = candidate.read_artifact("routing_intent")
+    intent = json.loads(intent_bytes)
+    required = {"allow_outside", "nets", "routing"}
+    optional = {"verify_reference_labels", "placement_grid_exceptions"}
+    if (not isinstance(intent, dict) or not required <= intent.keys() <= required | optional
+            or canonical_json_bytes(intent) != intent_bytes):
+        raise ValueError("Candidate routing intent must be a canonical compiler object")
+    nets, exemptions = intent["nets"], intent["allow_outside"]
+    if (not isinstance(nets, dict) or any(type(enabled) is not bool for enabled in nets.values())
+            or not isinstance(exemptions, list) or any(not isinstance(ref, str) for ref in exemptions)
+            or exemptions != sorted(set(exemptions)) or not set(exemptions) <= set(signature["elements"])):
+        raise ValueError("Candidate routing intent has invalid nets or placement exemptions")
+    exceptions = intent.get("placement_grid_exceptions", {})
+    if (type(intent.get("verify_reference_labels", False)) is not bool or not isinstance(exceptions, dict)
+            or not set(exceptions) <= set(signature["elements"])
+            or any(not isinstance(reason, str) or not reason for reason in exceptions.values())):
+        raise ValueError("Candidate routing intent has invalid placement grid metadata")
+    _routing(intent["routing"], {net: {"route": enabled} for net, enabled in nets.items()},
+             board_nets={net for net, _, _ in signature["contacts"]})
+    if intent["routing"]["budget"].keys() != ROUTING_BUDGET_DEFAULTS.keys():
+        raise ValueError("Candidate routing intent must pin the complete routing budget")
+    provenance = (json.loads(candidate.read_artifact("routing_provenance"))
+                  if data["routing_job"] else None)
+    if data["routing_job"] and not isinstance(provenance, dict):
+        raise ValueError("Candidate routing provenance must be an object")
+    report = validate_candidate(*raw, intent, provenance=provenance)
+    return report, pair, eagle_import.summary(signature)
+
+
 def validate_candidate(schematic_xml: bytes, board_xml: bytes, routing_intent: dict, *,
                        provenance=None, measured_fills=None, measured_fills_complete=False) -> dict:
     """Check paired bytes and return deterministic findings and physical contact groups."""
@@ -604,7 +643,7 @@ def validate_candidate(schematic_xml: bytes, board_xml: bytes, routing_intent: d
             or len(board_root.findall("./drawing/board")) != 1):
         raise ValueError("expected one flat EAGLE schematic and board")
     owners = route_owners(board_root, provenance) if provenance else {}
-    findings = [_check("pair_signature", lambda: signature(sch_root, board_root, verify_part_details=True)),
+    findings = [_check("pair_signature", lambda: eagle_import.signature(sch_root, board_root, verify_part_details=True)),
                 _check("element_attributes", lambda: _element_attributes(board))]
     sch, design = parse_schematic_design(sch_root), parse_board_design(board_root)
     stack = tuple(design.copper_layers)

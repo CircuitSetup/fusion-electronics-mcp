@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- Bundle add-in 0.15.0 with Fusion 2707 support for command batching, autorouting and named-net rip-up.
+- Inspect up to 100 parts and nets from one fresh board and schematic export with `inspect_parts_and_nets`.
+- Skip redundant file reference lookups when Fusion identifies one linked editor.
+- Finish editor switches early when Fusion confirms the workspace, active document and editor.
+- Follow document creation, deactivation, save start, workspace changes and completed uploads with `get_fusion_events` in add-in 0.14.28.
+- Track the latest selection change separately so clicks preserve command history.
+
+## 0.5.0 (2026-12-12)
+
+### Offline layout
+
+- Place eligible passives in pin order near their ICs and stagger crowded rows.
+- Snap placements, schematic symbols and net routing to default grids with local exceptions for tight spaces.
+- Keep board and net-class rules in force when searching finer routing grids.
+- Plan signal paths around power pours, ground coverage and cutouts in the layer stack.
+- Size traces using documented loads and preserve existing trunk widths during routing.
+- Compare approved smaller passive packages before explicitly selecting a project revision.
+- Load earlier `0.4.0` and `0.3.0+workflow.35` candidates with their original manifest hashes.
+
+The CircuitSetup release uses the existing Fusion add-in 0.14.27 and reload helper 0.2.0.
+
 ### Routing and verification safeguards
 
 - Bind native autorouting and staged schematic and library scripts to their intended Fusion documents. Add-in 0.14.27 also validates the exact document family before guarded close.
@@ -10,7 +31,9 @@
 - Reject ambiguous KiCad net mapping and unsupported pad or via geometry. Verify imported routes and schematic component values against their source.
 - Align bundled JLC drill and pad-clearance minimums across classic and native rule files.
 
-### Server-only compiler workflow (0.4.0)
+## 0.4.0
+
+### Server-only compiler workflow
 
 - Compile hash-pinned EAGLE designs into deterministic schematic, board and review artifacts.
 - Save bounded offline routing jobs and promote the reviewed board without rerouting.
@@ -217,7 +240,7 @@
 - Self-contained source requirement, example ULPs and usage contracts are documented
   in [registered ULPs](docs/registered-ulps.md).
 
-## 0.5.0 (2026-12-10)
+## Upstream 0.5.0 (2026-12-10)
 
 Fusion 2707.1.23 support for command batching, `autoroute`, and named-net
 `rip_up`. Upgrading: run
@@ -241,7 +264,7 @@ in Fusion (add-in 0.15.0).
   copper. The check also fails the write if any other net's traces, vias or
   pours changed, and an unknown net name is refused before anything is sent.
 
-## 0.4.0 (2026-12-10)
+## Upstream 0.4.0 (2026-12-10)
 
 From the WarpKVM boards in October 2026: board checks for annular ring, pour
 clearance and solder mask, and USB-C board-to-board connectors (G-Switch

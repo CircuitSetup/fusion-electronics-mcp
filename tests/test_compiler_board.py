@@ -82,6 +82,20 @@ class CompilerBoardTest(unittest.TestCase):
             "VCC": [("J1", "1"), ("R1", "1")],
         })
 
+    def test_initial_snap_tries_another_grid_point_to_meet_net_class_spacing(self):
+        from fusion_offline import footprints, placement_check
+        self.data["board"]["net_classes"] = [
+            dict(number=3, name="sensitive", width=.3, drill=.4, clearances={"default": 3})]
+        self.data["nets"][1]["class"] = "sensitive"
+        self.data["parts"][1]["board"].update(x=20.32, rotation=180)
+        _, root, _ = self.build()
+        pads = {(p.ref, p.name): p.poly for p in placement_check.pads(root)}
+        self.assertGreaterEqual(footprints.separation(pads["D1", "A"], pads["R1", "1"]), 3 - 1e-6)
+        for ref in ("D1", "R1"):
+            for axis in "xy":
+                steps = float(root.find(f".//element[@name='{ref}']").get(axis)) / 2.54
+                self.assertAlmostEqual(steps, round(steps))
+
     def test_opted_in_placement_improves_connections_and_preserves_bottom_side(self):
         from fusion_offline import placement_check
         from fusion_offline.edit_placement import place_changed_parts
@@ -100,6 +114,26 @@ class CompilerBoardTest(unittest.TestCase):
                 self.assertEqual(new.find("attribute[@name='MPN']").get("value"), "TEST-RESISTOR")
                 self.assertEqual(place_changed_parts(after, ["R1"]), [])
                 self.assertEqual(placement_check.pad_gaps(placement_check.pads(after), {}), [])
+
+    def test_unlocked_ic_passive_is_placed_by_default_but_can_be_pinned(self):
+        from fusion_offline.placement_check import pads
+
+        self.data["parts"][2]["ref"] = "U1"
+        for net in self.data["nets"]:
+            for pin in net["pins"]:
+                if pin["part"] == "D1":
+                    pin["part"] = "U1"
+        _, root, _ = self.build()
+        contacts = [p for p in pads(root) if p.net == "LED_A"]
+        self.assertEqual(len(contacts), 2)
+        p, q = contacts
+        self.assertLess((p.x - q.x)**2 + (p.y - q.y)**2, 16)
+        self.data["parts"][1]["board"]["optimize_placement"] = False
+        _, pinned, _ = self.build()
+        self.assertEqual(float(pinned.find(".//element[@name='R1']").get("x")), 15.24)
+        del self.data["parts"][1]["board"]["optimize_placement"]
+        self.data["routing"]["protected_nets"] = ["LED_A"]
+        self.assertEqual(ET.tostring(self.build()[1]), ET.tostring(pinned))
 
     def test_placement_opt_in_preserves_explicit_position_constraints(self):
         for constraint in ("fixed", "off_grid", "allow_outside"):

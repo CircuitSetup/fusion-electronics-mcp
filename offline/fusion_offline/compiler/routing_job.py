@@ -1,8 +1,9 @@
 """Persist bounded routing outcomes and promote the exact saved board."""
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 from itertools import pairwise
 import json
+from time import monotonic
 import xml.etree.ElementTree as ET
 
 from ..current import copper_by_layer, edit_trace_width, routing_width_mm
@@ -60,7 +61,7 @@ def _verify_job(path, pin):
                         "input_board_sha256", "candidate_board_sha256", "policy_sha256", "artifacts"}
             or type(data["job_version"]) is not int or data["job_version"] != _JOB_VERSION
             or type(data["router_contract_version"]) is not int
-            or data["router_contract_version"] not in (6, 7, 8, ROUTER_CONTRACT_VERSION)):
+            or data["router_contract_version"] not in (6, 7, 8, 9, 10, ROUTER_CONTRACT_VERSION)):
         raise ValueError("unsupported routing job manifest")
     entries = data["artifacts"]
     if not isinstance(entries, dict) or entries.keys() != _JOB_FILES.keys():
@@ -108,7 +109,8 @@ def _verify_job(path, pin):
                 or (row["termination"] == "routed") != (key in successes)):
             raise ValueError("invalid routing job diagnostics")
     _verify_routes(request["connections"], routes["routes"], routes["provenance"])
-    _verify_board_delta(payloads["input_board"], payloads["candidate_board"], request, routes["provenance"])
+    _verify_board_delta(payloads["input_board"], payloads["candidate_board"], request, routes["provenance"],
+                        check_clearance=data["router_contract_version"] >= 11)
     return job
 
 
@@ -191,8 +193,10 @@ def _request(base, board, selected_nets, prior, *, router_version=None):
                         route_minimums(document, classes[net], rules)[0])
             if router_version >= 7 and "current" in settings:
                 width = max(width, routing_width_mm(settings["current"], copper_by_layer(root), allowed))
-        else:
+        elif router_version == 9:
             width = max(widths[classes[net]] or 0.25, edit_trace_width(root, net, settings))
+        else:
+            width = edit_trace_width(root, net, settings)
         escapes = {}
         if net in signals and set(allowed).intersection(stack[1:-1]):
             for via in signals[net].findall("via"):
@@ -313,7 +317,15 @@ def _verify_routes(connections, routes, provenance):
             raise ValueError(f"invalid saved route geometry for {key}") from error
 
 
-def _verify_board_delta(original, routed, request, provenance):
+def _check_new_copper(source, target, nets):
+    """Recheck the serialized runs independently of the router's sampled search grid."""
+    from ..edit_obstacles import obstructed_runs
+    conflicts = obstructed_runs(source, target, nets=nets)
+    if conflicts:
+        raise ValueError("Routing clearance violation on " + ", ".join(sorted(conflicts)))
+
+
+def _verify_board_delta(original, routed, request, provenance, *, check_clearance=True):
     policy = request["policy"]
     selected, protected = policy.get("selected_nets"), policy.get("protected_nets")
     if any(not isinstance(rows, list) or not all(isinstance(net, str) for net in rows)
@@ -328,11 +340,14 @@ def _verify_board_delta(original, routed, request, provenance):
     expected, owners = _canonical_board(original, provenance)
     if expected != routed:
         raise ValueError("saved board differs from canonical routing provenance")
-    route_owners(ET.fromstring(routed), owners)
+    target = ET.fromstring(routed)
+    route_owners(target, owners)
+    if check_clearance and provenance:
+        _check_new_copper(ET.fromstring(original), target, changed_nets)
 
 
 def plan_routing_job(manifest_path, expected_manifest_sha256, selected_nets=None, *,
-                     output_directory=None, clock=None) -> RoutingJobManifest:
+                     output_directory=None, clock=None, deadline=None) -> RoutingJobManifest:
     """Search once, then publish all pinned job artifacts in one rename."""
     base = load_candidate_manifest(manifest_path, expected_manifest_sha256)
     original = base.read_artifact("board")
@@ -370,8 +385,14 @@ def plan_routing_job(manifest_path, expected_manifest_sha256, selected_nets=None
     for net, settings in policy["policies"].items():
         if "current" in settings and settings["current"]["expected_a"] > 0:
             router_policies[net]["neck_len"] = 0
+    budget = RoutingBudget(**policy["budget"])
+    if deadline is not None:
+        remaining = min(deadline - monotonic(), budget.max_seconds_per_job)
+        if remaining <= 0:
+            raise ValueError("Shared routing budget exhausted before search")
+        budget = replace(budget, max_seconds_per_job=remaining)
     result = route_all(
-        root, connections, budget=RoutingBudget(**policy["budget"]), policies=router_policies,
+        root, connections, budget=budget, policies=router_policies,
         protected_nets=policy["protected_nets"], clock=clock, canonicalize=False,
     )
     board, provenance = _candidate(result, original, {conn.id: conn.net for conn in connections})

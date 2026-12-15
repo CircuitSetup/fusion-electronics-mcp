@@ -59,7 +59,8 @@ def bind(session, path, expected_sha256, expected_document_id):
                 'report': result, 'notice': 'Binding is not approval; unresolved findings remain visible.'}
 
 
-def report(session, root, loaded=None, phase='all', *, document=None, expected_document_id=None):
+def report(session, root, loaded=None, phase='all', *, document=None, expected_document_id=None,
+           project_evidence=None, schematic_xml=None):
     loaded = loaded if loaded is not None else bound(session, document=document)
     if not loaded: return R.check(root, None, {})
     spec, evidence, directory = loaded
@@ -72,15 +73,18 @@ def report(session, root, loaded=None, phase='all', *, document=None, expected_d
         row = {'id': 'pin_evidence:' + ref, 'device': ref, 'status': 'unverified',
                'observed': 'No reviewed pin evidence and exact library part supplied'}
         ev, actual = {}, None
-        path = directory / device['pin_evidence_path'] if device.get('pin_evidence_path') else None
-        if path is not None and path.is_file():
+        path = directory / device['pin_evidence_path'] if directory and device.get('pin_evidence_path') else None
+        if project_evidence:
+            ev, actual, part, drawing_hash = project_evidence(ref)
+        elif path is not None and path.is_file():
             ev, actual = pin_evidence.load(path)
         mismatched = bool(ev) and (ev.get('mpn') != device['mpn'] or ev.get('package') != device['package'])
         if ev and device.get('part_path'):
-            part = json.loads((directory / device['part_path']).read_text(encoding='utf-8-sig'))
+            if not project_evidence:
+                part = json.loads((directory / device['part_path']).read_text(encoding='utf-8-sig'))
             checks = PE.validate_pin_evidence(part, ev, actual)
             guard = {"expected_document_id": expected_document_id} if expected_document_id else {}
-            schematic = session.snapshot(board=False, **guard).sch_xml
+            schematic = schematic_xml if project_evidence else session.snapshot(board=False, **guard).sch_xml
             if schematic:
                 checks += PE.compare_pin_evidence(D.parse_schematic_design(D.read_xml(schematic)),
                     {part['id']: part}, {part['id']: ev}, {part['id']: [ref]})
@@ -92,7 +96,11 @@ def report(session, root, loaded=None, phase='all', *, document=None, expected_d
             result['findings'].append(row)
         if ref not in profile_refs and 'land_pattern' not in ev:
             continue
-        footprint = pin_evidence.check_land_pattern(root, ref, path, ev, actual, identity=device)
+        if project_evidence:
+            from fusion_offline import land_pattern
+            footprint = land_pattern.compare(root, ref, ev, drawing_hash, identity=device)
+        else:
+            footprint = pin_evidence.check_land_pattern(root, ref, path, ev, actual, identity=device)
         status = PE.report(footprint)['status']
         result['findings'].append({'id': 'land_pattern:' + ref, 'device': ref,
                                    'status': 'unverified' if status == 'incomplete' else status, 'observed': footprint})

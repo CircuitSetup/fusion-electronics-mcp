@@ -9,9 +9,8 @@ from xml.etree.ElementTree import ParseError
 
 from fusion_offline.compiler.canonical import canonical_digest, canonical_json_bytes
 from fusion_offline.compiler.manifest import load_candidate_manifest
-from fusion_offline.compiler.model import ROUTING_BUDGET_DEFAULTS, _routing
 from fusion_offline.compiler.paths import _read_local_file, atomic_write
-from fusion_offline.compiler.validate import validate_candidate
+from fusion_offline.compiler.validate import revalidate_candidate
 
 from . import data_dir, eagle_pair_picker as picker
 from .addin.FusionElectronicsMCP import eagle_import
@@ -33,45 +32,15 @@ def _validate(manifest_path, manifest_sha256, args):
     data = candidate.data
     if data["status"] != "pass":
         raise ValueError("Candidate manifest must have passing required validation")
-    for kind in ("schematic", "board"):
-        artifact = data["artifacts"][kind]
-        args[f"{kind}_path"] = str(candidate.path.parent / artifact["path"])
-        args[f"{kind}_sha256"] = artifact["sha256"]
-    raw, signature = eagle_import.read_pair(args)
-    intent_bytes = candidate.read_artifact("routing_intent")
-    intent = json.loads(intent_bytes)
-    required = {"allow_outside", "nets", "routing"}
-    optional = {"verify_reference_labels", "placement_grid_exceptions"}
-    if (not isinstance(intent, dict) or not required <= intent.keys() <= required | optional
-            or canonical_json_bytes(intent) != intent_bytes):
-        raise ValueError("Candidate routing intent must be a canonical compiler object")
-    nets, exemptions = intent["nets"], intent["allow_outside"]
-    if (not isinstance(nets, dict) or any(type(enabled) is not bool for enabled in nets.values())
-            or not isinstance(exemptions, list) or any(not isinstance(ref, str) for ref in exemptions)
-            or exemptions != sorted(set(exemptions)) or not set(exemptions) <= set(signature["elements"])):
-        raise ValueError("Candidate routing intent has invalid nets or placement exemptions")
-    exceptions = intent.get("placement_grid_exceptions", {})
-    if (type(intent.get("verify_reference_labels", False)) is not bool or not isinstance(exceptions, dict)
-            or not set(exceptions) <= set(signature["elements"])
-            or any(not isinstance(reason, str) or not reason for reason in exceptions.values())):
-        raise ValueError("Candidate routing intent has invalid placement grid metadata")
-    _routing(intent["routing"], {net: {"route": enabled} for net, enabled in nets.items()},
-             board_nets={net for net, _, _ in signature["contacts"]})
-    if intent["routing"]["budget"].keys() != ROUTING_BUDGET_DEFAULTS.keys():
-        raise ValueError("Candidate routing intent must pin the complete routing budget")
-    provenance = (json.loads(candidate.read_artifact("routing_provenance"))
-                  if data["routing_job"] else None)
-    if data["routing_job"] and not isinstance(provenance, dict):
-        raise ValueError("Candidate routing provenance must be an object")
-    report = validate_candidate(*raw, intent, provenance=provenance)
+    report, pair, expected = revalidate_candidate(candidate)
     if report["status"] != "pass":
         failed = [f"{row['check']}: {row['detail']}" for row in report["findings"]
                   if row["required"] and row["status"] != "pass"]
         detail = ": " + "; ".join(failed)
         raise ValueError(f"Pinned candidate pair and routing intent failed offline revalidation{detail}")
     return dict(manifest_path=str(manifest_path), manifest_sha256=manifest_sha256,
-                candidate_id=data["candidate_id"], artifacts=data["artifacts"], args=args,
-                expected=eagle_import.summary(signature))
+                candidate_id=data["candidate_id"], artifacts=data["artifacts"], args=args | pair,
+                expected=expected)
 
 
 def _write(path, data):
@@ -335,6 +304,37 @@ def _advance(bridge, path, record, binding):
     if picker._session(bridge._info()) != binding or not _saved(ticket):
         raise ValueError(ticket.get("error") or "Native finish did not verify all saved linked identities")
     return _terminal(path, record, ticket)
+
+
+def inspect_terminal(bridge, manifest_path, expected_manifest_sha256, request_id, project_id, name, folder):
+    """Check a terminal result without starting, advancing, or finishing any native action."""
+    rid = eagle_import.request_id(request_id)
+    pins = _validate(manifest_path, expected_manifest_sha256,
+                     dict(request_id=rid, project_id=project_id, name=name, folder=folder))
+    path = Path(data_dir("candidate-imports")) / f"{rid}.json"
+    with bridge.lock.hold("Inspect existing candidate import"):
+        if not path.exists():
+            return _unknown(rid, "No matching import journal on this machine")
+        record = _read(path)
+        if record.get("pins") != pins:
+            raise ValueError("Import journal pins do not match the current revision and destination")
+        result = record.get("result", {})
+        if result.get("request_id") == rid and result.get("status") == "failed":
+            return result
+        if _saved(result):
+            _identity(record, result)
+            return result
+        if picker._session(bridge._info()) != record["session"]:
+            return _unknown(rid, "The original add-in session is no longer available")
+        ticket = _ticket(bridge, rid)
+        _identity(record, ticket)
+        if picker._session(bridge._info()) != record["session"]:
+            return _unknown(rid, "Add-in session changed while inspecting the ticket")
+        if _saved(ticket):
+            return ticket
+        if ticket["status"] in _NO_IMPORT:
+            return dict(ticket, status="failed", native_status=ticket["status"])
+        return _unknown(rid, "The existing native ticket has no verified terminal result")
 
 
 def import_candidate(bridge, manifest_path, expected_manifest_sha256, request_id, project_id, name, folder=""):

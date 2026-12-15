@@ -5,6 +5,7 @@ Build complete PCB candidates with an AI coding assistant using the **offline EA
 **Start offline for new boards and substantial edits.** For an existing Fusion design, verify the revision, matching board and schematic, and DRC baseline first. Use live MCP for targeted edits to the active design, importing reviewed candidates, and native checks. [Choose the workflow](docs/offline-compiler.md#choose-the-workflow)
 
 - [Build a new board offline](#build-a-new-board-offline)
+- [Keep a project and compare revisions](docs/offline-compiler.md#keep-a-project-and-compare-revisions)
 - [Features](#features)
 - [Quick start](#quick-start)
 - [Documentation](#documentation)
@@ -49,7 +50,7 @@ fusion-electronics-mcp tools
 
 ### 1. Install the server
 
-Requires **Python 3.12+** and **Git**. Live editing and native import also require Autodesk Fusion desktop on Windows or macOS. Use server **0.4.0+** and bundled add-in **0.14.27+** for the current document-bound workflows.
+Requires **Python 3.12+** and **Git**. Live editing and native import also require Autodesk Fusion desktop on Windows or macOS. CircuitSetup server **0.5.0** shipped with add-in **0.14.27**. This source tree bundles add-in **0.15.0** for Fusion 2707 support, new event hooks and faster editor switches.
 
 ```bash
 git clone https://github.com/CircuitSetup/fusion-electronics-mcp.git
@@ -102,6 +103,12 @@ When updating, reinstall the package, run `install-addin --force`, stop and rest
 
 ### Build a new board offline
 
+For a design you plan to revisit, use `start_project` with a pinned spec or candidate. Use
+`prepare_design_edit` to work on a saved board and schematic. Then open the HTML from
+`review_design` in a browser. Select a net or pin to trace it between the schematic and board.
+Check the open connections alongside the validation result. A board can pass required checks
+and still have unrouted nets. [Project walkthrough and CLI commands](docs/offline-compiler.md#keep-a-project-and-compare-revisions)
+
 Give your AI assistant the [detailed offline compiler instructions](docs/offline-compiler.md) and the [LED switch example](tests/fixtures/compiler/minimal/design.json). Have it draft the design spec, run the compiler from the terminal, and iterate on placement and routing using the preview and validation report.
 
 1. **Prepare the specification.** Choose the fabricator and stackup, and save the design rules in the empty board template before placement or routing. Define the outline, parts, placements, and nets. Pin the template pair and local `.lbr` files by absolute path and SHA-256. The compiler records the template and output rules in `drc-baseline.json`.
@@ -110,6 +117,10 @@ Give your AI assistant the [detailed offline compiler instructions](docs/offline
 4. **Validate and import.** Use `render-candidate` and `validate-candidate` to review the final preview and findings. Required `fail` or `unverified` findings block import. Set `routing.require_fully_routed` when all connections must be routed.
 
 Pass the final manifest path and hash to `import_eagle_candidate` through MCP. If your assistant uses MCP for the build itself, the offline tools below run the same compiler with Fusion closed. Call `get_offline_compiler_workflow()` to locate the schema and workspace, then use a fresh output directory within that workspace.
+
+The compiler places eligible two-pad passives in pin order near their ICs. It tries the board grid first, checks nearby escape paths and can stagger a crowded row. Set `optimize_placement` to `false` on a placement to opt out. Schematic symbols and wires use a 50 mil grid by default. You can [compare approved smaller passives](docs/offline-compiler.md#compare-smaller-passives) before selecting a revision.
+
+Declare power and ground pours before routing so the router can favor signal paths beside ground and avoid cutting up planes. Use per-net `allowed_layers` to reserve layers and `current` to size traces from the documented load. Tight channels can use a finer routing grid under the same design rules. See [placement and routing guidance](docs/offline-compiler.md#routing-limits-and-saved-jobs).
 
 | Step | MCP tools |
 | --- | --- |
@@ -127,6 +138,21 @@ After import, refill polygons where needed, run native ERC/DRC, and inspect airw
 ### Work on an existing Fusion design
 
 Open the design and call `get_context()` to confirm the document and editor. Use `get_eagle_command_guide()` for supported tools, Electronics commands, and scripts.
+
+For several lookups, call `inspect_parts_and_nets(refs=["U1", "C2"], nets=["VCC", "GND"])`.
+It reads the board and schematic once per request and returns the same details as `get_part`
+and `get_net`. Use up to 100 exact names in total. The result lists missing names separately
+and reports which documents were available. Pass `expected_document_id` from
+`get_context().active_document.document_id` to reject a switch since your last read.
+
+With add-in 0.14.28 or later, call `get_fusion_events()` to follow document creation, tab and workspace
+changes, save progress and completed uploads. Check `supported_events` for hooks available in
+your Fusion build. Pass the returned `session_id` and use `next_after_seq` as `after_seq` on
+the next call. Refresh context if `reset` or `dropped` is true.
+
+The latest change from Fusion's Select command appears separately in `selection_change`.
+When its `revision` changes within the same session, use `get_fusion_selection()` for details.
+A count of zero means the selection cleared. Always check the live document before editing.
 
 For reviewed schematic changes:
 

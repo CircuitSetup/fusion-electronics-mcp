@@ -16,22 +16,6 @@ def _points(wire):
     return tuple(tuple(float(wire.attrib[f"{axis}{end}"]) for axis in ("x", "y")) for end in (1, 2))
 
 
-def _clearance(root, net):
-    board = root.find("./drawing/board")
-    rules = {p.get("name"): p.get("value") for p in board.findall("./designrules/param")}
-    values = [RT.rule_mm(rules.get(name)) or 0 for name in
-              ("mdWireWire", "mdWirePad", "mdWireVia", "mdWireSmd")]
-    if "mdWireWire" not in rules:
-        values.append(.2)
-    signal = next(s for s in board.findall("./signals/signal") if s.get("name") == net)
-    number = signal.get("class", "0")
-    for cls in board.findall("./classes/class"):
-        for gap in cls.findall("clearance"):
-            if cls.get("number") == number or gap.get("class") == number:
-                values.append(RT.rule_mm(gap.get("value")) or 0)
-    return max(values)
-
-
 def _eligible(root, signal, wire, progress=None):
     """Interior contacts cannot follow a displaced run. Its endpoint anchors stay fixed."""
     if (signal.findall("polygon") or float(wire.get("curve", "0"))
@@ -104,7 +88,7 @@ def _shove(root, signal_index, wire_index, offset, progress=None):
     signal.remove(wire)
     window = (min(a[0], b[0]) - 2, min(a[1], b[1]) - 2,
               max(a[0], b[0]) + 2, max(a[1], b[1]) + 2)
-    grid = RT.Grid(work, signal.attrib["name"], width, _clearance(work, signal.attrib["name"]),
+    grid = RT.Grid(work, signal.attrib["name"], width, None,
                    .127, a, layers=(layer,), progress=progress, window=window)
     replacement = RT.Route(signal.attrib["name"], legs=[(layer, pts)])
     if RT.check_route(grid, replacement):
@@ -129,7 +113,6 @@ def route_edit_connection(root, conn, *, movable_nets, policy, budget=None, join
     if "allowed_layers" in policy:
         options["layers"] = tuple(policy["allowed_layers"])
     options["neck_len"] = 0
-    options["clearance"] = _clearance(root, conn.net)
     candidates = []
 
     def search(work, kind, disturbance=0, moved=None, vias=False):

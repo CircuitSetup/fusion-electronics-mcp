@@ -6,8 +6,12 @@ import xml.etree.ElementTree as ET
 
 from . import design as D, symbols as S
 
-GAP = 2.54
+GAP = 2 * S.GRID_MM
 TOL = 1e-4
+
+
+class NoWirePath(ValueError):
+    """An otherwise valid net cannot clear the surrounding pins or wiring."""
 
 
 def point(x, y):
@@ -60,10 +64,24 @@ def cut_at_wires(path, lines):
 
 
 def route(starts, goals, boxes):
+    # Try lanes just outside the obstacles on the symbol grid. Preserve the
+    # exact pin coordinates and the actual clearance boxes in both searches.
+    grid = S.GRID_MM
+    lanes = [tuple(round((math.floor if i < 2 else math.ceil)(v / grid) * grid, 4)
+                   for i, v in enumerate(box)) for box in boxes]
+    path = _route(starts, goals, boxes, lanes)
+    if path is None and lanes != boxes:
+        path = _route(starts, goals, boxes, boxes)
+    if path is None:
+        raise NoWirePath('No clear schematic wire path; space or reorient the related parts before connecting')
+    return path
+
+
+def _route(starts, goals, boxes, lanes):
     starts = {p for p in starts if clear(p,p,boxes)}
     goals = {p for p in goals if clear(p,p,boxes)}
-    xs = sorted({*(p[0] for p in starts | goals), *(round(v,4) for b in boxes for v in (b[0], b[2]))})
-    ys = sorted({*(p[1] for p in starts | goals), *(round(v,4) for b in boxes for v in (b[1], b[3]))})
+    xs = sorted({*(p[0] for p in starts | goals), *(round(v,4) for b in lanes for v in (b[0], b[2]))})
+    ys = sorted({*(p[1] for p in starts | goals), *(round(v,4) for b in lanes for v in (b[1], b[3]))})
     if len(xs)*len(ys) > 60000:
         raise ValueError('Schematic routing is too dense; divide it into functional blocks')
     cost = {(xs.index(p[0]),ys.index(p[1]),0): 0 for p in starts}
@@ -91,7 +109,7 @@ def route(starts, goals, boxes):
             if total < cost.get(candidate, math.inf):
                 cost[candidate] = total; prev[candidate] = state
                 heapq.heappush(queue, (total, candidate))
-    raise ValueError('No clear schematic wire path; space or reorient the related parts before connecting')
+    return None
 
 
 def body_boxes(root, sch, sheet):
@@ -172,10 +190,14 @@ def plan(root, net, targets, style='wired', labels=True, allow_merge=False):
                 box = bodies[p.part,p.gate]
                 length = max(length, (box[2]-p.x+GAP/2) if ox > 0 else (p.x-box[0]+GAP/2) if ox < 0
                              else (box[3]-p.y+GAP/2) if oy > 0 else (p.y-box[1]+GAP/2))
-            end = point(p.x+ox*length, p.y+oy*length)
             obstacles = foreign + [box for key, box in bodies.items() if key != (p.part, p.gate)]
-            if not clear(at, end, obstacles):
-                raise ValueError(f'Blocked pin escape at {p.part}.{p.gate}.{p.pin}; space the related parts')
+            snapped = math.ceil(length / S.GRID_MM - 1e-7) * S.GRID_MM
+            for distance in (snapped, length):
+                end = point(p.x+ox*distance, p.y+oy*distance)
+                if clear(at, end, obstacles) and (style != 'wired' or clear(end, end, [bodies[p.part,p.gate]])):
+                    break
+            else:
+                raise NoWirePath(f'Blocked pin escape at {p.part}.{p.gate}.{p.pin}; space the related parts')
             path = cut_at_wires([at,end],lines) if style == 'wired' else [at,end]
             added.append(path); lines.extend(zip(path,path[1:]))
             if style == 'labels' and labels: named.append((sheet, ((at[0]+end[0])/2, (at[1]+end[1])/2), end))

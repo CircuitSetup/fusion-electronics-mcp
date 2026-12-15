@@ -105,6 +105,17 @@ class EditRouterTests(unittest.TestCase):
         ys = [float(w.get(axis)) for w in routed.findall(".//signal[@name='S']/wire") for axis in ("y1", "y2")]
         self.assertLess(min(ys), 8.5)
 
+    def test_unrelated_class_gap_does_not_put_a_jog_in_the_repair(self):
+        root = self.parallel_board()
+        root.find(".//signal[@name='X']/wire").attrib.update(x1="10", x2="30", y1="11", y2="11")
+        classes = ET.SubElement(root.find(".//board"), "classes")
+        ET.SubElement(classes, "class", number="0", name="default")
+        isolated = ET.SubElement(classes, "class", number="1", name="isolated")
+        ET.SubElement(isolated, "clearance", {"class": "0", "value": "2"})
+        _, decision = route_edit_connection(root, conn(goal=(35.11, 10.07)), movable_nets=set(),
+                                            policy={"allowed_layers": [1]})
+        self.assertEqual(decision["bends"], 0)
+
     def test_exact_terminal_does_not_stop_at_nearer_existing_copper(self):
         root = board()
         root.find(".//signal[@name='X']").remove(root.find(".//signal[@name='X']/wire"))

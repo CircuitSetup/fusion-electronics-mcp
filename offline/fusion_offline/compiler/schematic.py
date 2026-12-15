@@ -5,8 +5,8 @@ import xml.etree.ElementTree as ET
 from .. import sch_wiring
 from ..design import parse_schematic_design, transform
 from ..eagle import parse_rot
-from ..symbols import Geo, symbol_pins, symbol_prims
-from .canonical import eagle_xml_bytes, normalize_mm
+from ..symbols import GRID_MM, Geo, symbol_pins, symbol_prims
+from .canonical import eagle_xml_bytes, ensure_grid, normalize_mm
 from .libraries import ResolvedLibraries
 from .model import DesignSpec
 
@@ -98,11 +98,16 @@ def emit_part_labels(parent, definition, position, layers, bounds, *, size, gap)
 
 def build_schematic(spec: DesignSpec, template_xml: bytes, libraries: ResolvedLibraries) -> bytes:
     """Emit the declared units and gate-qualified nets as standalone EAGLE XML."""
+    return _build_schematic(spec, template_xml, libraries, exact=set())
+
+
+def _build_schematic(spec, template_xml, libraries, *, exact):
     root = ET.fromstring(template_xml)
     schematics = root.findall("./drawing/schematic")
     if root.tag != "eagle" or len(schematics) != 1:
         raise ValueError("expected one EAGLE schematic template")
     document = schematics[0]
+    ensure_grid(root, force_50mil=spec.align_50mil)
     if document.find("modules/*") is not None or document.find(".//moduleinst") is not None:
         raise ValueError("schematic template must be flat")
     for modules in document.findall("modules"):
@@ -131,12 +136,14 @@ def build_schematic(spec: DesignSpec, template_xml: bytes, libraries: ResolvedLi
         for name, value in row["attributes"].items():
             ET.SubElement(part, "attribute", name=name, value=value)
         for unit in row["units"]:
+            snap = (ref, unit["gate"]) not in exact
+            x, y = (normalize_mm(round(unit[a] / GRID_MM) * GRID_MM) if snap else unit[a] for a in "xy")
             instance = ET.SubElement(sheets[unit["sheet"]].find("instances"), "instance",
-                                     part=ref, gate=unit["gate"], x=str(unit["x"]), y=str(unit["y"]),
+                                     part=ref, gate=unit["gate"], x=str(x), y=str(y),
                                      rot=f'R{unit["rotation"]:g}')
             symbol = resolved.gates[unit["gate"]].symbol
             body = Geo(symbol.attrib["name"], symbol_pins(symbol), {}, symbol_prims(symbol)).body()
-            emit_part_labels(instance, symbol, (unit["x"], unit["y"], unit["rotation"], False),
+            emit_part_labels(instance, symbol, (x, y, unit["rotation"], False),
                              (95, 96), body, size=1.27, gap=0.508)
 
     pins = {(pin.part, pin.gate, pin.pin): pin for pin in parse_schematic_design(root).pins}
@@ -146,13 +153,21 @@ def build_schematic(spec: DesignSpec, template_xml: bytes, libraries: ResolvedLi
         if class_name not in classes:
             raise ValueError(f"{name}: unknown net class {class_name!r}")
         targets = [pins[pin["part"], pin["gate"], pin["pin"]] for pin in net["pins"]]
-        if net["schematic_style"] == "labels":
-            for target in targets:
-                wiring = sch_wiring.plan(root, name, [target], style="labels")
-                sch_wiring.simulate(root, name, [target], wiring)
-        else:
-            wiring = sch_wiring.plan(root, name, targets, labels=False)
-            sch_wiring.simulate(root, name, targets, wiring)
+        labels = net["schematic_style"] == "labels"
+        groups = [[target] for target in targets] if labels else [targets]
+        for group in groups:
+            try:
+                wiring = sch_wiring.plan(root, name, group, style=net["schematic_style"], labels=labels)
+            except sch_wiring.NoWirePath:
+                if spec.align_50mil or exact:
+                    raise
+                # Retry the blocked wire and its immediate neighbors at the requested
+                # positions. Keep other symbols snapped and recheck every connection.
+                reach = (4 if labels else 2) * sch_wiring.GAP  # two opposing stubs
+                local = {(p.part, p.gate) for p in pins.values() if any(
+                    p.sheet == q.sheet and max(abs(p.x - q.x), abs(p.y - q.y)) <= reach for q in group)}
+                return _build_schematic(spec, template_xml, libraries, exact=local)
+            sch_wiring.simulate(root, name, group, wiring)
         for sheet in sorted({pin.sheet for pin in targets}):
             node = sheets[sheet].find(f"./nets/net[@name='{name}']")
             node.set("class", classes[class_name])

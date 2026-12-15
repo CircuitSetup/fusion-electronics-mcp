@@ -194,7 +194,7 @@ def _remove_obstructions(signal, blocked, positions):
     return pairs
 
 
-def repair_layout(source_schematic, source_board, schematic, edited_board, options):
+def repair_layout(source_schematic, source_board, schematic, edited_board, options, *, deadline=None):
     """Return validated edited XML and a JSON receipt. All inputs remain untouched."""
     from ..edit_router import route_edit_connection
     from ..edit_obstacles import obstructed_runs
@@ -255,7 +255,8 @@ def repair_layout(source_schematic, source_board, schematic, edited_board, optio
     _routing(settings, {n: {"route": True, "pins": [{"part": c[0]} for c in positions[n]]}
                         for n in signals}, board_nets=signals)
     budget = RoutingBudget(**{"max_attempts_per_connection": 8, **budget_options})
-    deadline = monotonic() + budget.max_seconds_per_job
+    local_deadline = monotonic() + budget.max_seconds_per_job
+    deadline = local_deadline if deadline is None else min(deadline, local_deadline)
     movable -= protected
     movable = {n for n in movable if all(c.tag in ("contactref", "wire", "via") for c in signals[n])}
     report = dict(affected_nets=sorted(affected), placements=moves, routes=[], trimmed_segments={},

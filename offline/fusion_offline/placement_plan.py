@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 
 from . import footprints as FP
+from .design import parse_board_design
 from .part_placement import placement_grid, plan as check_placement
 from .placement_check import (DEFAULT_GRID, _natural, apply_moves, connections, derived_courtyards, move_effects,
                               pad_gaps, pads, part_class)
@@ -144,9 +145,9 @@ def _pours(board: ET.Element) -> dict[tuple[str, int], list]:
     return out
 
 
-def _in_own_pour(p, pours) -> bool:
+def _in_own_pour(p, pours, stack) -> bool:
     from .stitch import _inside_poly
-    layers = [1] if p.sides == {"top"} else [16] if p.sides == {"bottom"} else [1, 16]
+    layers = [stack[0]] if p.sides == {"top"} else [stack[-1]] if p.sides == {"bottom"} else stack
     return any(_inside_poly(poly, p.x, p.y) for lay in layers for poly in pours.get((p.net, lay), ()))
 
 
@@ -170,6 +171,7 @@ def critical_parts(root: ET.Element, pad_list=None, extra=()) -> tuple[dict, dic
             by_net[p.net].append(p)
     pairs = pair_nets(by_net)
     pours = _pours(board)
+    stack = parse_board_design(root).copper_layers
     why, group = {}, {}
     for ref, ps in by_ref.items():
         nets = sorted({p.net for p in ps if p.net})
@@ -196,7 +198,7 @@ def critical_parts(root: ET.Element, pad_list=None, extra=()) -> tuple[dict, dic
             chassis = [bool(CHASSIS.search(n)) for n in nets]
             if any(chassis) and not all(chassis):
                 why[ref] = f"isolation bridge ({nets[chassis.index(True)]} to {nets[chassis.index(False)]})"
-            elif all(p.net and _in_own_pour(p, pours) for p in ps):
+            elif all(p.net and _in_own_pour(p, pours, stack) for p in ps):
                 why[ref] = f"isolation bridge (pads on the {nets[0]} and {nets[1]} pours)"
     return why, group
 
@@ -220,6 +222,8 @@ def routed_parts(root: ET.Element, pad_list) -> set[str]:
     rotated rectangle, circle or long shape), not just its centre, and on a layer the pad is on
     (a top trace does not touch a bottom SMD pad; through-hole pads are on every layer)."""
     from .placement_check import _Grid
+    stack = parse_board_design(root).copper_layers
+    top, bottom = str(stack[0]), str(stack[-1])
     grid = _Grid()
     for p in pad_list:
         grid.add(p, p.bbox)
@@ -239,8 +243,8 @@ def routed_parts(root: ET.Element, pad_list) -> set[str]:
         for p in grid.near((x, y, x, y), eps):
             if p.ref in out:
                 continue
-            if lay is not None and p.smd and not (lay == "1" and "top" in p.sides or
-                                                  lay == "16" and "bottom" in p.sides):
+            if lay is not None and p.smd and not (lay == top and "top" in p.sides or
+                                                  lay == bottom and "bottom" in p.sides):
                 continue
             b = p.bbox
             if not (b[0] - eps <= x <= b[2] + eps and b[1] - eps <= y <= b[3] + eps):
@@ -273,7 +277,8 @@ def tidy(root: ET.Element, refs=None, region=None, grid: dict | None = None, cri
     neighbour's pad row or column (as place_inline leaves it) is not snapped or lined up off it
     on that axis. A P/N pair group is dropped as a whole when any member's move is dropped."""
     from .placement_check import resolve_moves
-    active_grid = placement_grid(root)
+    # Existing boards without a saved grid use the per-component tidy pitches.
+    active_grid = placement_grid(root, default=None)
     origin = active_grid[1] if active_grid else (0, 0)
     defaults = dict.fromkeys(DEFAULT_GRID, active_grid[0]) if active_grid else DEFAULT_GRID
     grid = {**defaults, **(grid or {})}

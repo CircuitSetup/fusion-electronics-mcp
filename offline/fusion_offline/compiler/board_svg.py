@@ -46,10 +46,10 @@ def _title(parent, text):
 
 class _Drawing:
     def __init__(self):
-        self.svg = ET.Element("svg", xmlns="http://www.w3.org/2000/svg", role="img")
+        self.svg = ET.Element("svg", xmlns="http://www.w3.org/2000/svg", role="img", attrib={"class": "pcb-drawing"})
         _title(self.svg, "Candidate board")
         _node(self.svg, "style").text = """
-text{font:1.1px sans-serif;fill:#172331}
+.pcb-drawing text{font:1.1px sans-serif;fill:#172331}
 .fixed text{font-weight:bold;fill:#572686}
 .protected-mark{fill:none;stroke:#572686;stroke-dasharray:.2 .25}
 .failed-endpoint,.failed-link{fill:none;stroke:#9d174d}
@@ -168,7 +168,7 @@ def _routing_overlay(drawing, request, diagnostics):
     return group, failures
 
 
-def render_board_svg(board_xml, policy, request, diagnostics):
+def render_board_svg(board_xml, policy, request, diagnostics, *, pad_centers=None):
     """Draw persisted geometry and overlay diagnostics without searching."""
     root = ET.fromstring(board_xml)
     board = root.find("./drawing/board")
@@ -204,7 +204,8 @@ def render_board_svg(board_xml, policy, request, diagnostics):
                 "stroke-width": _float(polygon, "width"),
             }), net)
             if net in protected:
-                drawing.path(marks, points, closed=True, **{"stroke-dasharray": ".35 .25", "stroke-dashoffset": 0.3})
+                drawing.path(marks, points, closed=True, **{"stroke-dasharray": ".35 .25", "stroke-dashoffset": 0.3,
+                                                           "data-layer": layer})
 
     keepouts = _node(drawing.svg, "g", id="keepouts", fill="#f7c482", stroke="#82411b",
                      **{"fill-opacity": 0.22, "stroke-width": 0.12})
@@ -213,7 +214,9 @@ def render_board_svg(board_xml, policy, request, diagnostics):
     routes = _node(drawing.svg, "g", id="routes", fill="none", **{"stroke-linecap": "round"})
     vias = _node(drawing.svg, "g", id="vias")
     pads = _node(drawing.svg, "g", id="pads")
-    holes = _node(drawing.svg, "g", id="drills", fill="#fff", stroke="#556476", **{"stroke-width": 0.055})
+    holes = _node(drawing.svg, "g", id="drills", fill="#fff", stroke="#556476",
+                  **{"stroke-width": 0.055, "pointer-events": "none"})
+    label_top = {}
     for signal in signals:
         net = signal.attrib["name"]
         attrs = {"class": _class(protected, net), "data-net": net}
@@ -224,19 +227,25 @@ def render_board_svg(board_xml, policy, request, diagnostics):
             drawing.wire(routes, wire, stroke=colors[layer],
                          **attrs, **{"data-layer": layer, "stroke-width": _float(wire, "width")})
             if net in protected:
-                drawing.wire(marks, wire)
+                drawing.wire(marks, wire, **{"data-layer": layer})
         for via in _ordered(signal.findall("via")):
             drill = _float(via, "drill")
             diameters = copper(rules, "Via", drill, _float(via, "diameter"), inner=len(stack) > 2)
+            first, last = map(int, via.attrib["extent"].split("-"))
+            span = ",".join(str(n) for n in stack if first <= n <= last)
             drawing.circle(vias, _point(via), max(diameters.values()) / 2, fill="#c38b23",
-                           **attrs, **{"data-extent": via.attrib["extent"]})
+                           **attrs, **{"data-extent": via.attrib["extent"], "data-layer": span})
             drawing.circle(holes, _point(via), drill / 2)
             if net in protected:
-                drawing.circle(marks, _point(via), max(diameters.values()) / 2 + 0.12)
+                drawing.circle(marks, _point(via), max(diameters.values()) / 2 + 0.12, **{"data-layer": span})
 
     for pad in sorted(placed_pads(root), key=lambda item: (item.ref, item.name)):
+        label_top[pad.ref] = max(label_top.get(pad.ref, -math.inf), pad.bbox[3])
+        if pad_centers is not None:
+            pad_centers[pad.ref, pad.name] = pad.x, -pad.y
         node = definitions[pad.ref, pad.name]
-        attrs = {"class": _class(protected, pad.net), "data-pad": f"{pad.ref}.{pad.name}", "data-net": pad.net}
+        attrs = {"class": _class(protected, pad.net), "data-pad": f"{pad.ref}.{pad.name}", "data-net": pad.net,
+                 "data-part": pad.ref}
         if pad.smd:
             native_layer = int(node.attrib["layer"])
             if native_layer not in (stack[0], stack[-1]):
@@ -245,9 +254,11 @@ def render_board_svg(board_xml, policy, request, diagnostics):
             # Placement pad polygons already apply the element transform.
             mirror = transform(elements[pad.ref])[2]
             layer = stack[-1] if (native_layer == stack[0]) == mirror else stack[0]
+            attrs["data-layer"] = layer
             drawing.path(pads, [(*p, 0) for p in pad.poly], closed=True,
-                         fill=colors[layer], **attrs, **{"data-layer": layer})
+                         fill=colors[layer], **attrs)
         else:
+            attrs["data-layer"] = ",".join(map(str, stack))
             drill = _float(node, "drill")
             diameter = max(copper(rules, "Pad", drill, _float(node, "diameter"), inner=len(stack) > 2).values())
             if node.get("shape", "round").lower() == "round":
@@ -258,7 +269,7 @@ def render_board_svg(board_xml, policy, request, diagnostics):
                                     for x, y in pad.poly], closed=True, fill="#68788c", **attrs)
             drawing.circle(holes, (pad.x, pad.y), drill / 2)
         if pad.net in protected:
-            drawing.path(marks, [(*p, 0) for p in pad.poly], closed=True)
+            drawing.path(marks, [(*p, 0) for p in pad.poly], closed=True, **{"data-layer": attrs["data-layer"]})
 
     for hole in _ordered(plain.findall("hole")):
         drawing.circle(holes, _point(hole), _float(hole, "drill") / 2)
@@ -280,9 +291,10 @@ def render_board_svg(board_xml, policy, request, diagnostics):
                 drawing.circle(group, xf(*_point(circle)), _float(circle, "radius"),
                                fill="none", stroke="#556476", **{"stroke-width": 0.1})
         x, y = _point(element)
-        drawing.point(x, y, 1 + len(ref) * 0.32)
+        label_y = max(y, label_top.get(ref, y)) + .45
+        drawing.point(x, label_y, 1 + len(ref) * 0.32)
         drawing.circle(group, (x, y), 0.22, fill="#572686" if fixed else "#172331")
-        _node(group, "text", x=x, y=-y - 0.55, **{"text-anchor": "middle"}).text = ref
+        _node(group, "text", x=x, y=-label_y, **{"text-anchor": "middle"}).text = ref
 
     # Paint the marks over the copper while preserving the layer colors underneath.
     drawing.svg.remove(marks)
@@ -306,6 +318,7 @@ def render_board_svg(board_xml, policy, request, diagnostics):
         _node(overlay, "text", x=right + 2, y=y, **{"class": kind}).text = label
         width = max(width, len(label))
         y += 1.6
+    drawing.svg.set("data-geometry-box", " ".join(map(_number, (left, top, right - left, max(1, bottom - top)))))
     drawing.svg.set("viewBox", " ".join(map(_number, (left, top, right - left + 4 + width * 0.8,
                                                        max(bottom, y) - top))))
     return ET.tostring(drawing.svg, encoding="utf-8") + b"\n"

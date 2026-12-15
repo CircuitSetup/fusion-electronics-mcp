@@ -127,3 +127,67 @@ class CompilerGridTest(unittest.TestCase):
         for kind, tag in (("schematic", "part"), ("board", "element")):
             names = {node.get("name") for node in ET.fromstring(candidate.read_artifact(kind)).iter(tag)}
             self.assertTrue({"R1", "R2"} <= names, names)
+
+    def test_missing_grids_get_defaults_and_pin_connections_stay_on_grid(self):
+        for kind, asset in self.design["templates"].items():
+            tree = ET.parse(asset["path"])
+            drawing = tree.getroot().find("drawing")
+            drawing.remove(drawing.find("grid"))
+            path = self.root / ("empty" + Path(asset["path"]).suffix)
+            tree.write(path, encoding="utf-8")
+            asset.update(path=str(path), sha256=sha256(path.read_bytes()).hexdigest())
+        self.design["parts"][1]["units"][0].update(x=22.92, y=30.38)
+        self.design["parts"][1]["board"].update(x=14.93, y=21.04)
+        result = self.compile("default")
+        sch, pcb = [ET.fromstring(result.read_artifact(k)) for k in ("schematic", "board")]
+        self.assertEqual(float(pcb.find(".//element[@name='R1']").get("x")), 15)
+        self.assertEqual((pcb.find(".//grid").get("distance"), pcb.find(".//grid").get("unitdist")), ("0.25", "mm"))
+        self.assertEqual(sch.find(".//grid").get("distance"), "50")
+        for obj in sch.findall(".//instance") + sch.findall(".//nets/net/segment/wire"):
+            for name in ("x", "y", "x1", "x2", "y1", "y2"):
+                if name in obj.attrib:
+                    steps = float(obj.get(name)) / 1.27
+                    self.assertAlmostEqual(steps, round(steps), msg=ET.tostring(obj))
+
+    def test_schematic_obstacle_detours_try_grid_before_tight_slot(self):
+        from fusion_offline.sch_wiring import route
+        obstacle = (4, -1.4, 6, 1.4)
+        path = route({(0, 0)}, {(10.16, 0)}, [obstacle])
+        self.assertEqual(max(abs(y) for x, y in path), 2.54)
+        confined = [obstacle, (-2, 1.6, 12, 5), (-2, -5, 12, -1.6), (-2, -5, -1, 5), (11, -5, 12, 5)]
+        path = route({(0, 0)}, {(10.16, 0)}, confined)
+        self.assertEqual(max(abs(y) for x, y in path), 1.4)
+
+    def test_tight_schematic_escape_does_not_unsnap_unrelated_parts(self):
+        self.design["parts"][1]["units"][0].update(x=26.0, y=25.81)
+        self.design["parts"][3]["units"][0].update(x=61.11, y=17.85)
+        sch = ET.fromstring(self.compile("tight").read_artifact("schematic"))
+        units = {i.get("part"): tuple(float(i.get(k)) for k in "xy") for i in sch.findall(".//instance")}
+        self.assertEqual(units["R1"], (26.0, 25.81))
+        self.assertEqual(units["Q1"], (60.96, 17.78))
+
+    def test_generated_grouped_symbol_pins_use_schematic_grid(self):
+        from fusion_offline.symbols import box_pins
+        _, pins = box_pins({"pins": [{"name": str(i), "group": i // 2} for i in range(6)]})
+        self.assertEqual(len(pins), 6)
+        for _, x, y, _ in pins:
+            for z in (x, y):
+                self.assertAlmostEqual(z / 1.27, round(z / 1.27))
+
+    def test_placement_keeps_class_and_smd_wire_clearance_on_a_fine_grid(self):
+        from fusion_offline import part_placement
+        from test_routing_budgets import board
+        root = board()
+        b = root.find(".//board")
+        ET.SubElement(root.find(".//designrules"), "param", name="mdWireSmd", value=".5mm")
+        signal = b.find("./signals/signal[@name='X']")
+        with self.assertRaisesRegex(ValueError, "routing clearance"):
+            part_placement.plan(root, "A", (18.85, 10), exact=True)
+        classes = ET.SubElement(b, "classes")
+        ET.SubElement(classes, "class", number="0", name="default")
+        foreign = ET.SubElement(classes, "class", number="1", name="isolated")
+        ET.SubElement(foreign, "clearance", {"class": "0", "value": "1.2"})
+        signal.set("class", "1")
+        with self.assertRaisesRegex(ValueError, "routing clearance"):
+            part_placement.plan(root, "A", (18.3, 10), exact=True)
+        self.assertLessEqual(part_placement.plan(root, "A", (18.3, 10))["at"][0], 18.05)

@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from .design import transform
 from .eagle import parse_rot
 
+GRID_MM = 1.27
 PIN_LEN = {"point": 0.0, "short": 2.54, "middle": 5.08, "long": 7.62}
 
 
@@ -144,8 +145,8 @@ def box_pins(sym: dict) -> tuple[float, list]:
             row += 1
             previous = group
         rows.append(placed)
-    height = max([row + 1 for pins in rows for _, row in pins] or [1]) * 2.54 / 2 + 1.27
-    result = [(p, x, round(height - 2.54 * (row + 1), 4), rot)
+    height = (max([row + 1 for pins in rows for _, row in pins] or [1]) + 1) * GRID_MM
+    result = [(p, x, round(height - 2 * GRID_MM * (row + 1), 4), rot)
               for pins, x, rot in zip(rows, (-7.62, 7.62), (0, 180)) for p, row in pins]
     return height, result
 
