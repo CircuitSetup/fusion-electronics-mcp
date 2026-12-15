@@ -51,7 +51,7 @@ fusion-electronics-mcp tools
 
 ### 1. Install the server
 
-Requires **Python 3.12+** and **Git**. Live editing and native import also require Autodesk Fusion desktop on Windows or macOS. CircuitSetup server **0.6.0** bundles add-in **0.14.28** for the new event hooks and faster editor switches.
+Requires **Python 3.12+** and **Git**. Live editing and native import also require Autodesk Fusion desktop on Windows or macOS. CircuitSetup server **0.6.0** bundles add-in **0.15.0** for Fusion 2707 support, new event hooks and faster editor switches.
 
 ```bash
 git clone https://github.com/CircuitSetup/fusion-electronics-mcp.git
@@ -146,7 +146,7 @@ and `get_net`. Use up to 100 exact names in total. The result lists missing name
 and reports which documents were available. Pass `expected_document_id` from
 `get_context().active_document.document_id` to reject a switch since your last read.
 
-With add-in 0.14.28, call `get_fusion_events()` to follow document creation, tab and workspace
+With add-in 0.14.28 or later, call `get_fusion_events()` to follow document creation, tab and workspace
 changes, save progress and completed uploads. Check `supported_events` for hooks available in
 your Fusion build. Pass the returned `session_id` and use `next_after_seq` as `after_seq` on
 the next call. Refresh context if `reset` or `dropped` is true.
@@ -282,6 +282,7 @@ The per-user data folder is `%LOCALAPPDATA%\fusion-electronics-mcp` on Windows a
 - **Verification has boundaries.** Unsupported geometry is refused or reported as unverified. Native slot dimensions and CAM cuts require inspection. 3D checks cover currently loaded supported solids and cannot detect missing or outdated models.
 - **Checks do not certify hardware.** Pin evidence and project topology checks do not establish electrical performance, creepage, insulation, or regulatory compliance.
 - **Fusion compatibility varies.** On Fusion 2706.1.14, `new_design` refuses unverifiable document links and `attach_3d_model` refuses execution by default because of a known native crash. Create, link, and save new design families manually on that build.
+- **Fusion 2707.1.23.** Use the bundled add-in **0.15.0+** for command batching, autorouting, and named-net rip-up on this build.
 - **The bridge is local.** The add-in listens on `127.0.0.1` with a per-session token. Compiler artifacts stay on local disk; imports save to the selected Fusion project. Optional footprint lookup downloads and caches EasyEDA data.
 - **Scripts require trust.** Registered ULPs and scripts are not sandboxed. Legacy ULPs and scripts can change or save designs without guaranteed completion or rollback. Review their source before execution.
 - **Uncertain operations need inspection.** Check Fusion before repeating an uncertain import, save, or autorouter operation. The dialog watchdog and focus guard are Windows-only.

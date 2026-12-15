@@ -159,6 +159,48 @@ class LiveIsolationTest(unittest.TestCase):
         self.assertEqual(session.bridge.call.call_count, 3)
         self.assertTrue(all(call.kwargs.get("expected_document_id") == "board"
                             for call in session.snapshot.call_args_list))
+        self.assertEqual(session.record_write.call_args.args[0], "board")
+        self.assertIsNotNone(session.record_write.call_args.kwargs["settled"])
+
+    def test_autoroute_without_changes_undoes_only_its_settings_swap(self):
+        import re
+        session = Mock()
+        session.bridge.lock = None
+        board = {"document_id": "board"}
+        session.edit_target.return_value = (board, board)
+        session.snapshot.return_value = Snapshot(board_xml=b"board", document_id="board")
+        history = ["prior", "TopRouterVariant = 1"]
+
+        def settings(op, args, **kwargs):
+            self.assertEqual(args["expected_document_id"], "board")
+            command = args["commands"]
+            path = Path(re.search("'([^']+)'", command).group(1))
+            if command.startswith("AUTO SAVE"):
+                path.write_text(history[-1], encoding="utf-8")
+            else:
+                history.append(path.read_text(encoding="utf-8"))
+            return {"raw": ""}
+
+        def undo(editor, *, expected_document_id):
+            self.assertEqual((editor, expected_document_id), ("board", "board"))
+            history.pop()
+
+        def route(*args, **kwargs):
+            history.append(history[-1])  # Fusion can add a history step for a no-op.
+            return {"applied": None, "variants": []}
+
+        session.bridge.call.side_effect = settings
+        session.undo.side_effect = undo
+        with (patch.object(S, "session", session),
+              patch("fusion_mcp.design_requirements.bound", return_value=None),
+              patch("fusion_mcp.autoroute.run", side_effect=route),
+              patch.object(S, "_routing_state", return_value={"segments": 0}),
+              patch.object(S.time, "sleep")):
+            with self.assertRaisesRegex(WriteFailed, "board did not change"):
+                S.autoroute.__wrapped__()
+        self.assertEqual(history, ["prior", "TopRouterVariant = 1"])
+        self.assertEqual(session.undo.call_count, 2)
+        session.record_write.assert_not_called()
 
     def test_native_drc_requires_fresh_result_and_rejects_any_failure(self):
         server = Mock()
