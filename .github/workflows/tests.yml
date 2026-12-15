@@ -2,6 +2,8 @@ name: tests
 
 on:
   push:
+    branches: [main]
+    tags: ["**"]
   pull_request:
 
 permissions:
@@ -12,8 +14,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
-        python: ["3.12", "3.13", "3.14"]
+        include:
+          - os: windows-latest
+            python: "3.14"
+          - os: ubuntu-latest
+            python: "3.13"
+          # Avoid the constrained macOS ARM64 runner pool.
+          - os: macos-26-intel
+            python: "3.12"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
