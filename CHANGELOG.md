@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.0 (Unreleased)
+## 0.6.0 (2026-12-15)
 
 - Size single traces and differential pairs against a reviewed manufacturer stackup with `match_impedance`.
 - Preview and apply new controlled routes with `route_impedance`. Check saved reference copper before writing and verify the routed geometry afterward.
