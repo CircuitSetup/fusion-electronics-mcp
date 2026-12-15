@@ -158,7 +158,7 @@ class CompilerManifestTest(unittest.TestCase):
 
         package = Path(__file__).resolve().parents[1] / "pyproject.toml"
         version = tomllib.loads(package.read_text(encoding="utf-8"))["project"]["version"]
-        self.assertEqual(version, "0.5.0")
+        self.assertEqual(version, "0.6.0")
         self.assertEqual(__version__, version)
         first = self.compile("first")
         self.assertEqual(first.data["compiler_version"], version)
@@ -174,7 +174,7 @@ class CompilerManifestTest(unittest.TestCase):
         from fusion_offline.compiler.canonical import canonical_json_bytes
         from fusion_offline.compiler.manifest import _identity, load_candidate_manifest
 
-        for version, contract in (("0.3.0+workflow.35", 1), ("0.4.0", 9)):
+        for version, contract in (("0.3.0+workflow.35", 1), ("0.4.0", 9), ("0.5.0", 11)):
             with self.subTest(version=version):
                 candidate = self.compile(f"previous-{contract}")
                 manifest = candidate.data

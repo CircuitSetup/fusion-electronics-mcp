@@ -97,6 +97,9 @@ mcp = MCPServer(
         "Plan pours per configured copper layer and inspect existing pours before choosing ranks "
         "1 (highest) through 6 (lowest); ranks govern different-net overlaps on the same layer, "
         "not connections between layers or separation of same-net copper. "
+        "For controlled impedance, use prepare_layer_stack with a reviewed manufacturer file, save and "
+        "check_layer_stack before match_impedance or route_impedance. Use check_trace_impedance for "
+        "local widths, transitions, vias and reference coverage. "
         "Do not assume a two-layer PCB: assess routing density, continuous return planes, impedance, "
         "noise, current and thermal requirements, then choose the lowest adequate manufacturer-supported "
         "layer count. For live stack changes, use prepare_layer_stack for a sourced physical stack and per-layer roles; import "
@@ -1466,6 +1469,101 @@ def check_length_groups(groups: list[str] | None = None) -> dict:
     depths = _layer_depths(root)[0]
     res = [LG.evaluate(root, saved[g], depths) for g in want]
     return {"design": dname, "ok": all(r["ok"] for r in res), "groups": res, **legacy}
+
+
+@tool(READ)
+def match_impedance(plan_file: str, nets: list[str], target_ohm: float, layer: str = "top",
+                    tolerance_pct: float = 5, grid_mm: float = .005,
+                    min_width_mm: float | None = None, min_gap_mm: float | None = None,
+                    max_width_mm: float = 3, max_gap_mm: float = 1) -> dict[str, Any]:
+    """Size a single trace or a differential pair [P,N] on the saved active board.
+    Requires the manufacturer plan_file from prepare_layer_stack, its original source and
+    a matching saved native stack. Choose top, bottom, innerN or a copper layer number.
+    Supply the fab's grid and limits. Stricter board rules prevail. No edits or guessed stack."""
+    from .controlled_impedance import CheckedBoard
+    with session.bridge.lock.hold("match_impedance"):
+        data = CheckedBoard(session, plan_file, nets)
+        return data.solve(_route_layer(data.root, layer), target_ohm, tolerance_pct, grid_mm,
+                          min_width_mm, min_gap_mm, max_width_mm, max_gap_mm)
+
+
+@tool(READ)
+def check_trace_impedance(plan_file: str, nets: list[str], target_ohm: float, tolerance_pct: float = 5,
+                          return_via_radius_mm: float = 1) -> dict[str, Any]:
+    """Inspect one routed net or a [P,N] pair on a saved PCB with a verified manufacturer stack.
+    Check local gaps, widths, neck-downs, reference fill, layer transitions, stubs and nearby
+    return vias. Requires the power extra. The return via search radius is a screening setting.
+    Missing evidence stays unverified. This does not model the impedance of a via."""
+    from .controlled_impedance import CheckedBoard
+    from fusion_offline.impedance_check import audit
+    with session.bridge.lock.hold("check_trace_impedance"):
+        data = CheckedBoard(session, plan_file, nets)
+        native = data.measured_board()
+        width, gap, _, _ = data.limits()
+    return {**data.evidence(), **audit(data.board, data.stack, native, nets,
+                                       target_ohm, tolerance_pct, return_via_radius_mm,
+                                       min_gap_mm=gap, min_width_mm=width)}
+
+
+@tool(ADDITIVE)
+def route_impedance(plan_file: str, nets: list[str], target_ohm: float, layer: str = "top",
+                    from_pad: str | None = None, to_pad: str | None = None,
+                    centreline_mm: list[list[float]] | None = None, max_skew_mm: float = .1,
+                    tolerance_pct: float = 5, grid_mm: float = .005,
+                    min_width_mm: float | None = None, min_gap_mm: float | None = None,
+                    max_width_mm: float = 3, max_gap_mm: float = 1, dry_run: bool = True) -> dict[str, Any]:
+    """Automatically size and route a new controlled trace or pair on one layer of the active saved PCB.
+    Requires a verified manufacturer plan_file and measured native plane fill (power extra).
+    Use unrouted two-pad nets. One net takes from_pad/to_pad such as U1.2 and J1.3.
+    A pair [P,N] takes a centreline_mm on top or bottom.
+    Apply with dry_run=false only after reviewing the preview. No vias,
+    automatic neck-downs or rip-up. Does not save. Refill and verify after routing."""
+    from .controlled_impedance import CheckedBoard
+    from fusion_offline import stackup
+    with session.bridge.lock.hold("route_impedance"):
+        data = CheckedBoard(session, plan_file, nets)
+        export = _route_layer(data.root, layer)
+        match = data.solve(export, target_ohm, tolerance_pct, grid_mm,
+                           min_width_mm, min_gap_mm, max_width_mm, max_gap_mm)
+        if match["status"] != "matched":
+            return dict(status="no_match", written=False, match=match)
+        result, traces = data.preview(match, from_pad, to_pad, centreline_mm, max_skew_mm)
+        if dry_run or not traces:
+            return result
+        inventory = session.bridge.call('layers', data.guard, timeout=60)['layers']
+        names = [c.name for c in stackup.parse_stackup(data.rules['xml']).copper]
+        token = _mapped_layer_names(dict(zip(data.stack.layers, data.stack.native)), inventory, {export},
+                                    physical_names=dict(zip(data.stack.layers, names)))[export]
+        width = match['width_mm']
+        commands = " ".join(C.add_trace(n, token, width, pts) for n, pts in traces)
+
+        def verify(before, after):
+            for name, pts in traces:
+                missing, _ = _uncovered(after, name, export, pts, width_mm=width)
+                if missing:
+                    return False, f"{name} width or path mismatch on layer {export}"
+            # A path can be covered but also have an extra branch or an unexpected transition.
+            routed = after.board()
+            for name in nets:
+                signal = routed.signals[name]
+                if (signal.vias or signal.native_stitches or signal.polygons or
+                        any(w.layer != export or abs(w.width - width) > .0001 for w in signal.wires) or
+                        abs(signal.length - result['length_mm'][name]) > .001):
+                    return False, f"{name} has unexpected copper or a route length mismatch"
+            try:
+                actual = data.audit_route(routed, match)
+            except (KeyError, ValueError) as exc:
+                return False, f"Cannot verify routed impedance ({exc})"
+            if actual['status'] != 'within_estimate':
+                return False, "Routed copper failed the impedance or clearance check"
+            result['audit'] = actual
+            result['length_mm'] = {name: routed.signals[name].length for name in nets}
+            return True, f"Verified route geometry for {', '.join(nets)} on layer {export}"
+
+        _, detail = session.verified_write('board', commands, verify, schematic=False,
+                                           before_dispatch=data.before_dispatch, **data.snap.write_options())
+        return dict(result, status="written", written=True, detail=detail,
+                    next_step="Refill planes, run native DRC, save and run check_trace_impedance again.")
 
 
 @tool(READ)
@@ -4521,7 +4619,10 @@ def prepare_layer_stack(stackup_file: str, layer_roles: list[dict], rationale: s
             raise ValueError('Active board changed during stack preparation')
         if len(current) > len(profile['copper_layers']):
             raise ValueError('Layer removal is not supported; preserve existing copper and vias')
-        name = f"stack_{hashlib.sha256((identity(doc) + text).encode()).hexdigest()[:16]}"
+        # Distinct rule files and reference assignments can have identical physical presets.
+        binding = json.dumps([identity(doc), text, source_url, hashlib.sha256(raw).hexdigest(),
+                              str(Path(stackup_file).resolve()), layer_roles], sort_keys=True)
+        name = f"stack_{hashlib.sha256(binding.encode()).hexdigest()[:16]}"
         path = _save_rule_file(name, text, out_dir, '.estackup')
         plan = dict(version=1, board_id=identity(doc), file=path,
                     sha256=hashlib.sha256(Path(path).read_bytes()).hexdigest(),
@@ -4542,25 +4643,23 @@ def check_layer_stack(plan_file: str) -> dict:
     """Verify a prepared stack against the exact PCB's saved native physical stack and export layer map.
     Unsaved edits can leave Fusion's working copy stale: report unverified until saved.
     A pass covers physical layers/materials/via spans only, not plane creation, SI or thermal approval."""
-    import hashlib
-    import json
-    from pathlib import Path
     from fusion_offline import stackup as ST
+    from fusion_offline.impedance import export_layers
+    from .controlled_impedance import read_plan
     from .design_requirements import identity
-    plan = json.loads(Path(plan_file).read_text(encoding='utf-8-sig'))
-    raw = Path(plan['file']).read_bytes()
-    if plan.get('version') != 1 or hashlib.sha256(raw).hexdigest() != plan['sha256']:
-        raise ValueError('Prepared stack file changed; inspect and prepare it again')
-    expected = ST.validate_stackup(raw)
-    ST.validate_layer_roles(plan['layer_roles'], len(expected['copper_layers']))
+    plan, expected, _ = read_plan(plan_file)
     with session.bridge.lock.hold('verify layer stack'):
         doc = session.context().get('active_document') or {}
         if doc.get('kind') != 'board' or identity(doc) != plan['board_id']:
             raise ValueError('Stack plan belongs to a different board')
         if doc.get('modified') is not False:
             return {'status': 'unverified', 'reason': 'Save the PCB first; native stack read-back may be stale.'}
-        exported = _snap(schematic=False).board().copper_layers
-        native = session.bridge.call('design_rules', timeout=60)
+        board = _snap(schematic=False, edit=True, expected_document_id=doc['document_id']).board()
+        try:
+            exported = export_layers(board)
+        except ValueError as exc:
+            return {'status': 'fail', 'reason': str(exc)}
+        native = session.bridge.call('design_rules', _routing_read_options(doc, doc), timeout=60)
         after = session.context().get('active_document') or {}
         if identity(after) != plan['board_id'] or after.get('modified') is not False:
             return {'status': 'unverified', 'reason': 'Active board changed during stack verification.'}

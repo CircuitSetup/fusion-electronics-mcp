@@ -316,7 +316,8 @@ class Session:
                        forms: list[dict] | None = None, timeout: float = 60.0,
                        design: str | None = None, expected_board_sha256: str | None = None,
                        expected_document_id: str | None = None,
-                       expected_target_document_id: str | None = None) -> tuple[Snapshot, str]:
+                       expected_target_document_id: str | None = None,
+                       before_dispatch: Callable[[], None] | None = None) -> tuple[Snapshot, str]:
         """Run `commands` in `editor` (the add-in groups them into ONE undo
         step), then check verify(before, after). Returns (after, detail).
 
@@ -333,12 +334,13 @@ class Session:
             with (lock.hold("write") if lock else contextlib.nullcontext()):
                 return self._verified_write(editor, commands, verify, board, schematic, answers, forms,
                                             timeout, design, expected_board_sha256, expected_document_id,
-                                            expected_target_document_id)
+                                            expected_target_document_id, before_dispatch)
         except FusionBusy as ex:
             raise WriteFailed(f"{ex} Nothing was written.") from None
 
     def _verified_write(self, editor, commands, verify, board, schematic, answers, forms, timeout, design,
-                        expected_board_sha256=None, expected_document_id=None, expected_target_document_id=None):
+                        expected_board_sha256=None, expected_document_id=None, expected_target_document_id=None,
+                        before_dispatch=None):
         source, target = self.edit_target(editor, expected_document_id)
         source_id, target_id = source["document_id"], target["document_id"]
         if expected_target_document_id and target_id != expected_target_document_id:
@@ -372,6 +374,9 @@ class Session:
             except Exception as ex:                         # optional DRC, but the document must still match
                 self.require_active(target_id)
                 drc_note = f"; DRC not run ({ex})"
+        # The classic export hash excludes the saved V2 stack and filled copper.
+        if before_dispatch is not None:
+            before_dispatch()
         pre, commands, post = split_settings(commands)
         if pre:                                   # editor settings (e.g. SET WIRE_BEND) cannot be grouped:
             self.run(pre, editor, timeout=30, expected_document_id=target_id)

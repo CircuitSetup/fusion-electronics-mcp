@@ -107,7 +107,10 @@ def parse_stackup(xml: bytes | str | ET.Element, source: str = "") -> Stackup | 
 def validate_stackup(xml: bytes | str | ET.Element) -> dict:
     """Physical import/read-back profile; this workflow supports through vias only."""
     root = xml if isinstance(xml, ET.Element) else ET.fromstring(xml)
-    el = root if root.tag == 'layerstackup' else root.find('.//layerstackup')
+    stacks = list(root.iter('layerstackup'))
+    if len(stacks) != 1:
+        raise ValueError('Provide exactly one physical layer stackup')
+    el = stacks[0]
     st = parse_stackup(root)
     if st is None or not 2 <= len(st.copper) <= 64 or len(st.copper) % 2:
         raise ValueError('Stackup requires an even count of 2..64 copper layers')

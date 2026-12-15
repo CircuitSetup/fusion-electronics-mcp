@@ -1,13 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (Unreleased)
 
+- Size single traces and differential pairs against a reviewed manufacturer stackup with `match_impedance`.
+- Preview and apply new controlled routes with `route_impedance`. Check saved reference copper before writing and verify the routed geometry afterward.
+- Inspect local impedance, pair spacing, neck-downs, reference-plane gaps, layer changes, via stubs and nearby return vias with `check_trace_impedance`.
 - Bundle add-in 0.15.0 with Fusion 2707 support for command batching, autorouting and named-net rip-up.
 - Inspect up to 100 parts and nets from one fresh board and schematic export with `inspect_parts_and_nets`.
 - Skip redundant file reference lookups when Fusion identifies one linked editor.
 - Finish editor switches early when Fusion confirms the workspace, active document and editor.
 - Follow document creation, deactivation, save start, workspace changes and completed uploads with `get_fusion_events` in add-in 0.14.28.
 - Track the latest selection change separately so clicks preserve command history.
+- Open offline candidates from `0.5.0`, `0.4.0` and `0.3.0+workflow.35` with their original manifest hashes.
 
 ## 0.5.0 (2026-12-12)
 
