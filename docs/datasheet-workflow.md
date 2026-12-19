@@ -15,7 +15,11 @@ Use the exact orderable part's pinout and the manufacturer's applicable package 
 
 Report symbol, footprint and 3D status separately. Missing or unverified assets keep the library part incomplete; neither a downloaded asset nor a generated box establishes engineering approval. Do not substitute another package silently or fabricate a human pin-evidence review. Internet search and installation are performed by the host AI using its available tools; `get_datasheet_workflow` supplies instructions and queries, not an automatic downloader/installer.
 
-`create_library_part` accepts an existing KiCad footprint: supply datasheet-derived `pin_names` and `directions` and the cited pages in `datasheet`. `insert_library_part` already reuses a same-named package with matching pad geometry; that mechanical guard does not replace the host's complete datasheet compatibility check.
+`create_library_part` accepts an existing KiCad footprint. Supply datasheet-derived `pin_names` and `directions` and the cited pages in `datasheet`. Include every electrical terminal, including exposed pads. Leave unused pins unwired and retain their datasheet directions. Set direction `nc` for NC/DNC terminals. Mechanical holes and mounting features stay in the footprint only.
+
+Each electrical pad gets its own symbol pin. For example, `pin_names={"2": "GND", "5": "GND"}` produces `GND@2` and `GND@5`. Use `GND` to address both in `directions`, `pin_groups`, `pin_units` or `pin_sides`, or use the full identifiers to address them separately. Pads omitted from `pin_names` keep their pad identifiers. When adding a variant to an older symbol that intentionally shares one pin across several pads, provide an explicit `pin_map`.
+
+`insert_library_part` reuses a same-named package with matching pad geometry and checks the exported symbol pins and pad mappings. Verify the full footprint against the manufacturer's drawing as well.
 
 ## Acquire and inspect
 

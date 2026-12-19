@@ -127,40 +127,48 @@ def configure_part(part: dict, pin_groups=None, pin_units=None, pin_sides=None, 
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", part["id"]):
         raise ValueError("part_id must contain lowercase letters, digits and hyphens")
     pins = part["symbol"]["pins"]
-    names = {p["name"] for p in pins}
+    by_name = {p["name"]: p for p in pins}
+    names = by_name.keys()
     if len({(p.get("unit", "G$1").upper(), p["name"].upper()) for p in pins}) != len(pins):
         raise ValueError("symbol pin names must be unique within each gate, ignoring case")
     if len(names) != len(pins) and any(x is not None for x in (pin_groups,pin_units,pin_sides)):
         raise ValueError("Duplicate pin names require explicit unit/group/side fields, not name-based maps")
+    # Layout selectors can address a repeated label as a group or one NAME@PAD.
+    aliases = {}
     for pin in pins:
         if not re.fullmatch(r"[A-Za-z0-9_$-]+", pin.get("unit", "G$1")): raise ValueError("Invalid unit name")
         q(pin["name"])
         if pin.get("direction", "pas") not in {"nc", "in", "out", "io", "oc", "pwr", "pas", "hiz", "sup"}:
             raise ValueError(f"invalid pin direction for {pin['name']}")
+        label, sep, pad = pin["name"].rpartition("@")
+        if sep and pad == pin["pad"] and label not in names:
+            aliases.setdefault(label, []).append(pin["name"])
     for field, mapping in (("group", pin_groups), ("unit", pin_units)):
         if mapping is None:
             continue
         if len({label.upper() for label in mapping}) != len(mapping):
             raise ValueError(f"{field} names must be unique, ignoring case")
-        assigned = []
+        assigned = {}
         for label, members in mapping.items():
             if not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9_$-]+", label) or not members:
                 raise ValueError(f"{field} names must be identifiers and each must contain pins")
-            assigned.extend(members)
-        if len(assigned) != len(set(assigned)) or set(assigned) != names:
+            for name in members:
+                for member in aliases.get(name, [name]):
+                    if member in assigned:
+                        raise ValueError(f"{field} must assign every pin exactly once: {member} repeated")
+                    assigned[member] = label
+        if assigned.keys() != names:
             raise ValueError(f"{field} must assign every pin exactly once: {sorted(names)}")
-        order = {name: i for i, name in enumerate(assigned)}
         if field == "group":
-            pins.sort(key=lambda p: order[p["name"]])
-        for label, members in mapping.items():
-            for pin in pins:
-                if pin["name"] in members:
-                    pin[field] = label
+            pins[:] = [by_name[name] for name in assigned]
+        for name, label in assigned.items():
+            by_name[name][field] = label
         part["symbol"]["style"] = False
     for name, side in (pin_sides or {}).items():
-        if name not in names or side not in {"left", "right"}:
+        if (name not in names and name not in aliases) or side not in {"left", "right"}:
             raise ValueError("pin_sides must map existing pin names to left or right")
-        next(p for p in pins if p["name"] == name)["side"] = side
+        for member in aliases.get(name, [name]):
+            by_name[member]["side"] = pin_sides.get(member, side)
     if datasheet is not None:
         if set(datasheet) - {"source", "revision", "pages", "sha256"}:
             raise ValueError("datasheet supports source, revision, pages and optional sha256")

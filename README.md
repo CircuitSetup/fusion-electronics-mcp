@@ -241,7 +241,9 @@ Use `search_fusion_libraries` to search Fusion's locally indexed libraries, incl
 
 For custom parts, use a verified KiCad footprint with `create_library_part`, then insert it into an active Fusion library with `insert_library_part`. Save the library before attaching a STEP model where supported, and close it before placing its parts.
 
-Custom definitions support grouped pins, multiple units, package variants, and datasheet references. Multi-unit parts use gate-qualified pins and explicit unit placement; automatic block layout does not support them. Include the full pinout, including NC/DNC and exposed pads. Use `check_datasheet_pins` and `check_project_requirements` to compare the design with reviewed evidence; missing, stale, or unreviewed evidence cannot pass.
+Custom definitions support grouped pins, multiple units, package variants, and datasheet references. Multi-unit parts require gate-qualified pins and explicit unit placement. Automatic block layout does not support them.
+
+`create_library_part` gives each electrical pad a separate symbol pin, including unused pins, NC/DNC terminals and exposed pads. Repeated labels get distinct identifiers such as `GND@2` and `GND@5`. Leave unused pins unwired. Use `check_datasheet_pins` and `check_project_requirements` to compare the design with reviewed evidence. Missing, stale, or unreviewed evidence cannot pass.
 
 `check_datasheet_pins` and `check_design_requirements` also compare a placed footprint with a stored standard package profile or a reviewed exact-part drawing. They report mismatches and unverified dimensions. See the [datasheet workflow](docs/datasheet-workflow.md#check-the-placed-footprint).
 
