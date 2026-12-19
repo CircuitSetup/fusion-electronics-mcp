@@ -84,7 +84,8 @@ class BuildScriptTest(unittest.TestCase):
 
 
 LIB_XML = """<eagle><drawing><library>
-<symbols><symbol name="USBC"><pin name="GND"/><pin name="VBUS"/><pin name="SHIELD"/></symbol></symbols>
+<symbols><symbol name="USBC"><pin name="GND"/><pin name="VBUS"/>
+<pin name="SHIELD@S1"/><pin name="SHIELD@S2"/></symbol></symbols>
 <devicesets><deviceset name="CONN_USBC" prefix="J"><gates><gate name="G$1" symbol="USBC"/></gates><devices>
 <device name="_OLD" package="OLD"><connects><connect gate="G$1" pin="GND" pad="1"/></connects>
 <technologies><technology name=""><attribute name="VALUE" value="OLD"/></technology>
@@ -95,7 +96,8 @@ LIB_XML = """<eagle><drawing><library>
 class VariantTest(unittest.TestCase):
     def test_deviceset_info(self):
         info = deviceset_info(ET.fromstring(LIB_XML), "conn_usbc")
-        self.assertEqual(info["gates"], [{"name": "G$1", "symbol": "USBC", "pins": ["GND", "VBUS", "SHIELD"]}])
+        self.assertEqual(info["gates"], [{"name": "G$1", "symbol": "USBC",
+                                          "pins": ["GND", "VBUS", "SHIELD@S1", "SHIELD@S2"]}])
         self.assertEqual(info["variants"][0]["technologies"], {"": {"VALUE": "OLD"}, "_DNP": {"VALUE": "NC/OLD"}})
         self.assertIsNone(deviceset_info(ET.fromstring(LIB_XML), "NOPE"))
 
@@ -103,13 +105,20 @@ class VariantTest(unittest.TestCase):
         from fusion_mcp.server import plan_variant
         info = deviceset_info(ET.fromstring(LIB_XML), "CONN_USBC")
         connects, techs = plan_variant(plug_part(), info, "_NEW", None, None, True)
-        self.assertEqual(connects, {"G$1.GND": "A1", "G$1.VBUS": "B1", "G$1.SHIELD": "S1 S2"})
+        self.assertEqual(connects, {"G$1.GND": "A1", "G$1.VBUS": "B1",
+                                    "G$1.SHIELD@S1": "S1", "G$1.SHIELD@S2": "S2"})
         self.assertEqual(techs["_DNP"]["VALUE"], "NC/PLUG")
         self.assertEqual(techs[""], {"VALUE": "PLUG", "JLCPCB": "C1", "MF": "M", "MP": "P"})
 
-    def test_plan_refuses_bad_maps(self):
+    def test_legacy_shared_shield_needs_an_explicit_map_and_rejects_bad_maps(self):
         from fusion_mcp.server import plan_variant
-        info = deviceset_info(ET.fromstring(LIB_XML), "CONN_USBC")
+        legacy = LIB_XML.replace('<pin name="SHIELD@S1"/><pin name="SHIELD@S2"/>', '<pin name="SHIELD"/>')
+        info = deviceset_info(ET.fromstring(legacy), "CONN_USBC")
+        with self.assertRaisesRegex(ValueError, "unconnected symbol pins"):
+            plan_variant(plug_part(), info, "_NEW", None, None, False)
+        shared = {"GND": "A1", "VBUS": "B1", "SHIELD": "S1 S2"}
+        connects, _ = plan_variant(plug_part(), info, "_NEW", shared, None, False)
+        self.assertEqual(connects["G$1.SHIELD"], "S1 S2")
         with self.assertRaisesRegex(ValueError, "unconnected symbol pins"):
             plan_variant(plug_part(), info, "_NEW", {"GND": "A1"}, None, False)
         with self.assertRaisesRegex(ValueError, "not in package"):

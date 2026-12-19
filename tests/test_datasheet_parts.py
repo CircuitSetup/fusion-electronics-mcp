@@ -115,10 +115,46 @@ class DatasheetPartTest(unittest.TestCase):
         for name, pad in [('IN', '1'), ('2', '2'), ('NC', '3'), ('4', '4')]:
             self.assertIn(f"CONNECT 'G$1.{name}' '{pad}';", script)
 
-    def test_nc_pins_cannot_be_combined_into_one_connection(self):
-        with self.assertRaisesRegex(S.ToolError, 'NC.*separate'):
+    def test_repeated_terminal_names_get_individual_symbol_pins_and_connections(self):
+        result = S.create_library_part(str(self.fp), 'test-four', 'TEST4', 'U', 'TEST4',
+                                       pin_names={'1': 'GND', '2': 'GND', '3': 'NC', '4': 'NC'},
+                                       directions={'GND': 'pwr', 'NC': 'nc'})
+        self.assertEqual(result['pins'], 4)
+        part = L.Library(str(self.base / 'parts')).get('test-four')
+        self.assertEqual(symbols.from_part_json(part.data).pad_pin,
+                         {'1': 'GND@1', '2': 'GND@2', '3': 'NC@3', '4': 'NC@4'})
+        script = L.build_script(part)
+        load_addin().validate(script)
+        for label, pad, direction in [('GND', '1', 'pwr'), ('GND', '2', 'pwr'),
+                                      ('NC', '3', 'nc'), ('NC', '4', 'nc')]:
+            self.assertIn(f"PIN '{label}@{pad}' {direction} short", script)
+            self.assertIn(f"CONNECT 'G$1.{label}@{pad}' '{pad}';", script)
+
+    def test_repeated_labels_can_be_arranged_together_or_by_terminal(self):
+        S.create_library_part(str(self.fp), 'test-four', 'TEST4', 'U', 'TEST4',
+                              pin_names={'1': 'IN', '2': 'DNC', '3': 'DNC', '4': 'EP'},
+                              directions={'DNC': 'nc'},
+                              pin_groups={'Signal': ['IN'], 'Unused': ['DNC'], 'Power': ['EP']},
+                              pin_units={'A': ['IN', 'DNC@2'], 'P': ['DNC@3', 'EP']},
+                              pin_sides={'DNC@3': 'left', 'DNC': 'right'})
+        script = L.build_script(S.library.get('test-four'))
+        self.assertIn("CONNECT 'A.DNC@2' '2';", script)
+        self.assertIn("CONNECT 'P.DNC@3' '3';", script)
+        self.assertIn("PIN 'DNC@2' nc short R180", script)
+        self.assertIn("PIN 'DNC@3' nc short R0", script)
+
+    def test_repeated_label_cannot_overwrite_an_explicit_pin_identifier(self):
+        with self.assertRaisesRegex(S.ToolError, 'NC@2.*conflicts'):
             S.create_library_part(str(self.fp), 'test-four', 'TEST4', 'U', 'TEST4',
-                                  pin_names={'3': 'NC', '4': 'NC'}, directions={'NC': 'nc'})
+                                  pin_names={'1': 'NC', '2': 'NC', '3': 'NC@2'})
+        self.assertFalse((self.base / 'parts' / 'test-four.json').exists())
+
+    def test_manually_combined_nc_pads_are_still_rejected(self):
+        self.create()
+        part = S.library.get('test-four')
+        part.data['symbol']['pins'][2:] = [{'name': 'NC', 'direction': 'nc', 'pad': '3 4'}]
+        with self.assertRaisesRegex(ValueError, 'NC.*separate'):
+            L.build_script(part)
 
     def test_default_pin_name_cannot_merge_with_an_explicit_name(self):
         with self.assertRaisesRegex(S.ToolError, 'Default pin name.*conflicts'):
@@ -146,19 +182,24 @@ class DatasheetPartTest(unittest.TestCase):
         self.create(pin_units={'A': ['IN', 'OUT'], 'P': ['VDD', 'GND']})
         xml = '''<eagle><drawing><library><packages><package name="TEST4">
         <smd name="1"/><smd name="2"/><smd name="3"/><smd name="4"/>
-        </package></packages><devicesets><deviceset name="TEST4"><gates>
+        </package></packages><symbols>
+        <symbol name="TEST4_A"><pin name="IN"/><pin name="OUT"/></symbol>
+        <symbol name="TEST4_P"><pin name="VDD"/><pin name="GND"/></symbol>
+        </symbols><devicesets><deviceset name="TEST4"><gates>
         <gate name="A" symbol="TEST4_A"/><gate name="P" symbol="TEST4_P"/>
         </gates><devices><device name="" package="TEST4"><connects>
         <connect gate="A" pin="IN" pad="1"/><connect gate="A" pin="OUT" pad="2"/>
         <connect gate="P" pin="VDD" pad="3"/><connect gate="P" pin="GND" pad="4"/>
         </connects></device></devices></deviceset></devicesets></library></drawing></eagle>'''
-        for text, ok in [(xml, True), (xml.replace('gate="P" pin="GND"', 'gate="A" pin="GND"'), False)]:
-            with self.subTest(ok=ok), mock.patch.object(S, 'session') as session:
+        for text, error in [(xml, None),
+                            (xml.replace('gate="P" pin="GND"', 'gate="A" pin="GND"'), 'pin-pad'),
+                            (xml.replace('<pin name="OUT"/>', ''), 'symbol pins')]:
+            with self.subTest(error=error), mock.patch.object(S, 'session') as session:
                 session.export.side_effect = [b'<eagle><drawing><library/></drawing></eagle>', text.encode()]
-                if ok:
+                if error is None:
                     self.assertTrue(S.insert_library_part('test-four')['ok'])
                 else:
-                    with self.assertRaisesRegex(S.ToolError, 'pin-pad'):
+                    with self.assertRaisesRegex(S.ToolError, error):
                         S.insert_library_part('test-four')
 
 

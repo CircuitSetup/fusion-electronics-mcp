@@ -21,6 +21,7 @@ renames are returned so the caller's netlist can follow.
 
 from __future__ import annotations
 
+from collections import Counter
 import re
 
 
@@ -79,7 +80,7 @@ def footprint_to_part(text: str, *, part_id: str, deviceset: str, prefix: str, d
                       user_value: bool = False, directions: dict[str, str] | None = None) -> tuple[dict, dict]:
     """Returns (part, renames). Every electrical pad gets a symbol pin. pin_names
     maps source pad names to symbol pin names, defaulting to the pad identifier.
-    Pads explicitly sharing a symbol pin name are mapped to that pin."""
+    Repeated labels use NAME@PAD so each terminal can be wired independently."""
     fp = sexp(text)
     if _find(fp, "zone") or _find(fp, "rule_area"):
         raise ValueError("Unsupported KiCad zone/keepout or rule area; conversion would omit its copper restrictions")
@@ -200,43 +201,54 @@ def footprint_to_part(text: str, *, part_id: str, deviceset: str, prefix: str, d
             silk_circles.append({"x": _r(cx), "y": _r(cy), "r": _r(r),
                                  "filled": bool(fill and len(fill) > 1 and fill[1] in ("yes", "solid"))})
 
-    pin_names = pin_names or {}
-    directions = directions or {}
-    electrical_pads = used - mechanical_pads
-    original_names = {renamed: original for original, renamed in renames.items()}
-    unknown = set(pin_names) - electrical_pads - set(renames)
-    if unknown:
-        raise ValueError(f"pin_names names unknown electrical pads: {sorted(unknown)}")
-    pins, seen, unnamed = [], {}, set()
-    for pad in sorted(electrical_pads, key=lambda s: (len(s), s)):
-        original = original_names.get(pad, pad)
-        explicit = original in pin_names or pad in pin_names
-        pname = pin_names.get(original, pin_names.get(pad, pad))
-        if pname in seen:
-            if not explicit or pname in unnamed:
-                raise ValueError(f"Default pin name {pname!r} conflicts with an explicit pin name; give both pads explicit names")
-            seen[pname]["pads"].append(pad)
-            continue
-        if not explicit:
-            unnamed.add(pname)
-        entry = {"name": pname, "pad": pad, "pads": [pad], "direction": directions.get(pname, "pas")}
-        seen[pname] = entry
-        pins.append(entry)
-    for i, p in enumerate(pins):
-        p["side"] = "left" if i < (len(pins) + 1) // 2 else "right"
-        p["pad"] = " ".join(p.pop("pads"))
-
+    package = {"name": name, "smds": smds, "pads": pads, "holes": holes, "slots": slots, "silk": silk,
+               "silk_polys": silk_polys, "silk_circles": silk_circles, "jlc_native": jlc_native}
+    if mechanical_pads:
+        package["mechanical_pads"] = sorted(mechanical_pads)
+    validate_pad_names(package)
+    pins = _symbol_pins(used - mechanical_pads, renames, pin_names or {}, directions or {})
     part = {
         "id": part_id, "deviceset": deviceset, "device": device, "description": description,
         "prefix": prefix, "user_value": user_value,
-        "package": {"name": name, "smds": smds, "pads": pads, "holes": holes, "slots": slots, "silk": silk,
-                    "silk_polys": silk_polys, "silk_circles": silk_circles, "jlc_native": jlc_native},
+        "package": package,
         "symbol": {"name": deviceset, "pins": pins},
         "attributes": attributes or {},
         "metadata": {"source": source or f"kicad:{fp[1]}", "maintainer": "", "verified": False,
                      "notes": f"converted from KiCad footprint {fp[1]}"},
     }
-    if mechanical_pads:
-        part["package"]["mechanical_pads"] = sorted(mechanical_pads)
-    validate_pad_names(part["package"])
     return part, renames
+
+
+def _symbol_pins(electrical_pads: set[str], renames: dict, pin_names: dict, directions: dict) -> list[dict]:
+    """Give each terminal its own pin, including repeated functions and no-connects."""
+    original_names = {renamed: original for original, renamed in renames.items()}
+    unknown = set(pin_names) - electrical_pads - set(renames)
+    if unknown:
+        raise ValueError(f"pin_names names unknown electrical pads: {sorted(unknown)}")
+    labels = {}
+    unnamed = set()
+    for pad in sorted(electrical_pads, key=lambda s: (len(s), s)):
+        original = original_names.get(pad, pad)
+        if original not in pin_names and pad not in pin_names:
+            unnamed.add(pad)
+        labels[pad] = pin_names.get(original, pin_names.get(pad, pad))
+
+    counts = Counter(label.upper() for label in labels.values())
+    pins = []
+    for i, (pad, label) in enumerate(labels.items()):
+        if not label.strip():
+            raise ValueError(f"Empty pin name for pad {pad}")
+        name = label
+        if counts[label.upper()] > 1:
+            if pad in unnamed:
+                raise ValueError(f"Default pin name {label!r} conflicts with an explicit pin name; give both pads explicit names")
+            name = f"{label}@{pad}"
+            if name.upper() in counts:
+                raise ValueError(f"Generated pin name {name!r} conflicts with an explicit pin name")
+        pins.append({"name": name, "pad": pad, "direction": directions.get(name, directions.get(label, "pas")),
+                     "side": "left" if i < (len(labels) + 1) // 2 else "right"})
+    unknown_directions = set(directions) - set(labels.values()) - {p["name"] for p in pins}
+    if unknown_directions:
+        raise ValueError(f"directions name unknown pins: {sorted(unknown_directions)}")
+
+    return pins
