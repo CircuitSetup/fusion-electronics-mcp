@@ -12,7 +12,8 @@ from ..edit_plan import geometry_hash
 from ..part_placement import plan as check_placement
 from ..placement_plan import pair_nets
 from ..route_all import Conn
-from ..router import route_minimums
+from ..route_groups import grouped, trace_profiles
+from ..router import route_minimums, routing_drill
 from ..routing_budget import RoutingBudget
 from .canonical import eagle_xml_bytes
 from .model import _number, _object, _routing
@@ -254,6 +255,7 @@ def repair_layout(source_schematic, source_board, schematic, edited_board, optio
                     require_current_evidence=options.get("require_current_evidence", False))
     _routing(settings, {n: {"route": True, "pins": [{"part": c[0]} for c in positions[n]]}
                         for n in signals}, board_nets=signals)
+    profiles = trace_profiles(root, policies)
     budget = RoutingBudget(**{"max_attempts_per_connection": 8, **budget_options})
     local_deadline = monotonic() + budget.max_seconds_per_job
     deadline = local_deadline if deadline is None else min(deadline, local_deadline)
@@ -295,7 +297,7 @@ def repair_layout(source_schematic, source_board, schematic, edited_board, optio
         if current and current["expected_a"] > 0:
             class_number = signals[net].get("class", "0")
             minimum = route_minimums(board, class_number, edited_design.rules)[1]
-            drill = max(0.3, minimum)
+            drill = routing_drill(conn.width, minimum)
             if plating is not None:
                 via_limit = ipc2221_via_current(drill, plating, current.get("delta_t_c", 10))
             if via_limit is None or current["expected_a"] * 1.2 > via_limit:
@@ -315,7 +317,8 @@ def repair_layout(source_schematic, source_board, schematic, edited_board, optio
                 return False
             return True
 
-        root, decision = route_edit_connection(root, conn, policy=policy, join_existing=not exact, accept=acceptable,
+        root, decision = route_edit_connection(root, conn, policy=policy, profiles=profiles,
+                                               join_existing=not exact, accept=acceptable,
                                                movable_nets=movable - {net}, budget=replace(
                                                    budget, max_seconds_per_job=remaining))
         if current and current["expected_a"] > 0:
@@ -323,7 +326,7 @@ def repair_layout(source_schematic, source_board, schematic, edited_board, optio
         report["routes"].append(decision)
         report["trace_widths_mm"][net] = widths[net]
 
-    for net in sorted(affected):
+    for net in grouped(sorted(affected), profiles, lambda name: name, lambda name: 0):
         policy = policies.get(net, {})
         for a, b in displaced.get(net, []):
             connect(net, [a], [b], exact=True)

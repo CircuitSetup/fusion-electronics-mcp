@@ -25,12 +25,14 @@ import numpy as np
 from dataclasses import dataclass, field
 
 from .junctions import overlapping_runs
+from .route_groups import TraceProfile, trace_profiles
 from .sch_plan import GROUND, SUPPLY
 from .routing_budget import MAX_SEARCH_STATES, BudgetStop, RoutingBudget, RoutingJob, SearchDiagnostics, SearchProgress
 from .stitch import Obstacle, _mm, board_obstacles, drill_keepouts, outline_vertices, segments_intersect
 from .net_classes import _mm as rule_mm
 
 DIRS = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
+DEFAULT_HUG = .18
 
 
 @dataclass
@@ -144,8 +146,9 @@ class Grid:
                  origin: tuple[float, float], layers=(1, 16), via_d: float = 0.6, window=None, cache=None,
                  soft_cost: float = 4.0, pour_cost: float = 30.0, plane_cost: float = 0.25,
                  soft_tags: set | None = None, rip_cost: float = 15.0, necks=(), neck_width: float | None = None,
-                 hug: float = 0.0, progress: SearchProgress | None = None, via_states: int = 1,
-                 via_radii=None, via_drill=None, wire_clearances=None, net_clearance=None):
+                 hug: float = DEFAULT_HUG, progress: SearchProgress | None = None, via_states: int = 1,
+                 via_radii=None, via_drill=None, wire_clearances=None, net_clearance=None, profiles=None,
+                 guide_layers=None):
         checkpoint = self.checkpoint = progress.checkpoint if progress else None
         obs, rules, outline = cache if cache else board_obstacles(root)
         obs = [replace(o, trace_holes=()) if o.trace_holes and o.trace_holes_for[0] != net else o for o in obs]
@@ -261,21 +264,57 @@ class Grid:
                     m = np.zeros(XX.shape, bool)
                     self._mark(m, o, self.half + self.trace_gap(o))
                     cost[l][m] += rip_cost
-        self._hug = {}
-        if hug > 0:
-            # run beside the traces already there (one clearance off), as a bundle: every cell
-            # costs `hug` more except that band, so the search stays admissible. Search only:
-            # the smoothing pass straightens without it (no lane-hopping jogs)
-            for l in layers:
-                band = np.zeros(XX.shape, bool)
-                for o in self.other + self.ripable:
-                    if o.kind == "seg" and not o.is_pad and _layer_ok(o, l):
-                        self._band(band, o, self.half + self.trace_gap(o), step * 1.01)
-                self._hug[l] = np.where(band, 0.0, hug)
+        self._trace_preferences(cost, profiles if profiles is not None else trace_profiles(root), hug,
+                                guide_layers or layers)
         self._plan_pours(root, XX, YY, cost, vb, plane_cost, pour_cost)
         self.blocked = blocked
         self.via_blocked = vb
         self._cost = cost
+
+    def _trace_preferences(self, cost, profiles, hug, guide_layers):
+        """Prefer the closest legal lane only for compatible members of a group.
+
+        Charge for proximity independently of the lane reward, so another
+        neighbour on the far side of the lane can outweigh it. Keep these costs
+        in smoothing too, or the final shortcut erases the chosen spacing.
+        """
+        own = profiles.get(self.net, TraceProfile())
+        bands = {}
+        avoid = {}
+        for o in self.other + self.ripable:
+            if o.kind != "seg" or o.is_pad or o.net not in profiles:
+                continue
+            other = profiles[o.net]
+            related = own.group and own.group == other.group
+            guard = own.sensitive or other.sensitive or own.power != other.power
+            if guard and related and own.group[0] == "pair":
+                continue  # Leave coupled spacing to the dedicated pair planner.
+            if not guard and (not related or own.power or hug <= 0):
+                continue
+            for layer in self.layers:
+                if not _layer_ok(o, layer):
+                    continue
+                gap = self.half + self.trace_gap(o)
+                if guard:
+                    if layer not in avoid:
+                        avoid[layer] = np.zeros(cost[layer].shape, bool)
+                    self._mark(avoid[layer], o, gap + max(.4, 2 * min(self.half, o.data[4])))
+                elif layer in guide_layers:
+                    if layer not in bands:
+                        bands[layer] = np.zeros(cost[layer].shape, bool)
+                    self._band(bands[layer], o, gap)
+        for layer, mask in avoid.items():
+            cost[layer][mask] += .4
+            if layer in bands:
+                bands[layer] &= ~mask
+        self.guides = {layer: mask.tobytes() for layer, mask in bands.items() if mask.any()}
+        if self.guides:
+            # Nonnegative costs keep the octile distance a lower bound.
+            for layer, values in cost.items():
+                if layer in bands:
+                    values[~bands[layer]] += hug
+                else:
+                    values += hug
 
     def _plan_pours(self, root, xx, yy, cost, via_blocked, plane_cost, pour_cost):
         """Use the full physical stack for reference coverage, even on a restricted route.
@@ -351,11 +390,14 @@ class Grid:
             return self.via_r
         return max((self.via_radii.get(layer, self.via_r) for layer in obstacle.layers), default=self.via_r)
 
-    def _band(self, grid, o: Obstacle, gap: float, width: float):
-        """Mark cells between gap and gap + width from a trace (the lane beside it)."""
+    def _band(self, grid, o: Obstacle, gap: float):
+        """Mark the nearest traversable lane beside a trace."""
         if self.checkpoint:
             self.checkpoint()
         x1, y1, x2, y2, h = o.data
+        # A diagonal step also needs both adjacent axial cells clear.
+        # Allow two diagonal rows (each step / sqrt(2) apart) for the guide.
+        width = self.step * (SQ2 if x1 != x2 and y1 != y2 else 1) + 1e-6
         m = gap + width + h
         i0, j0 = self.ij(min(x1, x2) - m, min(y1, y2) - m)
         i1, j1 = self.ij(max(x1, x2) + m, max(y1, y2) + m)
@@ -382,8 +424,7 @@ class Grid:
         """Flat read-only views for the search."""
         self.B = {l: self.blocked[l].ravel().tobytes() for l in self.layers}
         self.VB = self.via_blocked.ravel().tobytes()
-        self.C = {l: (self._cost[l] + self._hug[l] if l in self._hug else self._cost[l]).ravel().tolist()
-                  for l in self.layers}
+        self.C = {l: self._cost[l].ravel().tolist() for l in self.layers}
 
     def xy(self, i, j):
         return (round(self.x0 + i * self.step, 4), round(self.y0 + j * self.step, 4))
@@ -447,6 +488,31 @@ def route_minimums(board, class_number, rules):
                  for param, field in (("msWidth", "width"), ("msDrill", "drill")))
 
 
+def routing_drill(width, minimum=0.0):
+    """Half the trunk width, rounded up to a 0.05 mm drill, with a 0.30 mm floor.
+
+    This geometric default does not establish the current capacity of a barrel.
+    """
+    return max(.3, minimum, math.ceil(width * 10 - 1e-9) / 20)
+
+
+def _drill_for_land(rules, drill, minimum_land, inner):
+    """Find the first Auto drill that meets a copper minimum across the stack."""
+    from .annular import copper
+
+    if min(copper(rules, "Via", drill, 0, inner).values()) >= minimum_land:
+        return drill
+    # Restring is monotonic. At the upper bound the hole alone has the requested diameter.
+    lo, hi = math.ceil(drill * 20), math.ceil(minimum_land * 20)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if min(copper(rules, "Via", mid / 20, 0, inner).values()) >= minimum_land:
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo / 20
+
+
 def _obs_near(o: Obstacle, x0, y0, x1, y1) -> bool:
     a, b, c, d = o.bounds
     return not (c < x0 or a > x1 or d < y0 or b > y1)
@@ -485,12 +551,12 @@ def route(root: ET.Element, net: str, start: tuple[float, float], start_layers: 
           max_nodes: int = 2_000_000, join_existing: bool = False, margin_mm: float | None = None,
           soft_cost: float = 4.0, tap_exclude: set | None = None, pour_cost: float = 30.0,
           plane_cost: float = 0.25, cache=None, h_weight: float = 1.0, soft_tags: set | None = None,
-          rip_cost: float = 15.0, neck_width: float | None = None, neck_len: float = 1.5, hug: float = 0.0,
+          rip_cost: float = 15.0, neck_width: float | None = None, neck_len: float = 1.5, hug: float = DEFAULT_HUG,
           layers: tuple | None = None, via_spans: list | None = None, *,
           budget: RoutingBudget | None = None, max_vias_per_connection: int | None = None,
           clock=None, _progress: SearchProgress | None = None, _tap_exclude=None, min_width_mm=0.0,
           auto_via_diameter: bool = True, wire_clearances: dict | None = None,
-          net_clearance: dict | None = None) -> Route:
+          net_clearance: dict | None = None, profiles=None, min_drill_mm=0.0, min_diameter_mm=0.0) -> Route:
     """Route `net` from pad centre `start` (on any of start_layers) to pad centre `goal`, or
     (join_existing) to whichever is nearer: the goal pad or any trace the net already has, which
     it taps where it meets it (Fusion connects a trace ending part-way along another, verified
@@ -525,7 +591,8 @@ def route(root: ET.Element, net: str, start: tuple[float, float], start_layers: 
                         max_nodes, join_existing, margin_mm, soft_cost, tap_exclude, pour_cost, plane_cost,
                         cache, h_weight, soft_tags, rip_cost, neck_width, neck_len, hug, layers, via_spans, progress,
                         min_width_mm=min_width_mm, auto_via_diameter=auto_via_diameter,
-                        wire_clearances=wire_clearances, net_clearance=net_clearance)
+                        wire_clearances=wire_clearances, net_clearance=net_clearance, profiles=profiles,
+                        min_drill_mm=min_drill_mm, min_diameter_mm=min_diameter_mm)
         if progress is not None:
             progress.checkpoint()
             termination = ("routed" if result.legs and not result.problems else
@@ -546,10 +613,10 @@ def _route(root: ET.Element, net: str, start: tuple[float, float], start_layers:
           max_nodes: int = 2_000_000, join_existing: bool = False, margin_mm: float | None = None,
           soft_cost: float = 4.0, tap_exclude: set | None = None, pour_cost: float = 30.0,
           plane_cost: float = 0.25, cache=None, h_weight: float = 1.0, soft_tags: set | None = None,
-          rip_cost: float = 15.0, neck_width: float | None = None, neck_len: float = 1.5, hug: float = 0.0,
+          rip_cost: float = 15.0, neck_width: float | None = None, neck_len: float = 1.5, hug: float = DEFAULT_HUG,
           layers: tuple | None = None, via_spans: list | None = None, progress: SearchProgress | None = None,
           *, min_width_mm=0.0, auto_via_diameter=True, _fine_origin=None,
-          wire_clearances=None, net_clearance=None) -> Route:
+          wire_clearances=None, net_clearance=None, profiles=None, min_drill_mm=0.0, min_diameter_mm=0.0) -> Route:
     checkpoint = progress.checkpoint if progress else None
     if checkpoint:
         checkpoint()
@@ -604,12 +671,16 @@ def _route(root: ET.Element, net: str, start: tuple[float, float], start_layers:
     minimum_width = max(minimum_width, min_width_mm)
     requested_width = width
     width = max(width, minimum_width)
-    via_drill = max(.3, minimum_drill) if via_drill is None else via_drill
+    minimum_drill = max(minimum_drill, min_drill_mm)
+    inner = len(stack) > 2
+    if via_drill is None:
+        via_drill = routing_drill(width, minimum_drill)
+        if min_diameter_mm and via_d is None and auto_via_diameter:
+            via_drill = _drill_for_land(rules, via_drill, min_diameter_mm, inner)
     if not math.isfinite(via_drill) or via_drill <= 0 or (vias and via_drill < minimum_drill - 1e-6):
         raise ValueError(f'via drill must be positive and at least {minimum_drill:g} mm under the board rules')
-    inner = len(stack) > 2
     if via_d is not None or not auto_via_diameter:
-        minimum_diameter = max(annular.required_diameter(via_drill),
+        minimum_diameter = max(min_diameter_mm, annular.required_diameter(via_drill),
                                annular.copper(rules, 'Via', via_drill, 0, False)['outer'])
         via_d = max(.6, minimum_diameter) if via_d is None else via_d
         if not math.isfinite(via_d) or via_d <= 0 or (vias and via_d < minimum_diameter - 1e-6):
@@ -623,6 +694,8 @@ def _route(root: ET.Element, net: str, start: tuple[float, float], start_layers:
     via_limit = progress.via_limit if progress and vias and len(layers) > 1 else None
     via_states = (via_limit + 1) if via_limit is not None else 1
     diameters = annular.copper(rules, 'Via', via_drill, via_d or 0, inner)
+    if vias and min(diameters.values()) < min_diameter_mm - 1e-6:
+        raise ValueError(f"via diameter must reach {min_diameter_mm:g} mm on every copper layer")
     via_radii = {layer: diameters['inner' if layer in stack[1:-1] else 'outer'] / 2 for layer in stack}
     effective_diameter = max(diameters.values())
     # Use one lattice across nets. Pads, pre-routed endpoints and taps remain exact.
@@ -630,11 +703,13 @@ def _route(root: ET.Element, net: str, start: tuple[float, float], start_layers:
     if shared_grid:
         from .part_placement import placement_grid
         origin = _fine_origin or placement_grid(root)[1]
+    # Avoid a round trip through another layer just to follow a bus.
+    common = tuple(l for l in layers if l in start_layers and l in goal_layers)
     G = Grid(root, net, width, clearance, step, origin, layers=layers, via_d=effective_diameter, window=window, cache=obs_all,
              soft_cost=soft_cost, pour_cost=pour_cost, plane_cost=plane_cost, soft_tags=soft_tags, rip_cost=rip_cost,
              necks=necks, neck_width=nw, hug=hug, progress=progress, via_states=via_states,
              via_radii=via_radii, via_drill=via_drill if vias and len(layers) > 1 else None,
-             wire_clearances=wire_clearances, net_clearance=net_clearance)
+             wire_clearances=wire_clearances, net_clearance=net_clearance, profiles=profiles, guide_layers=common)
     si, sj = G.ij(*start)
     gi, gj = G.ij(*goal)
     r = Route(net, via_drill=via_drill, via_diameter=diameters['outer'] if via_d is None else via_d,
@@ -700,14 +775,12 @@ def _route(root: ET.Element, net: str, start: tuple[float, float], start_layers:
             pref_mult, turn_cost, via_cost, vias, max_nodes)
     # fast pass: one state per cell and layer (the direction lives in the parent); a tight spot it
     # cannot solve gets the exact search with the direction in the state
-    found = _search(*args, full=False, progress=progress, via_limit=via_limit)
+    found = _search(*args, full=False, progress=progress, via_limit=via_limit, guides=G.guides)
     if _fine_origin is not None and not found[0]:
         return r
     # A slot between grid lines can be completely invisible to the first search.
     # Probe only a narrow window on common layers, before spending the remaining
     # budget on a directional search or accepting a double layer change.
-    common = tuple(l for l in layers if l in start_layers and l in goal_layers)
-
     def refine():
         if not (shared_grid and _fine_origin is None and progress and common and not soft_tags):
             return None
@@ -728,6 +801,7 @@ def _route(root: ET.Element, net: str, start: tuple[float, float], start_layers:
                                None, rip_cost, neck_width, neck_len, hug, common, (), progress,
                                min_width_mm=min_width_mm, auto_via_diameter=auto_via_diameter,
                                wire_clearances=wire_clearances, net_clearance=net_clearance,
+                               profiles=profiles,
                                _fine_origin=_channel_origin(G, common, start, goal, origin, .05))
             except BudgetStop as exc:
                 if exc.termination != "node_limit":
@@ -1086,7 +1160,7 @@ def _smooth(G, l, pts):
 
 
 def _search(nx, ny, B, VB, C, H, L, lidx, start_layers, sidx, gidx, goal_set, tapmask, steps,
-            pref_mult, turn_cost, via_cost, vias, max_nodes, full, progress=None, via_limit=None):
+            pref_mult, turn_cost, via_cost, vias, max_nodes, full, progress=None, via_limit=None, guides=None):
     """A* over cells x layers (x 8 directions when full). Returns ([(cell, layer index)], the cell
     where it tapped an existing trace or None, expansions, hit the limit)."""
     S = 8 if full else 1
@@ -1151,6 +1225,7 @@ def _search(nx, ny, B, VB, C, H, L, lidx, start_layers, sidx, gidx, goal_set, ta
             if progress.closest_squared is None or distance < progress.closest_squared:
                 progress.closest_squared = distance
         Bl, Cl = B[l], C[l]
+        guide = guides.get(l) if guides else None
         pm = pref_mult[l]
         for dd in ((-1, 0, 1) if d >= 0 else (0, 1, 2, 3, 4, 5, 6, 7)):
             nd = (d + dd) & 7 if d >= 0 else dd
@@ -1163,7 +1238,13 @@ def _search(nx, ny, B, VB, C, H, L, lidx, start_layers, sidx, gidx, goal_set, ta
                 continue
             if di and dj and (Bl[idx + di * ny] or Bl[idx + dj]):
                 continue                           # no squeezing diagonally between two blocked cells
-            ng = g + base * pm + (turn_cost if (d >= 0 and dd) else 0.0) + Cl[nidx] * base
+            bend = turn_cost if d >= 0 and dd else 0.0
+            # The fast pass retains just one arrival direction at a cell.
+            # Let a turn onto a lane compete with a diagonal approach to the
+            # same cell before the savings from the parallel run accumulate.
+            if bend and guide and guide[idx] and guide[nidx]:
+                bend = 0.0
+            ng = g + base * pm + bend + Cl[nidx] * base
             ns = ((((nidx * nlay + li) << 3) | nd) if full else nidx * nlay + li) * V + via_count
             if ng < best[ns] - 1e-9:
                 best[ns] = ng

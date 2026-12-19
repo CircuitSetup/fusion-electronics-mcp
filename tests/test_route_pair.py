@@ -10,7 +10,8 @@ from fusion_offline import pairs as PR
 
 from test_move_parts import FakeFusion
 
-RULES = ('<param name="mdWireWire" value="0.12mm"/><param name="mdWirePad" value="0.1mm"/>'
+RULES = ('<param name="rlMinViaOuter" value="0.15mm"/>'
+         '<param name="mdWireWire" value="0.12mm"/><param name="mdWirePad" value="0.1mm"/>'
          '<param name="mdWireVia" value="0.1mm"/><param name="mdViaVia" value="0.15mm"/>')
 OUTLINE = ('<plain><wire x1="-5" y1="-5" x2="30" y2="-5" width="0" layer="20"/>'
            '<wire x1="30" y1="-5" x2="30" y2="20" width="0" layer="20"/>'

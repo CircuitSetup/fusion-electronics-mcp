@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 
 from . import router as RT
 from .junctions import canonicalize_signal
+from .route_groups import grouped, trace_profiles
 from .routing_budget import BudgetStop, RoutingBudget, RoutingJob, SearchDiagnostics, SearchProgress
 from .sch_plan import GROUND, SUPPLY
 
@@ -105,6 +106,9 @@ def route_all(root: ET.Element, conns: list[Conn], vias: bool = True, rounds: in
               rip_cost: float = 15.0, policies=None, priorities=None, *,
               budget: RoutingBudget | None = None, protected_nets=(), clock=None,
               canonicalize=True, **kw) -> Result:
+    kw["profiles"] = trace_profiles(root, policies)
+    policies = {net: {k: v for k, v in settings.items() if k not in ("route_group", "sensitive")}
+                for net, settings in (policies or {}).items()}
     if budget is not None:
         job = RoutingJob(budget) if clock is None else RoutingJob(budget, clock)
         result = _bounded_route_all(root, conns, vias, rip_cost, policies or {}, priorities or {},
@@ -121,7 +125,12 @@ def _legacy_route_all(root, conns, vias, rounds, rip_cost, policies, priorities,
     res = Result(root=work)
     by_id = {c.id: c for c in conns}
     tries = Counter()
-    queue = sorted(conns, key=lambda c: -(priorities or {}).get(c.net, 0))
+
+    def priority(c):
+        return -(priorities or {}).get(c.net, 0)
+
+    queue = grouped(sorted(conns, key=priority), kw["profiles"], lambda c: c.net, priority,
+                    lambda c: (c.start, c.goal))
     base_options = kw.copy()
     while queue:
         original = queue.pop(0)
@@ -188,7 +197,7 @@ def _bounded_route_all(root, conns, vias, rip_cost, policies, priorities, job, p
     poured = {s.get("name") for s in work.iterfind("./drawing/board/signals/signal")
               if any(p.get("pour") != "cutout" for p in s.iterfind("polygon"))}
 
-    def order(c):
+    def rank(c):
         settings = {**options, **policies.get(c.net, {})}
         layers = settings.get("allowed_layers", settings.get("layers"))
         can_switch = vias and settings.get("vias", True) and settings.get("via_spans") not in ([], ())
@@ -199,10 +208,10 @@ def _bounded_route_all(root, conns, vias, rip_cost, policies, priorities, job, p
         width = max(c.width, settings.get("min_width_mm", 0))
         # Give constrained signals first choice of corridors. A rail launched
         # from a through hole can span several crossings with one transition.
-        return (-priorities.get(c.net, 0), flexible, multi, bool(multi and rail),
-                -width, math.dist(c.start, c.goal), c.id)
+        return (-priorities.get(c.net, 0), flexible, multi, bool(multi and rail), -width)
 
-    queue = deque(sorted(conns, key=order))
+    ordered = sorted(conns, key=lambda c: (rank(c), math.dist(c.start, c.goal), c.id))
+    queue = deque(grouped(ordered, options["profiles"], lambda c: c.net, rank, lambda c: (c.start, c.goal)))
     while queue:
         c = queue.popleft()
         state = progress[c.id]

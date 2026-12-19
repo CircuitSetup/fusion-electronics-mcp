@@ -102,7 +102,8 @@ def _shove(root, signal_index, wire_index, offset, progress=None):
     return work, disturbance, signal.attrib["name"]
 
 
-def route_edit_connection(root, conn, *, movable_nets, policy, budget=None, join_existing=True, accept=None):
+def route_edit_connection(root, conn, *, movable_nets, policy, budget=None, join_existing=True, accept=None,
+                          profiles=None):
     """Choose a checked detour, local shove, or via route without mutating the input."""
     budget = budget or RoutingBudget(max_attempts_per_connection=8)
     if conn.net in policy.get("protected_nets", ()):
@@ -125,7 +126,7 @@ def route_edit_connection(root, conn, *, movable_nets, policy, budget=None, join
         route = RT.route(work, conn.net, target.start, target.start_layers, target.goal, target.goal_layers,
                          width=conn.width, vias=vias, join_existing=join_existing, _progress=progress,
                          _tap_exclude=(lambda check: _not_joined(work, target, check)) if join_existing else None,
-                         **options)
+                         profiles=profiles, **options)
         if route.problems or not route.legs:
             return
         bends = sum(max(0, len(points) - 2) for _, points in route.legs)

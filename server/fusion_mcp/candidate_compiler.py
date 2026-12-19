@@ -106,6 +106,9 @@ def workflow() -> dict:
             "Board grid placement, 50 mil schematic symbols and 5 mil routing with local refinement under the same design rules",
             "Use optimize_layout with passive_options to compare approved smaller library variants before explicit selection",
             "Layer planning favors signals beside ground pours and avoids cutting through foreign power pours",
+            "Related signals share routing lanes. Use routing.policies.<net>.route_group for custom groups "
+            "and sensitive=true for extra separation. Set mandatory spacing in the board's net classes",
+            "New vias use Auto diameter and a drill sized from trunk width and board rules. Check barrel capacity separately",
             "Bounded selected-net routing, immutable routing jobs, offline validation and SVG/HTML review",
             "repair_edited_fusion_pair places new parts and reconnects changed pads on an existing saved pair",
             "Horizontal, vertical and 45-degree routing with trace widths sized at 120% of documented load current",

@@ -191,7 +191,8 @@ class MultilayerTest(unittest.TestCase):
 
     def test_readback_verifies_native_inner_width_and_via_span(self):
         root = board()
-        r = R.Route('S', legs=[(15, [(7,5),(10,5)])], vias=[(10,5)], via_extent=(1,16))
+        r = R.Route('S', legs=[(15, [(7,5),(10,5)])], vias=[(10,5)], via_extent=(1,16),
+                    via_diameter_override=.6)
         sg = root.find('.//signal[@name="S"]')
         wire = ET.SubElement(sg, 'wire', x1='7', y1='5', x2='10', y2='5', width='.5', layer='15')
         via = ET.SubElement(sg, 'via', x='10', y='5', drill='.3', diameter='.6', extent='1-16')

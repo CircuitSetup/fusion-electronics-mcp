@@ -363,7 +363,7 @@ Repair also considers the source trunk width when a narrow pad escape is all tha
 For a fresh net with no stronger input the fallback is 0.25 mm. Set
 `require_current_evidence` to require documented loading on all affected nets.
 For a positive declared load, repair tries vias only when `via_plating_mm` is supplied
-and one barrel at the board's routing drill can carry the design current at the specified
+and one barrel at the selected drill can carry the design current at the specified
 temperature rise under the existing IPC-2221 estimate. A connection that needs parallel
 power vias requires an explicit via design.
 
@@ -372,9 +372,13 @@ lists affected nets, placements, selected widths and route decisions. A failed r
 publishes neither archive. Unsupported geometry, polygon refill and native DRC still
 require Fusion review.
 
-New vias written by the offline router use Auto for the outside diameter. The router uses the
-board's annular-ring rules to plan the actual copper size on every layer. An explicit diameter is
-preserved.
+New routed vias default to **Auto** diameter. The router uses the board's annular-ring rules
+to plan copper on every layer and omits the fixed diameter from the XML. The default drill
+is half the full trace width, rounded up in 0.05 mm steps, with a 0.30 mm floor and any
+larger board or class minimum. A 0.25 mm signal gets a 0.30 mm drill and a 0.80 mm trunk
+gets a 0.40 mm drill. A short pad escape does not shrink the trunk's drill. This is a
+geometric starting point. Check the fabricator's drill limits, plating and barrel capacity
+for the actual load. Existing vias and valid explicit sizes are preserved.
 
 ## Read the validation report
 
@@ -439,6 +443,29 @@ gives wider traces room first and closes short connections early. It checks both
 shortcut to keep turns gentle and avoids adding vias for small detours. It retains the widest
 existing trace on the permitted layers and only narrows a pad escape where clearance requires
 it and the width rules allow it. A positive documented current keeps the full calculated width.
+
+Within the same routing priority and constraints, the router plans related signals together.
+It recognizes numbered buses such as `DATA0` and `DATA1`, common interface names such as
+`SPI2_MOSI` and `SPI2_MISO`, and ordinary signals linking the same two components.
+For parallel buses it starts in the middle so the outer traces have shorter approaches.
+For compatible signals it favors the nearest parallel lane on the same layer that clears
+both traces. It also considers copper on the other side of that lane. Power, clock,
+high-speed and sensitive analog names or classes discourage close parallel runs.
+
+Use `routing.policies` to group signals with custom names or to flag sensitive nets.
+The same fields work in layout repair policies, including for existing neighboring copper.
+
+```json
+{
+  "READY": {"route_group": "handshake"},
+  "ACK": {"route_group": "handshake"},
+  "MEAS_IN": {"sensitive": true}
+}
+```
+
+Grouping and extra separation are preferences. A narrow channel can still use the full
+legal width. Use net-class clearances for mandatory spacing. Check coupling, impedance
+and return paths separately, especially on fast interfaces.
 
 Declare power and ground polygons in `board.pours` before planning the route. The search uses the
 physical stack order, favors signal paths beside solid ground coverage, and accounts for cutouts.

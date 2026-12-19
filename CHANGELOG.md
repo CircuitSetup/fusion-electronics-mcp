@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Route related signals together and favor close parallel lanes where nearby copper allows.
+- Prefer extra separation around power and sensitive traces. Set `route_group` and `sensitive` in offline policies for custom nets.
+- Default routed vias to Auto diameter and select the drill from the trunk width and board rules.
+
 ## 0.6.0 (2026-12-15)
 
 - Size single traces and differential pairs against a reviewed manufacturer stackup with `match_impedance`.

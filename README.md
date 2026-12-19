@@ -121,7 +121,9 @@ Pass the final manifest path and hash to `import_eagle_candidate` through MCP. I
 
 The compiler places eligible two-pad passives in pin order near their ICs. It tries the board grid first, checks nearby escape paths and can stagger a crowded row. Set `optimize_placement` to `false` on a placement to opt out. Schematic symbols and wires use a 50 mil grid by default. You can [compare approved smaller passives](docs/offline-compiler.md#compare-smaller-passives) before selecting a revision.
 
-Declare power and ground pours before routing so the router can favor signal paths beside ground and avoid cutting up planes. Use per-net `allowed_layers` to reserve layers and `current` to size traces from the documented load. Tight channels can use a finer routing grid under the same design rules. See [placement and routing guidance](docs/offline-compiler.md#routing-limits-and-saved-jobs).
+Declare power and ground pours before routing so the router can favor signal paths beside ground and avoid cutting up planes. Use per-net `allowed_layers` to reserve layers and `current` to size traces from the documented load. Tight channels can use a finer routing grid under the same design rules.
+
+The router groups related signals and prefers close parallel runs where nearby copper allows. Use `route_group` for custom groups and `sensitive` to request extra separation. New vias use Auto diameter and a drill sized from trace width and board rules. See [placement and routing guidance](docs/offline-compiler.md#routing-limits-and-saved-jobs).
 
 | Step | MCP tools |
 | --- | --- |

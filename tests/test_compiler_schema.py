@@ -50,6 +50,12 @@ class CompilerSchemaTest(unittest.TestCase):
     def test_minimal_design_passes(self):
         self.parse(self.data)
 
+    def test_routing_policy_accepts_named_groups_and_sensitive_signals(self):
+        self.data["routing"]["policies"]["LED_A"] = {"route_group": "indicators", "sensitive": True}
+        self.parse(self.data)
+        self.reject_change(("routing", "policies", "LED_A", "route_group"), "", "route_group")
+        self.reject_change(("routing", "policies", "LED_A", "sensitive"), 1, "sensitive")
+
     def test_placement_optimization_is_explicit_and_boolean(self):
         self.data["parts"][1]["board"]["optimize_placement"] = True
         self.parse(self.data)

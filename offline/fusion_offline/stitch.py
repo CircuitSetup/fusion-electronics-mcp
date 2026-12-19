@@ -619,19 +619,21 @@ def part_bodies(root: ET.Element, margin: float = 0.15) -> list[tuple[str, tuple
     return out
 
 
-def _via_plan_rules(root, net, rules, drill, diameter):
+def _via_plan_rules(root, net, rules, drill, diameter, trace_width=None):
     from .annular import copper, required_diameter
-    from .router import copper_layers, route_minimums
+    from .router import copper_layers, route_minimums, routing_drill
 
     board = root.find("./drawing/board")
     signal = next((row for row in board.findall("./signals/signal") if row.get("name") == net), None)
     width, minimum = route_minimums(board, signal.get("class", "0") if signal is not None else "0", rules)
-    drill = max(0.3, minimum) if drill is None else drill
+    if drill is None:
+        drill = routing_drill(max(trace_width, width) if trace_width is not None else 0, minimum)
     if not math.isfinite(drill) or drill <= 0 or drill < minimum - 1e-6:
         raise ValueError(f"via drill must be positive and at least {minimum:g} mm under the board rules")
-    rings = copper(rules, "Via", drill, diameter or 0.6, inner=len(copper_layers(root)) > 2)
-    diameter = max(required_diameter(drill), diameter or 0.6, rings["outer"])
-    return drill, diameter, max(diameter, *rings.values()) / 2, width
+    if diameter is not None:
+        diameter = max(required_diameter(drill), diameter)
+    rings = copper(rules, "Via", drill, diameter or 0, inner=len(copper_layers(root)) > 2)
+    return drill, rings["outer"], max(rings.values()) / 2, width
 
 
 def plan_fanout(root: ET.Element, ref: str, pad: str, net: str, trace_width: float = 0.25,
@@ -651,9 +653,7 @@ def plan_fanout(root: ET.Element, ref: str, pad: str, net: str, trace_width: flo
     trace_layer = pad_layers[0] if trace_layer is None else trace_layer
     if trace_layer not in pad_layers:
         raise ValueError('Fanout trace layer does not reach the source pad')
-    # 0.3 mm is the smallest drill at JLC's standard price; smaller costs extra, so the design's
-    # minimum (often 0.2) is NOT used unless asked for
-    drill, diameter, r, minimum_width = _via_plan_rules(root, net, rules, drill, diameter)
+    drill, diameter, r, minimum_width = _via_plan_rules(root, net, rules, drill, diameter, trace_width)
     trace_width = max(trace_width, minimum_width)
     drill_exclusions = drill_keepouts(root, rules, drill)
     bodies = [b for _, b in part_bodies(root)]

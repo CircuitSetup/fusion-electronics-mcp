@@ -101,6 +101,14 @@ class RoutingJobsTest(unittest.TestCase):
         current = self.plan(base, [])
         self.assertNotEqual(current.path, old.path)
 
+    def test_pre_grouping_job_remains_promotable_but_is_not_reused(self):
+        base = self.compile()
+        with patch.object(self.service, "ROUTER_CONTRACT_VERSION", 11):
+            old = self.plan(base, ["VCC"])
+        current = self.plan(base, ["VCC"])
+        self.assertNotEqual(old.path, current.path)
+        self.assertEqual(self.promote(base, old).read_artifact("board"), old.read_artifact("candidate_board"))
+
     def test_historical_router_jobs_are_readable_and_promotable(self):
         spec = minimal_design()
         extra = deepcopy(spec["parts"][1])
