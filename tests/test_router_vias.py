@@ -8,6 +8,60 @@ import test_offline
 
 
 class RouterViaTest(unittest.TestCase):
+    def test_datasheet_minima_do_not_force_fixed_diameter_or_a_smaller_drill(self):
+        from fusion_mcp.design_requirements import route_options
+        from test_design_requirements import req
+        policy = req("routing", net="S", min_width_mm=1, min_drill_mm=.4, min_diameter_mm=.8)
+        width, options = route_options(({"requirements": [policy]},), "S", .2)
+        _, route = self.route(width=width, **options)
+        self.assertEqual(route.via_drill, .5)
+        self.assertIsNone(route.via_diameter_override)
+        self.assertGreaterEqual(route.via_diameter, .8)
+
+    def test_minimum_land_increases_auto_drill_on_tighter_inner_layer(self):
+        root = ET.fromstring(test_offline.RouterTest.BOARD)
+        for name, value in (("layerSetup", "(1*2*15*16)"), ("rlMinViaOuter", ".2mm"),
+                            ("rlMaxViaInner", ".1mm")):
+            ET.SubElement(root.find(".//designrules"), "param", name=name, value=value)
+        route = R.route(root, "S", (5.03, 10.07), (1,), (35.11, 10.02), (16,),
+                        step=.254, min_diameter_mm=.7)
+        self.assertFalse(route.problems)
+        self.assertEqual(len(route.vias), 1)
+        self.assertEqual(route.via_drill, .5)
+        self.assertIsNone(route.via_diameter_override)
+        self.assertEqual(route.via_diameter, .9)
+
+    def test_fanout_drill_uses_class_width_and_auto_land(self):
+        from fusion_offline.stitch import plan_fanout
+        root = ET.fromstring(test_offline.RouterTest.BOARD)
+        classes = ET.SubElement(root.find(".//board"), "classes")
+        ET.SubElement(classes, "class", number="0", name="power", width="1")
+        plan = plan_fanout(root, "A", "1", "S")
+        self.assertEqual(plan["drill"], .5)
+        self.assertEqual(plan["diameter"], .75)
+
+    def test_effective_width_sizes_auto_drill_but_explicit_drill_wins(self):
+        for kwargs, expected in [({"width": .8}, .4), ({"min_width_mm": .91}, .5),
+                                 ({"width": .9, "via_drill": .35}, .35)]:
+            with self.subTest(kwargs=kwargs):
+                root, route = self.route(**kwargs)
+                self.assertEqual(route.via_drill, expected)
+                RA._commit(root, RA.Conn("test", "S", (), (), (), ()), route)
+                self.assertEqual([float(v.get("drill")) for v in root.findall(".//via")], [expected] * 2)
+                self.assertFalse(root.findall(".//via[@diameter]"))
+
+    def test_native_auto_command_and_readback_use_restring(self):
+        from fusion_mcp.session import Snapshot
+        root, route = self.route()
+        with patch.object(S, "_native_layer", side_effect=lambda l: 16 if l == "bottom" else 1), \
+                patch.object(S, "_only_layers", return_value=("DISPLAY NONE 18;", "DISPLAY ALL;")):
+            commands = " ".join(S._route_vias("S", route))
+        self.assertIn("VIA 'S' auto round", commands)
+        RA._commit(root, RA.Conn("test", "S", (), (), (), ()), route)
+        self.assertFalse(S._verify_route(Snapshot(board_xml=ET.tostring(root)), "S", route, .25))
+        root.find(".//via").set("diameter", str(route.via_diameter))
+        self.assertTrue(S._verify_route(Snapshot(board_xml=ET.tostring(root)), "S", route, .25))
+
     def route(self, net_class_drill=None, min_outer="8mil", **kwargs):
         root = ET.fromstring(test_offline.RouterTest.BOARD.replace('y1="2" x2="20" y2="18"', 'y1="-1" x2="20" y2="21"'))
         rules = root.find('.//designrules')

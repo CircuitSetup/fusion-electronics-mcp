@@ -278,6 +278,8 @@
                 "uniqueItems": true
               },
               "max_vias_per_connection": {"type":"integer","minimum":1,"maximum":8},
+              "route_group": {"$ref":"#/$defs/identifier"},
+              "sensitive": {"type":"boolean"},
               "min_width_mm": {"type":"number","exclusiveMinimum":0},
               "current": {
                 "type": "object",

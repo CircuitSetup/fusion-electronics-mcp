@@ -169,7 +169,8 @@ def route_options(loaded, net, width, **options):
     if 'layers' in policy: options['layers'] = tuple(policy['layers'])
     if 'via_spans' in policy: options['via_spans'] = policy['via_spans']
     options['vias'] = options.get('vias', True) and policy.get('allow_vias', True)
-    for key, name in [('clearance_mm', 'clearance'), ('min_drill_mm', 'via_drill'), ('min_diameter_mm', 'via_d')]:
+    for key, name in [('clearance_mm', 'clearance'), ('min_drill_mm', 'min_drill_mm'),
+                      ('min_diameter_mm', 'min_diameter_mm')]:
         if policy.get(key): options[name] = max(options.get(name) or 0, policy[key])
     # A minimum width includes pad escapes; never silently neck below that bound.
     if policy.get('min_width_mm'): options.update(neck_width=width, neck_len=0)

@@ -2696,7 +2696,7 @@ def _class_clearances(root) -> dict[str, float]:
 def route_pair(p_net: str, n_net: str, centreline_mm: list[list[float]], width_mm: float, gap_mm: float,
                layer: str = "top", p_tail_mm: list | None = None, n_tail_mm: list | None = None,
                p_head_mm: list | None = None, n_head_mm: list | None = None,
-               max_skew_mm: float = 0.1, tune: bool = True, via_drill_mm: float = 0.3,
+               max_skew_mm: float = 0.1, tune: bool = True, via_drill_mm: float | None = None,
                via_diameter_mm: float | None = None, chamfer_mm: float = 0.5, dry_run: bool = False,
                layer_changes: list[dict] | None = None, margin_mm: float = 0.01,
                tune_style: str = "rounded", tune_radius_mm: float = 0.25, tune_flat_mm: float = 0.1,
@@ -2721,7 +2721,8 @@ def route_pair(p_net: str, n_net: str, centreline_mm: list[list[float]], width_m
     margin, or the pair pitch if wider), each trace fanning out to its via at 45 degrees and back,
     so the pair stays coupled at the same width and gap on the new layer. Needs a little straight
     centreline either side of the point.
-    Via diameter defaults to the size required by the board rules and annular-ring policy.
+    Via diameter defaults to Auto. The drill follows the trunk width and both net classes.
+    The effective copper must satisfy the annular-ring policy on every layer.
     Every 90-degree corner (typically where a trace leaves a pin) becomes two 45-degree bends,
     chamfer_mm along each leg (0 keeps hard corners).
     The shorter trace gets bumps on a straight run on any layer (tails after vias included)
@@ -2824,7 +2825,7 @@ def route_pair(p_net: str, n_net: str, centreline_mm: list[list[float]], width_m
             cmds.append(C.add_trace(net, wmap[t["layer"]], t.get("width", width_mm), pts))
             checks.append((net, t["layer"], pts))
         for vx, vy in plan[side]["vias"]:
-            cmds.append(C.add_via(net, vx, vy, via_drill_mm, plan["via_diameter_mm"]))
+            cmds.append(C.add_via(net, vx, vy, plan["via_drill_mm"], via_diameter_mm))
     vias = [(plan[s]["net"], v) for s in ("p", "n") for v in plan[s]["vias"]]
 
     def verify(before, after):
@@ -2840,7 +2841,7 @@ def route_pair(p_net: str, n_net: str, centreline_mm: list[list[float]], width_m
                 bad.append(f"{net} still has unrouted connections (a trace end missed its pad origin?)")
         for net, (vx, vy) in vias:
             s = b.signals.get(net)
-            if not (s and any(math.isclose(v.x, vx, abs_tol=1e-3) and math.isclose(v.y, vy, abs_tol=1e-3) for v in s.vias)):
+            if not (s and any(_matches_via(v, vx, vy, plan["via_drill_mm"], via_diameter_mm) for v in s.vias)):
                 bad.append(f"{net} via missing at ({vx}, {vy})")
         return (not bad), ("; ".join(bad) if bad else
                            f"{p_net}/{n_net} routed: {plan['p']['length_mm']} / {plan['n']['length_mm']} mm, "
@@ -2861,8 +2862,9 @@ def route_trace(from_pad: str, to_pad: str, width_mm: float | None = None, layer
     (allow_vias=false forbids them). dry_run=true (default) returns the plan and a picture without
     writing; run again with dry_run=false to draw it (checked against the board afterwards).
     width_mm: when left out, the width the net's saved current needs (set_net_current; IPC-2221 on
-    all configured layers), else 0.25 mm. Via drill/diameter default to the board's minimums
-    and annular-ring policy; undersized overrides are refused. Vias follow its tenting limit.
+    all configured layers), else 0.25 mm. Vias default to Auto diameter. Drill defaults to
+    half the trunk width rounded up to 0.05 mm, at least 0.30 mm and the rule minima.
+    Undersized overrides are refused. Vias follow the board's tenting limit.
     keepout_exception optionally pins a source package/element, declared header references,
     exact pad-pair corridors and a protected central rectangle. It relaxes only that connection's
     selected trace restrictions inside its corridor; all vias and the central exclusion remain
@@ -2888,7 +2890,7 @@ def route_trace(from_pad: str, to_pad: str, width_mm: float | None = None, layer
     if keepout_exception is not None:
         from fusion_offline.keepouts import header_connection_obstacles
         options['cache'], exception_scope = header_connection_obstacles(root, keepout_exception, from_pad, to_pad)
-    r = RT.route(root, an, (ax, ay), al, (bx, by), bl, width=width_mm, auto_via_diameter=False, **options)
+    r = RT.route(root, an, (ax, ay), al, (bx, by), bl, width=width_mm, **options)
     plan = {"p": {"net": an, "traces": [{"layer": l, "points": [list(q) for q in pts]} for l, pts in r.legs],
                   "vias": [list(v) for v in r.vias]}, "n": {"net": "", "traces": [], "vias": []}}
     from fusion_offline import route_all as RA
@@ -2934,7 +2936,7 @@ def _through_via_command_extent():
 
 def _route_vias(net, route):
     extent = _through_via_command_extent() if route.vias else None
-    cmds = [C.add_via(net, x, y, route.via_drill, route.via_diameter,
+    cmds = [C.add_via(net, x, y, route.via_drill, route.via_diameter_override,
                       extent=extent) for x, y in route.vias]
     if route.vias and route.via_tented:
         pre, post = _only_layers([18])
@@ -2948,9 +2950,17 @@ def _route_vias(net, route):
     return cmds
 
 
+def _matches_via(via, x, y, drill, diameter):
+    """Fusion exports Auto as zero. A fixed land of the same size is a different setting."""
+    return (math.hypot(via.x - x, via.y - y) <= .001 and abs(via.drill - drill) <= .001
+            and (via.diameter == 0 if diameter is None else abs(via.diameter - diameter) <= .001))
+
+
 def _verify_route(after, net, route, width):
     """Verify all intended copper and via dimensions/spans in actual export coordinates."""
-    signal = after.board().signals.get(net)
+    from fusion_offline.annular import copper
+    board = after.board()
+    signal = board.signals.get(net)
     if signal is None: return [f'{net} missing']
     bad = []
     for layer, points, expected_width in route.pieces(width):
@@ -2959,8 +2969,9 @@ def _verify_route(after, net, route, width):
             bad.append(f'{net} width/path mismatch on layer {layer}')
     extent = '-'.join(map(str, route.via_extent))
     for x, y in route.vias:
-        if not any(math.hypot(v.x-x, v.y-y) <= .001 and v.drill >= route.via_drill-.001
-                   and v.diameter >= route.via_diameter-.001 and v.extent == extent for v in signal.vias):
+        if not any(v.extent == extent and _matches_via(v, x, y, route.via_drill, route.via_diameter_override)
+                   and abs(copper(board.rules, "Via", v.drill, v.diameter, False)["outer"] - route.via_diameter) <= .001
+                   for v in signal.vias):
             bad.append(f'{net} via dimension/span missing at {x:g},{y:g}')
     return bad
 
@@ -3022,7 +3033,7 @@ def route_net(net: str, width_mm: float | None = None, layer: str = "any", allow
             exclude |= RA._not_joined(root, RA.Conn('next', net, (sx,sy), sl, (gx,gy), gl))
             width_mm, options = DR.route_options(constraints, net, width_mm, clearance=clearance_mm,
                 prefer_layer=pref, vias=allow_vias, join_existing=True, tap_exclude=exclude)
-            r = RT.route(root, net, (sx, sy), sl, (gx, gy), gl, width=width_mm, auto_via_diameter=False, **options)
+            r = RT.route(root, net, (sx, sy), sl, (gx, gy), gl, width=width_mm, **options)
             if r.legs and not r.problems:
                 plan = (s_end[0], g_end[0] if g_end else f"({gx:.2f}, {gy:.2f})", r)
                 break
@@ -3076,7 +3087,7 @@ def route_net(net: str, width_mm: float | None = None, layer: str = "any", allow
 def route_close(max_len_mm: float = 8.0, width_mm: float = 0.25, widths: dict[str, float] | None = None,
                 allow_vias: bool = False, dry_run: bool = False) -> dict:
     """Route every short connection at once: each airwire up to max_len_mm (local hops: passives
-    to their pins, LED + resistor, bootstrap caps), shortest first, with route_trace's router and
+    to their pins, LED + resistor, bootstrap caps), grouping related nets, with route_trace's router and
     no vias by default. widths: {net regex: mm} for power nets (e.g. {"^3V3|^12V|^SW$": 0.5}).
     Planned one after another on a working copy (each sees the ones before), written as one undo
     step and checked. Connections it cannot make cleanly are listed and left for later."""
@@ -3105,7 +3116,14 @@ def route_close(max_len_mm: float = 8.0, width_mm: float = 0.25, widths: dict[st
                 b = (float(w.get("x2")), float(w.get("y2")))
                 if math.dist(a, b) <= max_len_mm:
                     air.append((math.dist(a, b), name, a, b))
-    air.sort(key=lambda a: (-RQ.routing_policy(constraints[0] if constraints else None, a[1]).get('priority', 0), a[0]))
+    from fusion_offline.route_groups import grouped, trace_profiles
+    profiles = trace_profiles(root)
+
+    def priority(a):
+        return -RQ.routing_policy(constraints[0] if constraints else None, a[1]).get('priority', 0)
+
+    air.sort(key=lambda a: (priority(a), a[0]))
+    air = grouped(air, profiles, lambda a: a[1], priority, lambda a: a[2:])
     width_of = lambda n: next((w for pat, w in (widths or {}).items() if re.search(pat, n)), width_mm)
     done, skipped = [], []
     wired = set()                             # (net, x, y) of pads a trace (planned or existing) ends on
@@ -3134,7 +3152,7 @@ def route_close(max_len_mm: float = 8.0, width_mm: float = 0.25, widths: dict[st
         exclude = RA._not_joined(root, RA.Conn('close', net, s_pt, s_pad[1], g_pt, goal_layers))
         w, options = DR.route_options(constraints, net, w, vias=allow_vias, join_existing=True, tap_exclude=exclude)
         r = RT.route(root, net, s_pt, s_pad[1], g_pt, g_pad[1] if g_pad else RT.fragment(root, net, g_pt)[1],
-                     width=w, auto_via_diameter=False, **options)
+                     width=w, profiles=profiles, **options)
         if r.problems or not r.legs:
             skipped.append({"net": net, "from": s_pad[0], "to": g_pad[0] if g_pad else str(g_pt), "why": r.problems[:1]})
             continue
@@ -3145,7 +3163,10 @@ def route_close(max_len_mm: float = 8.0, width_mm: float = 0.25, widths: dict[st
                 ET.SubElement(sigs[net], "wire", {"x1": str(p[0]), "y1": str(p[1]), "x2": str(q[0]), "y2": str(q[1]),
                                                   "width": str(lw), "layer": str(l)})
         for vx, vy in r.vias:
-            ET.SubElement(sigs[net], "via", {"x": str(vx), "y": str(vy), "extent": "-".join(map(str, r.via_extent)), "drill": str(r.via_drill), "diameter": str(r.via_diameter)})
+            via = ET.SubElement(sigs[net], "via", x=str(vx), y=str(vy), extent="-".join(map(str, r.via_extent)),
+                                drill=str(r.via_drill))
+            if r.via_diameter_override is not None:
+                via.set("diameter", str(r.via_diameter_override))
         done.append((net, s_pad[0], g_pad[0] if g_pad else str(g_pt), w, r))
     out = {"routed": [{"net": n, "from": a, "to": b, "width_mm": w, "length_mm": round(r.length_mm, 2), "vias": len(r.vias)}
                       for n, a, b, w, r in done], "skipped": skipped}
@@ -3177,7 +3198,7 @@ def route_close(max_len_mm: float = 8.0, width_mm: float = 0.25, widths: dict[st
 def route_remaining(width_mm: float = 0.25, widths: dict[str, float] | None = None, nets: list[str] | None = None,
                     allow_vias: bool = True, include_pour_nets: bool = False, dry_run: bool = True) -> dict:
     """The free-router step (after pours, GND vias, close hops, fan-outs and bus lanes): route every
-    connection still unrouted, shortest first, with rip-up and reroute when one is blocked (only
+    connection still unrouted, grouping related signals by priority, with rip-up and reroute when blocked (only
     traces laid in this run are ever ripped; existing routing stays). Routes are 45-degree, keep
     clear of connector pin fields, and cost extra to run through other nets' power pours (a via is
     usually cheaper). widths: {net regex: mm} for power nets. Nets with pours are left to their
@@ -3215,7 +3236,7 @@ def route_remaining(width_mm: float = 0.25, widths: dict[str, float] | None = No
     for c in conns:
         c.width = DR.route_options(constraints, c.net, c.width)[0]
     # The native writer and read-back below use these unmodified route legs.
-    res = RA.route_all(root, conns, vias=allow_vias, canonicalize=False, auto_via_diameter=False,
+    res = RA.route_all(root, conns, vias=allow_vias, canonicalize=False,
                        policies={c.net: DR.route_options(constraints, c.net, c.width)[1] for c in conns},
                        priorities={c.net: RQ.routing_policy(constraints[0] if constraints else None, c.net).get('priority', 0) for c in conns})
     by_id = {c.id: c for c in conns}
@@ -4073,11 +4094,13 @@ def stitch_vias(net: str = "GND", pitch_mm: float = 2.0, drill_mm: float | None 
                 "positions": vias[:50]}
     dia = plan["diameter_mm"]
     cmd = f"GRID MM; CHANGE DRILL {C.n(plan['drill_mm'])}; " + " ".join(
-        f"VIA {C.q(net)} {C.n(dia)} round {C.pt(x, y)};" for x, y in vias)
+        f"VIA {C.q(net)} auto round {C.pt(x, y)};" for x, y in vias)
     want = {(round(x, 3), round(y, 3)) for x, y in vias}
 
     def verify(before, after):
-        got = {(round(v.x, 3), round(v.y, 3)) for v in after.board().signals.get(net).vias} if             after.board().signals.get(net) else set()
+        signal = after.board().signals.get(net)
+        got = {(round(v.x, 3), round(v.y, 3)) for v in signal.vias
+               if v.diameter == 0 and abs(v.drill - plan["drill_mm"]) <= .001} if signal else set()
         missing = want - got
         return (not missing), (f"{len(want)} stitching vias on {net}" if not missing
                                else f"{len(missing)} of {len(want)} vias missing, e.g. {sorted(missing)[:3]}")
@@ -4109,11 +4132,11 @@ def fanout_pad(ref: str, pad: str, layer: str = "top", trace_width_mm: float = 0
     trace_width = plan["trace_width"]
     cmd = (f"GRID MM; LAYER {C.layer_token(wl)}; CHANGE WIDTH {C.n(trace_width)}; WIRE {C.q(net)} {C.n(trace_width)} "
            f"{C.pt(x0, y0)} {C.pt(x1, y1)}; CHANGE DRILL {C.n(plan['drill'])}; "
-           f"VIA {C.q(net)} {C.n(plan['diameter'])} round {C.pt(x1, y1)};")
+           f"VIA {C.q(net)} auto round {C.pt(x1, y1)};")
 
     def verify(before, after):
         s = after.board().signals.get(net)
-        hit = s and any(math.isclose(v.x, x1, abs_tol=1e-3) and math.isclose(v.y, y1, abs_tol=1e-3) for v in s.vias)
+        hit = s and any(_matches_via(v, x1, y1, plan["drill"], None) for v in s.vias)
         return bool(hit), f"{ref}.{pad} ({net}) fanned out {plan['distance']} mm to a via at ({x1}, {y1})"
 
     after, detail = session.verified_write("board", cmd, verify, schematic=False, **snap.write_options())
@@ -4153,8 +4176,8 @@ def ground_vias(net: str = "GND", max_dist_mm: float = 1.5, trace_width_mm: floa
                 missed.append(name)
                 continue
             plans.append((name, layers[0], plan))
-            v = ET.SubElement(sig, "via", {"x": str(plan["via"][0]), "y": str(plan["via"][1]),
-                                           "extent": "1-16", "drill": str(plan["drill"]), "diameter": str(plan["diameter"])})
+            ET.SubElement(sig, "via", {"x": str(plan["via"][0]), "y": str(plan["via"][1]),
+                                      "extent": "1-16", "drill": str(plan["drill"])})
             ET.SubElement(sig, "wire", {"x1": str(plan["from"][0]), "y1": str(plan["from"][1]), "x2": str(plan["via"][0]),
                                         "y2": str(plan["via"][1]), "width": str(plan["trace_width"]), "layer": str(layers[0])})
     out = {"planned": len(plans), "no_spot": missed,
@@ -4165,12 +4188,13 @@ def ground_vias(net: str = "GND", max_dist_mm: float = 1.5, trace_width_mm: floa
     cmds = ["GRID MM;"]
     for n, l, p in plans:
         cmds.append(C.add_trace(net, wmap[l], p["trace_width"], [p["from"], p["via"]]).replace("GRID MM; ", ""))
-        cmds.append(C.add_via(net, p["via"][0], p["via"][1], p["drill"], p["diameter"]).replace("GRID MM; ", ""))
+        cmds.append(C.add_via(net, p["via"][0], p["via"][1], p["drill"]).replace("GRID MM; ", ""))
     n0 = len(snap.board().signals[net].vias)
 
     def verify(before, after):
-        got = len(after.board().signals[net].vias) - n0
-        return got == len(plans), f"{got}/{len(plans)} {net} vias placed by their pads"
+        vias = after.board().signals[net].vias
+        got = sum(any(_matches_via(v, *p["via"], p["drill"], None) for v in vias) for _, _, p in plans)
+        return got == len(plans) == len(vias) - n0, f"{got}/{len(plans)} {net} vias placed by their pads"
     after, detail = session.verified_write("board", " ".join(cmds), verify, schematic=False, timeout=600, **snap.write_options())
     return {"written": True, "detail": detail, **out, "routing": _routing_state(after)}
 

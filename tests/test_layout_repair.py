@@ -118,6 +118,21 @@ class LayoutRepairTest(unittest.TestCase):
         self.assertEqual(read_fusion_xml(files["board"].read_bytes(), "board"), self.original)
         self.assertEqual(json.loads(files["layout_repair"].read_bytes())["routes"], [])
 
+    def test_capacity_uses_the_actual_wide_route_drill(self):
+        from fusion_offline.current import ipc2221_via_current
+        ET.SubElement(self.edit.find(".//board/plain"), "rectangle",
+                      x1="18", y1="0", x2="20", y2="30", layer="41")
+        current = {"expected_a": .1, "basis": "LED load",
+                   "sources": [{"part": "D1", "datasheet": "fixture", "section": "current"}]}
+        files = self.repair({"extra_nets": ["LED_A"], "via_plating_mm": .025,
+                             "policies": {"LED_A": {"current": current, "min_width_mm": .8}}})
+        route, = json.loads(files["layout_repair"].read_bytes())["routes"]
+        board = ET.fromstring(read_fusion_xml(files["board"].read_bytes(), "board"))
+        vias = board.findall(".//signal[@name='LED_A']/via")
+        self.assertEqual([float(v.get("drill")) for v in vias], [.4, .4])
+        self.assertTrue(all(v.get("diameter") is None for v in vias))
+        self.assertAlmostEqual(route["single_via_capacity_a"], ipc2221_via_current(.4, .025))
+
     def test_registered_mcp_repairs_to_a_new_workspace_output(self):
         from fusion_mcp.server import mcp
 

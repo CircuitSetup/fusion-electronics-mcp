@@ -364,7 +364,12 @@ def _routing(routing, nets, *, board_nets):
         _identifier(name, "policy net")
         if name not in nets:
             raise ValueError(f"policy refers to undeclared net {name}")
-        _object(policy, "policy", "", "allowed_layers max_vias_per_connection via_spans min_width_mm current")
+        _object(policy, "policy", "", "allowed_layers max_vias_per_connection via_spans min_width_mm current "
+                "route_group sensitive")
+        if "route_group" in policy:
+            _identifier(policy["route_group"], "route_group")
+        if "sensitive" in policy:
+            _boolean(policy["sensitive"], "sensitive")
         if "current" in policy:
             _current_evidence(name, policy["current"], nets[name].get("pins"))
         if "allowed_layers" in policy:
