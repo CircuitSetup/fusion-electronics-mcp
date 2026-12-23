@@ -73,7 +73,7 @@ class AddinAllowlistTest(unittest.TestCase):
 
     def test_blocked(self):
         for bad in ("RUN 'x.ulp';", "SCRIPT 'x.scr';", "WRITE;", "EXPORT SCRIPT 'x';", "EDIT 'other.brd';",
-                    "CAM;", "OPEN 'x.lbr';"):
+                    "CAM;", "MANUFACTURING EXPORT 'a.zip' 'a.cam';", "OPEN 'x.lbr';"):
             with self.assertRaises(self.addin.BridgeError, msg=bad):
                 self.addin.validate(bad)
 
@@ -335,6 +335,7 @@ EXPECTED_TOOLS = {
     "run_drc", "run_erc", "review_schematic", "list_diff_pairs", "check_length_match", "check_impedance",
     "match_impedance", "check_trace_impedance", "route_impedance",
     "estimate_impedance", "export_bom", "export_cpl", "check_gerbers", "check_jlc_orientation", "add_part", "connect_pins", "rename_net", "label_nets",
+    "inspect_cam_job", "export_gerbers",
     "new_sheet", "set_part_variant", "set_part_value", "move_part", "rotate_part", "add_via", "add_trace", "route_pair",
     "set_board_outline", "add_hole", "add_text", "set_text_style", "rip_up", "add_pour", "list_pours", "set_pour_thermals", "add_keepout",
     "stitch_vias", "fanout_pad", "clean_vias", "remove_stubs", "autoroute", "routing_status", "render_board",

@@ -3,7 +3,7 @@
 import os
 import sys
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 PROJECT_URL = "https://github.com/groundplane-studio/fusion-electronics-mcp"
 
 

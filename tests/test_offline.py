@@ -358,6 +358,56 @@ class GerberCheckTest(unittest.TestCase):
                           ("soldermask_bottom.gbr", False), ("solderpaste_bottom.gbr", False)):
             self._write_gerber(Path(tmp) / name, with_pads(top))
 
+    def test_native_paste_opt_out_keeps_mask_checks(self):
+        from fusion_offline import gerbers as G
+        root = load("mini.brd")
+        with TemporaryDirectory() as tmp:
+            self._cam(root, tmp)
+            for pad in root.findall(".//package/smd"):
+                pad.set("solderPaste", "off")
+            (Path(tmp) / "solderpaste_bottom.gbr").unlink()
+            result = G.check(tmp, root, 2)
+            self.assertTrue(result["ok"], result)
+            self._write_gerber(Path(tmp) / "soldermask_bottom.gbr", "")
+            self.assertFalse(G.check(tmp, root, 2)["ok"])
+
+    def test_plated_slots_need_correct_tool_path_and_plating_evidence(self):
+        from fusion_offline import gerbers as G
+        root = load("mini.brd")
+        with TemporaryDirectory() as tmp:
+            self._cam(root, tmp)
+            package = root.find(".//package")
+            ET.SubElement(package, "pad", name="SH", x="0", y="0", drill="0.6",
+                          shape="slot", slotLength="1.7", rot="R90")
+            cuts = ["X5Y4.45G85X5Y5.55", "X9.45Y5G85X10.55Y5", "X15Y4.45G85X15Y5.55"]
+            for filename, width, lines, ok in (
+                ("PTH.drl", 0.6, cuts, True),
+                ("PTH.drl", 0.8, cuts, False),
+                ("PTH.drl", 0.6, cuts[1:], False),
+                ("PTH.drl", 0.6, cuts + cuts[:1], False),
+                ("PTH.drl", 0.6, ["X5Y5"] + cuts[1:], False),
+                ("PTH.drl", 0.6, ["X5Y4.45G85X5Y5.7"] + cuts[1:], False),
+                ("PTH.drl", 0.6, ["X4.45Y5G85X5.55Y5"] + cuts[1:], False),
+                ("NPTH.drl", 0.6, cuts, False),
+                ("combined.xln", 0.6, cuts, False),
+            ):
+                with self.subTest(filename=filename, width=width, lines=lines):
+                    path = Path(tmp) / filename
+                    path.write_text("\n".join(["M48", "METRIC", f"T1C{width}", "%", "T1", *lines, "M30"]))
+                    result = G.check(tmp, root, 2)
+                    self.assertEqual(result["ok"], ok, result)
+                    if not ok:
+                        self.assertTrue(any('slot' in p for p in result["problems"]), result)
+                    path.unlink()
+            # A combined drill file needs evidence of a pad on both outer copper layers.
+            path.write_text("\n".join(["M48", "METRIC", "T1C0.6", "%", "T1", *cuts, "M30"]))
+            for name in ("copper_top_l1.gbr", "copper_bottom_l2.gbr"):
+                body = "".join(self._coord(x, 4.45, 2) + self._coord(x, 5.55, 1) for x in (5, 15))
+                body += self._coord(9.45, 5, 2) + self._coord(10.55, 5, 1)
+                (Path(tmp) / name).write_text(self._header.replace("C,0.1", "C,1.0") + body + "M02*\n")
+                result = G.check(tmp, root, 2)
+                self.assertEqual(result["ok"], name.startswith("copper_bottom"), result)
+
     def test_cam_check_detects_missing_native_stitch_drills(self):
         from fusion_mcp import server
 

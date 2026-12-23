@@ -139,9 +139,20 @@ Libraries
   the Package3D document through the API before Finish (`Package3DStop`).
 
 Manufacturing
-- Fusion's CAM (`Electron.mfgexport`) reports success but writes nothing when
-  driven headlessly: people export gerbers from the CAM dialog, and
-  `check_gerbers` validates the zip against the design.
+- `Electron.mfgexport` can report success without writing files. The fixed
+  `export_gerbers` operation uses Fusion's [MANUFACTURING EXPORT command](https://forums.autodesk.com/t5/fusion-electronics-forum/automatic-cam-export-in-fusion360/m-p/12051280)
+  with a temporary copy of the inspected job and a fresh local ZIP path.
+  General command and script tools still reject MANUFACTURING. The server
+  checks board identity and unchanged XML, ZIP integrity and expected output
+  files before creating the requested file. Geometry review is a separate
+  `check_gerbers` call. On Windows with Fusion 2706.1.17, the command opens
+  CAM Export File List. The watchdog only confirms the expected local job
+  when Upload to Fusion is off. It never selects Update Active CAM Job.
+- Native SLOT pads specify the finished length. Subtract the drill width to
+  get tool travel, then rotate the endpoints with the pad and transform them
+  with the component. Compare each cut once, in either direction. Fusion can
+  emit a center coordinate immediately after G00/M15/G01/M16. G85 also
+  encodes a straight slot. Other routed shapes remain unverified.
 - Fusion strokes rounded SMD pads in paste/mask instead of flashing them, so
   paste is checked pad by pad, not by flash count.
 - JLC places parts with its EasyEDA footprint; the CPL needs `JLC-ROTATION` /

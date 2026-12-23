@@ -100,7 +100,7 @@ class Pad:
         if self.shape == "slot" or self.slot_length is not None:
             raise UnverifiedGeometry(f"Unverified SLOT geometry for {ref}.{self.name}: drill={self.drill}, "
                                      f"diameter={self.diameter}, slotLength={self.slot_length}, rot={self.rot}. "
-                                     "Native slot extents and CAM cuts are not validated; no circular substitute is used.")
+                                     "This check cannot model slotted pads; no circular substitute is used.")
 
 
 class UnverifiedGeometry(ValueError):

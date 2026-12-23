@@ -226,6 +226,15 @@ FORM_ADD_PALETTE = {
     "label": "observed ADD palette; placement verified by read-back",
 }
 
+FORM_CAM_EXPORT = {
+    "title": r"^CAM Export File List$",
+    "text": r"^One-Click Manufacturing Export .* ZIP archive .* based on job\.cam\.$",
+    "unchecked": "Upload to Fusion",
+    "requires": [],
+    "actions": [{"do": "press", "target": "OK"}],
+    "label": "processed the temporary CAM job",
+}
+
 FORM_RENAME_ALL_SEGMENTS = {
     "title": r"^Name$",
     "requires": ["every Segment on this Sheet"],
@@ -257,7 +266,11 @@ def handle(w: Window, answers: list[tuple[str, str]] | None = None,
     if kind == "form":
         names = {r.get("name") for r in info["radios"]} | {c.get("name") for c in info["checks"]}
         for f in forms or []:
-            if re.search(f["title"], seen.title) and all(r in names for r in f["requires"]):
+            if "unchecked" in f and [c.get("on") for c in info["checks"]
+                                     if c.get("name") == f["unchecked"]] != [False]:
+                continue
+            if (re.search(f["title"], seen.title) and all(r in names for r in f["requires"])
+                    and ("text" not in f or re.search(f["text"], seen.text))):
                 apply(f["actions"], f["label"], True)
                 return seen
     for btn in SAFE_ORDER:

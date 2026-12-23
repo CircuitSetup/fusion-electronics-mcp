@@ -36,12 +36,12 @@ class SlotGeometryTest(unittest.TestCase):
             with self.subTest(pad=pad),self.assertRaisesRegex(ValueError,'Unverified.*SLOT'):
                 stitch.board_obstacles(board(pad))
 
-    def test_placement_and_cam_reports_are_explicitly_unverified(self):
+    def test_placement_and_malformed_cam_slots_are_explicitly_unverified(self):
         placement=PC.check(board())
         self.assertEqual(placement['status'],'unverified')
         self.assertIn('J1.S1',placement['summary'])
         with tempfile.TemporaryDirectory() as directory:
-            cam=gerbers.check(directory,board(),2)
+            cam=gerbers.check(directory,board(SLOT.replace('1.7','0.5')),2)
         self.assertFalse(cam['ok'])
         self.assertEqual(cam['status'],'unverified')
         self.assertTrue(any('SLOT' in p for p in cam['problems']))
@@ -69,12 +69,33 @@ class SlotGeometryTest(unittest.TestCase):
             with self.subTest(command=command),tempfile.TemporaryDirectory() as directory:
                 drill=Path(directory)/'board.drl'
                 drill.write_text('M48\nMETRIC\nT01C0.6\n%\nT01\n'+command+'\nM30\n')
-                with self.assertRaisesRegex(ValueError,'Unverified.*Excellon'):
-                    gerbers.parse_excellon(str(drill))
+                parsed = gerbers.parse_excellon(str(drill))
+                self.assertEqual(parsed.holes, [])
+                self.assertEqual(len(parsed.slots), 1)
                 root=board(SLOT.replace(' shape="slot"','').replace(' slotLength="1.7"',''))
                 result=gerbers.check(directory,root,2)
-                self.assertEqual(result['status'],'unverified')
+                self.assertTrue(any('extra' in p and 'slot' in p for p in result['problems']))
                 self.assertFalse(result['ok'])
+
+    def test_routed_slots_match_rotated_mirrored_pads_and_fusion_center_record(self):
+        root = board(SLOT.replace('x="0"', 'x="2"'), 'MR90')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'board-PTH.drl'
+            for cut in ('X9450Y22000G85X10550Y22000',
+                        'G00X10550Y22000\nM15\nG01X9450Y22000\nM16\nX10000Y22000\nG05'):
+                path.write_text(f'M48\nMETRIC,TZ,000.000\nT01C0.6\n%\nT01\n{cut}\nM30\n')
+                report = gerbers.check(tmp, root, 2)
+                self.assertEqual(report['slots_matched'], '1 of 1 design slots (1 in CAM)')
+                self.assertFalse(any('slot' in p or 'hole' in p for p in report['problems']), report)
+
+    def test_unsupported_or_incomplete_cuts_never_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'board.xln'
+            for cut in ('G00X1Y2\nM15\nG01X2Y2', 'G00X1Y2\nM15\nG02X2Y2\nM16',
+                        'G00X1Y2\nM15\nG01X2Y2\nG01X2Y3\nM16', 'X1Y2G85', 'G85X2Y2', 'G01X1Y2'):
+                with self.subTest(cut=cut):
+                    path.write_text(f'M48\nMETRIC\nT01C0.6\n%\nT01\n{cut}\nM30\n')
+                    self.assertEqual(gerbers.check(tmp, board(), 2)['status'], 'unverified')
 
     def test_sourced_geometry_requirement_is_unverified_instead_of_passing(self):
         from fusion_offline import requirements as R

@@ -17,6 +17,9 @@ We aim to reply within a week and to fix confirmed problems in the next release.
   blocked there. Separate operations execute the reviewed bundled probe or an
   explicitly registered, hash-pinned ULP source. Local inputs also include library
   files, reviewed plans and STEP models imported into your Fusion project.
+- CAM export accepts a local JSON preset and binds processing to the active 2D
+  board. Fusion receives generated temporary paths. The server writes the
+  validated archive to a new local ZIP and refuses to overwrite existing files.
 - Registered read/edit ULP source checks are conservative validation, not a security
   sandbox. Register only reviewed, trusted, self-contained code. Edit plans require
   explicit authorization, stale-state checks and exported-state verification.

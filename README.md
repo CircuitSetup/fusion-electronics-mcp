@@ -38,7 +38,7 @@ Build complete PCB candidates with an AI coding assistant using the **offline EA
 - **Power integrity:** Estimate DC voltage drop and locate current-density peaks across traces, pads, filled planes, and plated barrels. [Check a power rail](#check-a-power-rail)
 - **Parts and libraries:** Search Fusion libraries and the local component catalog. Create symbols and device mappings from KiCad footprints, add package variants and STEP models, and update parts and models in existing designs.
 - **Design reuse:** Import schematic connectivity, placement, and routing from KiCad boards. Reuse reviewed circuit blocks with explicit ports and separate internal nets.
-- **Manufacturing preparation:** Use bundled JLCPCB rules and two-, four-, and six-layer stackups. Export BOM/CPL files, check assembly orientation, and compare exported Gerbers with the design.
+- **Manufacturing preparation** — Use bundled JLCPCB rules and two-, four-, and six-layer stackups. Inspect a CAM preset, export a native Gerber ZIP, and check it against the design, including plated slots. Export BOM/CPL files and check assembly orientation.
 - **Fusion automation and inspection:** Run reviewed ULPs and trusted scripts, manage add-ins, inspect selections and commands, and read lifecycle events. Inspect 3D bodies and measure interference and clearance.
 
 List the available tools with:
@@ -51,7 +51,7 @@ fusion-electronics-mcp tools
 
 ### 1. Install the server
 
-Requires **Python 3.12+** and **Git**. Live editing and native import also require Autodesk Fusion desktop on Windows or macOS. CircuitSetup server **0.6.0** bundles add-in **0.15.0** for Fusion 2707 support, new event hooks and faster editor switches.
+Requires **Python 3.12+** and **Git**. Live editing and native import also require Autodesk Fusion desktop on Windows or macOS. CircuitSetup server **0.7.0** bundles add-in **0.15.1** for native CAM Processor exports.
 
 ```bash
 git clone https://github.com/CircuitSetup/fusion-electronics-mcp.git
@@ -172,7 +172,7 @@ Example requests:
 - “Place the decoupling capacitors around U1 and show the proposed placement.”
 - “Check the USB and Ethernet differential-pair lengths and impedance.”
 - “Route USB_DP/USB_DN as a 90-ohm pair, matched to 0.1 mm.”
-- “Export the JLCPCB BOM and CPL, then check the Gerber ZIP.”
+- “Inspect my four-layer CAM preset, export the active board to a new Gerber ZIP, and check the USB-C shield slots.”
 
 ### Match trace impedance
 
@@ -257,7 +257,15 @@ See the [datasheet workflow](docs/datasheet-workflow.md) for sourcing parts, ins
 
 ## Manufacturing review
 
-Export Gerbers manually from Fusion's CAM Processor, then run `check_gerbers`. For boards with native Via Stitching, pass the saved Fusion-format PCB from the same revision as `board_path` so the check includes stitch drills. Use `check_jlc_orientation` to compare assembly footprints and apply supported CPL rotation/offset corrections. Uncertain matches are marked `needs_review`.
+1. Run `inspect_cam_job(cam_job_path="board.cam", board_path="board.fbrd")` on a local Fusion Electronics JSON preset. Omit `board_path` to use the open board. Review copper, mask, paste, legend, outline, drill selections, coordinate formats and offsets. Use Auto Drill for boards with plated slots.
+2. With the **FusionElectronicsMCP add-in 0.15.1+** running, activate the 2D PCB, finish any open CAM dialog and get the active board's `document_id` from `get_context`. Call `export_gerbers(cam_job_path="board.cam", output_path="board.zip", expected_document_id="…")`. Export repeats preflight and requires board coordinates without offsets or transforms. Use a new ZIP in an existing folder. The result includes the file list, preset hash and ZIP hash.
+3. Run `check_gerbers(path="board.zip")` for the geometry comparison. You can also check an existing ZIP or folder. For native Via Stitching, pass the saved Fusion-format PCB from the same revision as `board_path` so the check includes stitch drills.
+
+On Windows, automatic confirmation requires the English CAM Export File List dialog for the temporary job with **Upload to Fusion** unchecked. On macOS, confirm the local export manually if prompted.
+
+For USB-C shields, potentiometer tabs and other native `shape="slot"` pads, the checker compares the drill width, finished length and tool endpoints. A non-plated drill file fails. With a combined drill file, the checker looks for wider matching pad strokes on both outer copper layers. This is evidence of plating intent. Confirm the plating process with the fabricator. Curved or multi-segment routes remain unverified.
+
+Use `check_jlc_orientation` to compare assembly footprints and apply supported CPL rotation/offset corrections. Uncertain matches are marked `needs_review`.
 
 Before ordering, inspect every component in JLCPCB's placement preview, including pin 1, polarity, and pad alignment. Store corrections in the library's `JLC-ROTATION`, `JLC-X-OFFSET`, and `JLC-Y-OFFSET` attributes for future orders.
 
@@ -283,7 +291,7 @@ The per-user data folder is `%LOCALAPPDATA%\fusion-electronics-mcp` on Windows a
 ## Safeguards and limitations
 
 - **Routing needs review.** Whole-board routing still requires guidance. Confirm critical impedance estimates with your manufacturer's calculator.
-- **Verification has boundaries.** Unsupported geometry is refused or reported as unverified. Native slot dimensions and CAM cuts require inspection. 3D checks cover currently loaded supported solids and cannot detect missing or outdated models.
+- **Verification has boundaries.** Unsupported geometry is refused or reported as unverified. Routing and placement clearance checks still exclude slotted pads. 3D checks cover currently loaded supported solids and cannot detect missing or outdated models.
 - **Checks do not certify hardware.** Pin evidence and project topology checks do not establish electrical performance, creepage, insulation, or regulatory compliance.
 - **Fusion compatibility varies.** On Fusion 2706.1.14, `new_design` refuses unverifiable document links and `attach_3d_model` refuses execution by default because of a known native crash. Create, link, and save new design families manually on that build.
 - **Fusion 2707.1.23.** Use the bundled add-in **0.15.0+** for command batching, autorouting, and named-net rip-up on this build.

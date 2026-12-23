@@ -50,7 +50,8 @@ _BUILTIN = BuiltinClient()
 MANAGEMENT_OPS = {'list_scripts', 'inspect_script', 'control_script', 'events', 'reload_addin'}
 INSPECTION_OPS = {'selection', 'commands', 'geometry_bodies', 'geometry_clearance'}
 PAIR_IMPORT_OPS = {'start_eagle_pair_import', 'eagle_pair_import_status', 'finish_eagle_pair_import'}
-NEEDS_ADDIN = {"save", "new_library", "push_3d", "run_registered_ulp", "native_board_command"} | MANAGEMENT_OPS | INSPECTION_OPS | PAIR_IMPORT_OPS
+NEEDS_ADDIN = {"save", "new_library", "push_3d", "run_registered_ulp", "native_board_command",
+               "export_gerbers"} | MANAGEMENT_OPS | INSPECTION_OPS | PAIR_IMPORT_OPS
 
 
 def addin_running(info_path: str | None = None) -> bool:
@@ -156,12 +157,14 @@ class Bridge:
             if version < minimum:
                 required = ".".join(map(str, minimum))
                 raise BridgeOpError("needs_addin", f"Document-bound CAD operations require add-in {required}+; install and reload it first")
-        if op == "native_board_command":
+        if mode == "addin" and op in ("native_board_command", "export_gerbers"):
             try:
                 version = tuple(int(part) for part in info.get("addin_version", "").split("."))
             except ValueError:
                 version = ()
             minimum = (0, 14, 25) if (args or {}).get("action") == "apply_via_stitching" else (0, 14, 24)
+            if op == "export_gerbers":
+                minimum = (0, 15, 1)
             if version < minimum:
                 required = ".".join(map(str, minimum))
                 raise BridgeOpError("needs_addin", f"Native PCB commands require add-in {required}+; install and reload it first")
@@ -204,6 +207,9 @@ class Bridge:
                                     "update the add-in")
         self.last_dialogs = []
         pid = int(info.get("pid") or 0)
+        if op == "export_gerbers" and pid and any(
+                w.title in ("CAM Processor", "CAM Export File List") for w in dialogs.windows(pid)):
+            raise BridgeOpError("fusion_busy", "Finish the open CAM dialog before exporting")
         unmanaged_ui = ((op == 'run_registered_ulp' and bool((args or {}).get('legacy_source_sha256')))
                         or op in MANAGEMENT_OPS or op in INSPECTION_OPS or op in PAIR_IMPORT_OPS
                         or op in ('native_board_command', 'ping'))
