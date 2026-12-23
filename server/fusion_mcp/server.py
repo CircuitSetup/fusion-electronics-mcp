@@ -46,6 +46,7 @@ mcp = MCPServer(
         "Use start_project or resume_project for persistent work. Use prepare_design_edit for saved pairs, "
         "review_design to inspect findings, optimize_layout and compare_revisions before explicit selection, "
         "and prepare_manufacturing for BOM, CPL and supplied CAM checks. "
+        "Use inspect_cam_job before export_gerbers on the active 2D PCB, then check_gerbers on the ZIP. "
         "Use live Fusion for context, targeted edits to the active design, importing reviewed candidates, "
         "refilling copper, and native ERC/DRC. Start live work with get_context. Before each live write, "
         "verify the exact target design and revision or the import destination. Live tools need Fusion running "
@@ -1682,12 +1683,32 @@ def export_bom() -> dict:
 
 
 @tool(READ)
+def inspect_cam_job(cam_job_path: str, board_path: str | None = None) -> dict:
+    """Check a local Fusion Electronics JSON .cam preset against the open board or a saved .brd/.fbrd.
+    Report layer selections, Excellon drilling, offsets, transforms, units and formats without processing."""
+    from . import cam
+    root = D.read_xml(board_path if board_path is not None else _snap(schematic=False).board_xml)
+    return cam.inspect(cam_job_path, root)[1]
+
+
+@tool(ADDITIVE)
+def export_gerbers(cam_job_path: str, output_path: str, expected_document_id: str) -> dict:
+    """Preflight a local .cam preset and process the active 2D PCB into a new local .zip.
+    Requires the running add-in 0.15.1+. Pass the board document_id from get_context.
+    Checks the archive and expected Gerber/Excellon
+    outputs. Run check_gerbers separately to compare geometry. Never overwrites an existing ZIP."""
+    from . import cam
+    return cam.export(session, cam_job_path, output_path, expected_document_id)
+
+
+@tool(READ)
 def check_gerbers(path: str, board_path: str | None = None) -> dict:
     """Check a CAM output (zip or folder of Gerbers and Excellon drills) against the board:
     complete layer set (copper count = stackup, mask, silk incl. bottom when the board has bottom
     text, paste where there are SMD pads, outline, drill), outline size, every drilled hole of the
     design (pads, vias, holes) present with the right diameter and position and nothing extra, and
-    pad flash counts per layer. For native Via Stitching, pass a saved Fusion-format PCB
+    plated SLOT width and endpoints (G85 or a single straight route), and pad flash counts per layer.
+    Combined drills require matching pad strokes on both copper sides. For native Via Stitching, pass a saved Fusion-format PCB
     board_path from the same revision as the CAM output. The default open-board EAGLE
     export can omit those vias."""
     from fusion_offline import gerbers as G

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Inspect Fusion CAM job layers, drills, offsets and output formats with `inspect_cam_job`.
+- Export a verified local ZIP from the active board with `export_gerbers` and add-in 0.15.1.
+- Check plated slots against straight Excellon routes and G85 cuts with `check_gerbers`.
 - Route related signals together and favor close parallel lanes where nearby copper allows.
 - Prefer extra separation around power and sensitive traces. Set `route_group` and `sensitive` in offline policies for custom nets.
 - Default routed vias to Auto diameter and select the drill from the trunk width and board rules.

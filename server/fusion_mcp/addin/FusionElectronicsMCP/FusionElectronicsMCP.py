@@ -11,6 +11,7 @@ add-in only touches Fusion, always on the main thread.
 EAGLE commands pass an allowlist of
 verbs that edit the open design only: no RUN (ULPs), SCRIPT, WRITE, EXPORT,
 CAM, OPEN or other file/system commands.
+The separate CAM operation only exports a local job to a fresh temporary ZIP.
 The separate run_bundled_ulp operation runs only packaged, reviewed read-only ULPs.
 run_registered_ulp runs explicitly registered, hash-pinned sources, including legacy ULPs.
 
@@ -37,7 +38,7 @@ import uuid
 import adsk.core  # type: ignore
 import adsk.electron  # type: ignore
 
-ADDIN_VERSION = "0.15.0"
+ADDIN_VERSION = "0.15.1"
 PROTOCOL = 1
 EVENT_ID = "fusion_electronics_mcp_bridge"
 DEFAULT_TIMEOUT = 60.0
@@ -523,6 +524,43 @@ def _export_product(prod, kind):
         raise BridgeError("export_failed", f"Fusion did not write the {kind} export")
     return {"path": path, "bytes": os.path.getsize(path), "ms": round((time.perf_counter() - t0) * 1000, 1),
             "name": prod.name}
+
+
+def op_export_gerbers(args):
+    if set(args) != {"expected_document_id", "job"} or not args.get("expected_document_id"):
+        raise BridgeError("bad_args", "CAM export requires the active board ID and a local CAM job")
+    doc = _check_active_document(args)
+    if _product_kind() != "board" or _kind_of(doc) != "board":
+        raise BridgeError("wrong_editor", "Activate the target 2D PCB")
+    if _ui.activeCommand not in ("", None, "SelectCommand", "Electron::Group"):
+        raise BridgeError("fusion_busy", "Finish the active command before processing CAM")
+    spec = importlib.util.spec_from_file_location("femcp_cam_job", os.path.join(os.path.dirname(__file__), "cam_job.py"))
+    cam = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cam)
+    try:
+        cam.validate_local_job(args["job"])
+    except ValueError as exc:
+        raise BridgeError("bad_args", str(exc)) from exc
+    os.makedirs(WORK_DIR, exist_ok=True)
+    path = os.path.join(WORK_DIR, f"cam-{uuid.uuid4().hex}.zip")
+    with tempfile.TemporaryDirectory(dir=WORK_DIR) as folder:
+        preset = os.path.join(folder, "job.cam")
+        if re.search(r"""['";\r\n]""", preset):
+            raise BridgeError("bad_args", "Unsafe temporary directory for CAM")
+        with open(preset, "x", encoding="utf-8") as stream:
+            json.dump(args["job"], stream, allow_nan=False)
+        _check_active_document(args)
+        try:
+            command = f"MANUFACTURING EXPORT '{path}' '{preset}';".replace("\\", "/")
+            raw = _app.executeTextCommand("Electron.run " + command)
+            _check_active_document(args)
+            if _product_kind() != "board" or raw or not os.path.isfile(path) or not os.path.getsize(path):
+                raise BridgeError("export_failed", f"Fusion did not confirm a new CAM ZIP. {raw or ''}")
+            return {"path": path, "document_id": args["expected_document_id"]}
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.remove(path)
+            raise
 
 
 def _grouped(editor_kind, fn):
@@ -2148,6 +2186,7 @@ def op_update_libraries(args):
 
 
 OPS = {"ping": op_ping, "context": op_context, "activate": op_activate, "export": op_export,
+       "export_gerbers": op_export_gerbers,
        "start_eagle_pair_import": op_start_eagle_pair_import,
        "eagle_pair_import_status": op_eagle_pair_import_status, "finish_eagle_pair_import": op_finish_eagle_pair_import,
        "list_scripts": op_list_scripts, "inspect_script": op_inspect_script, "control_script": op_control_script,
