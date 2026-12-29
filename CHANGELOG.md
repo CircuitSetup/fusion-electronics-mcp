@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.0 (2026-12-29)
+
+- Inspect and edit local EAGLE library footprints, compare dimensioned SVG previews and export a separate validated library.
+- Generate passive, SOIC, SOT, QFN, QFP and connector packages with complete device and symbol mappings.
+- Require reviewed pin and land-pattern evidence for export, including unused, repeated, NC, DNC and exposed terminals.
+- Account for rounded SMD corners in clearance checks and keep saved `0.7.1` candidates readable.
+
 ## 0.7.1 (2026-12-28)
 
 - Keep Fusion edits on the intended document and report failed command batches with their readback.
