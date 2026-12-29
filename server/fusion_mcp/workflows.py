@@ -59,10 +59,23 @@ def tracked_import(project, submit, manifest_path, pin, request_id, project_id, 
                 raise ValueError("No such tracked request to reconcile")
             _ready(p)
         previous = record
-        if not reconcile_only:
-            record = imports[request_id] = dict(identity=identity, status="interrupted")
+        if reconcile_only:
+            options = {"allow_missing": record["status"] == "interrupted"
+                       and record.get("native_dispatch_possible") is False}
+        else:
+            record = imports[request_id] = dict(
+                identity=identity, status="interrupted",
+                native_dispatch_possible=previous is not None and previous.get("native_dispatch_possible") is not False,
+            )
             p.save()
-        result = submit(manifest_path, pin, request_id, project_id, name, folder)
+
+            def before_native_dispatch():
+                if not record["native_dispatch_possible"]:
+                    record["native_dispatch_possible"] = True
+                    p.save()
+
+            options = {"before_native_dispatch": before_native_dispatch}
+        result = submit(manifest_path, pin, request_id, project_id, name, folder, **options)
         if result["request_id"] != request_id:
             # A session-wide blocker belongs to another ticket. Undo only our provisional
             # entry, preserving any prior evidence for the requested ID.

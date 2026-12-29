@@ -4,11 +4,12 @@ import unittest
 import xml.etree.ElementTree as ET
 from unittest import mock
 
-from fusion_mcp import design_store, part_ratings
+from fusion_mcp import part_ratings
 from fusion_mcp import server as S
 from fusion_mcp.session import Session
 from fusion_offline import current as CU
 
+from isolated_profile import isolated_profile
 from test_move_parts import FakeFusion
 
 COPPER = {1: {"copper_mm": 0.035, "outer": True, "name": "Top", "source": "x"},
@@ -128,11 +129,11 @@ class InPathTest(unittest.TestCase):
 
 class SizingTest(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
+        self.dir = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(isolated_profile(self.dir))
         root = board(elements=el("U5", "LOADSW"), contacts='<contactref element="U5" pad="1"/>',
                      other='<signal name="VOUT"><contactref element="U5" pad="2"/></signal>')
-        self.patches = [mock.patch.object(design_store, "data_dir", lambda *parts: os.path.join(self.dir, *parts)),
-                        mock.patch.object(part_ratings, "path", lambda: os.path.join(self.dir, "ratings.json")),
+        self.patches = [mock.patch.object(part_ratings, "path", lambda: os.path.join(self.dir, "ratings.json")),
                         mock.patch.object(S, "session", Session(FakeFusion(root))),
                         mock.patch.object(S, "_v2_rules", lambda **kw: (None, "none"))]
         for p in self.patches:

@@ -11,6 +11,7 @@ type and layer (pair_moved) instead of counting a moved error as new.
 from __future__ import annotations
 
 import re
+from collections import Counter
 
 AIRWIRE = re.compile(r"air.?wire", re.I)
 COPPER = re.compile(r"clearance|overlap|width|short|drill|restring|stop ?mask", re.I)
@@ -53,10 +54,23 @@ def diff(before: list[dict], after: list[dict], top: int = 5, pair_moved: bool =
     per type; airwires as counts. pair_moved: an unsigned error that is gone and an unsigned one
     of the same type, description and layer that appeared count as one error that moved (with
     the part or trace a write moved), not as fixed + new; they are counted under "moved"."""
-    b = {key(e): e for e in before}
-    a = {key(e): e for e in after}
-    new = [e for k, e in a.items() if k not in b and not is_airwire(e)]
-    fixed = [e for k, e in b.items() if k not in a and not is_airwire(e)]
+    def unmatched(errors, other):
+        remaining = Counter(key(e) for e in other if not is_airwire(e))
+        out = []
+        matched = 0
+        for error in errors:
+            if is_airwire(error):
+                continue
+            k = key(error)
+            if remaining[k]:
+                remaining[k] -= 1
+                matched += 1
+            else:
+                out.append(error)
+        return out, matched
+
+    new, unchanged = unmatched(after, before)
+    fixed, _ = unmatched(before, after)
     moved = 0
     if pair_moved:
         def count(errs):
@@ -89,7 +103,7 @@ def diff(before: list[dict], after: list[dict], top: int = 5, pair_moved: bool =
     for e in fixed:
         gone[kind(e)] = gone.get(kind(e), 0) + 1
     return {"new": groups, "new_count": len(new), "fixed": gone, "fixed_count": len(fixed),
-            "unchanged_count": sum(1 for k, e in a.items() if k in b and not is_airwire(e)),
+            "unchanged_count": unchanged,
             "airwires": [sum(1 for e in before if is_airwire(e)), sum(1 for e in after if is_airwire(e))],
             "moved_count": moved, "new_copper": sum(1 for e in new if COPPER.search(kind(e)))}
 

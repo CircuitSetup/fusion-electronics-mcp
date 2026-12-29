@@ -178,9 +178,11 @@ class CompilerManifestTest(unittest.TestCase):
             with self.subTest(version=version):
                 candidate = self.compile(f"previous-{version}")
                 manifest = candidate.data
+                current_id = manifest["candidate_id"]
                 manifest["compiler_version"] = version
                 manifest["candidate_id"] = _identity(manifest["inputs"], manifest["routing_job"],
                                                      contract_version=contract)
+                self.assertNotEqual(manifest["candidate_id"], current_id)
                 raw = canonical_json_bytes(manifest)
                 candidate.path.write_bytes(raw)
                 previous = load_candidate_manifest(candidate.path, sha256(raw).hexdigest())

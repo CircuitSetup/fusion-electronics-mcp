@@ -35,6 +35,9 @@ class DrcErrorsFail(DrcFusion):
 class TravellingError(DrcFusion):
     """R1 carries a clearance error with no signature, wherever it is."""
     def call(self, op, args=None, timeout=60, answers=None, forms=None):
+        if op == "run" and is_drc(args):
+            self.drc_runs += 1
+            return {"raw": "", "messages": ["DRC: 2 errors."]}
         if op == "errors":
             r1 = next(e for e in ET.fromstring(self.xml).iter("element") if e.get("name") == "R1")
             errs = [AIR, cc(float(r1.get("x")), 5)]
@@ -46,13 +49,11 @@ class EditorFake(DrcFusion):
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         self.activated = []
+        self.editor = "schematic"
 
     def call(self, op, args=None, timeout=60, answers=None, forms=None):
         if op == "activate":
             self.activated.append(args["kind"])
-            return {}
-        if op == "context":
-            return {"active_document": {"name": self.design}, "active_editor": "schematic"}
         return super().call(op, args, timeout, answers, forms)
 
 

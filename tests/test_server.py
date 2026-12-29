@@ -218,11 +218,11 @@ class SessionTest(unittest.TestCase):
                 if op == "errors":
                     if self.phase == "drc":
                         self.active = "B"
-                    return {"errors": []}
+                    return {"kind": "board", "count": 0, "errors": []}
                 if op == "export" and self.phase == "readback" and self.dirty:
                     self.active = "B"
                 if op == "run" and "DRC;" in args["commands"]:
-                    return {}
+                    return {"raw": "", "messages": ["DRC: No errors."]}
                 return super().call(op, args, **kwargs)
 
         from fusion_mcp.bridge import BridgeOpError
@@ -489,10 +489,12 @@ class TransportTest(unittest.TestCase):
                 self.assertEqual(B.Bridge(info_path=info).transport(), "builtin")
 
     def test_builtin_refuses_saves(self):
-        import os
+        import tempfile
+        from isolated_profile import isolated_profile
         from unittest import mock
         from fusion_mcp import bridge as B
-        with mock.patch.dict(os.environ, {"FUSION_MCP_TRANSPORT": "builtin"}):
+        with (tempfile.TemporaryDirectory() as tmp, isolated_profile(tmp),
+              mock.patch.dict(os.environ, {"FUSION_MCP_TRANSPORT": "builtin"})):
             with self.assertRaises(B.BridgeOpError) as cm:
                 B.Bridge(watch_dialogs=False, keep_focus=False).call("save", {})
         self.assertEqual(cm.exception.code, "needs_addin")

@@ -1,5 +1,7 @@
 import json
 import math
+from tempfile import TemporaryDirectory
+from isolated_profile import isolated_profile
 import unittest
 import xml.etree.ElementTree as ET
 from unittest import mock
@@ -152,7 +154,8 @@ class ClearanceTest(unittest.TestCase):
         bus = plan_bus(root, ["A"], CL, 0.5, 0.2, 16, {"A": CL})
         self.assertTrue(any("edge" in problem for problem in bus["problems"]), bus)
         fake = FakeFusion(root)
-        with mock.patch.object(S, "session", Session(fake)), mock.patch.object(S, "_v2_rules", return_value=(None, "test")):
+        with (TemporaryDirectory() as tmp, isolated_profile(tmp), mock.patch.object(S, "session", Session(fake)),
+              mock.patch.object(S, "_v2_rules", return_value=(None, "test"))):
             self.assertFalse(S.route_pair("DP", "DN", CL, 0.2, 0.3)["written"])
             self.assertFalse(S.lay_bus(["DP"], CL, layer="bottom", dry_run=False)["written"])
         self.assertFalse(fake.ran)
@@ -238,7 +241,8 @@ class RoutePairToolTest(unittest.TestCase):
         root = board(classes='<class number="0" name="default"/><class number="7" name="eth_100" width="0.2" drill="0">'
                              '<clearance class="7" value="0.35"/></class>', sig_class="7")
         fake = FakeFusion(root)
-        with mock.patch.object(S, "session", Session(fake)), mock.patch.object(S, "_v2_rules", lambda: (None, "none")):
+        with (TemporaryDirectory() as tmp, isolated_profile(tmp), mock.patch.object(S, "session", Session(fake)),
+              mock.patch.object(S, "_v2_rules", lambda: (None, "none"))):
             res = S.route_pair("DP", "DN", CL, 0.2, 0.3, dry_run=True, design="PoE Magnetics Test Board")
         self.assertFalse(res["written"])
         self.assertEqual(res["plan"]["rules"]["pair_class_clearance_mm"], 0.35)

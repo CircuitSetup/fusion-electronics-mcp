@@ -24,7 +24,7 @@ from .board import route_geometry, route_owners
 from .canonical import canonical_digest, canonical_json_bytes
 from .manifest import finding_status
 from .model import ROUTING_BUDGET_DEFAULTS, _routing, _validate_source_xml
-from .trace_contacts import check_trace_contacts, smd_layer
+from .trace_contacts import check_copper_contacts, smd_layer
 
 _RESTRICT = {"41", "42", "43"}
 
@@ -590,7 +590,7 @@ def _trace_overlaps(board, design, stack):
                 if name != other and _seg_dist(a, b, c, d) <= radius + other_radius:
                     nets = " / ".join(sorted((name, other)))
                     raise ValueError(f"Different-net traces touch on layer {layer}: {nets} ({a} to {b} / {c} to {d})")
-    check_trace_contacts(board, design, stack, by_layer)
+    check_copper_contacts(board, design, stack, by_layer)
 
 
 def revalidate_candidate(candidate):

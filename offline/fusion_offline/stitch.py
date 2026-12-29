@@ -8,8 +8,7 @@ be at least `clearance` away from:
 - ALL pads, including the stitched net's own (no via-in-pad),
 - holes and restrict circles (layers 41/42/43, i.e. keepouts),
 and at least `min_spacing` from other stitching vias and the net's existing
-vias. Pads use their real shape: SMDs as rotated rectangles, through-hole
-pads as circles (diameter from the drill and the restring rule).
+vias. Pads account for shape and the drill and restring rules.
 Element transforms follow EAGLE: world = T + M(R(angle) * p), rotate then
 mirror X (gerber-verified in Groundplane's fabhub).
 """
@@ -102,6 +101,18 @@ def _stadium(net, cx, cy, dx, dy, ang, layers) -> Obstacle:
     a = math.radians(ang + (0 if dx >= dy else 90))
     hx, hy = math.cos(a) * (long_ - short) / 2, math.sin(a) * (long_ - short) / 2
     return Obstacle("seg", net, True, (cx - hx, cy - hy, cx + hx, cy + hy, short / 2), layers)
+
+
+def _land_shape(shape, x, y, diameter, angle=0):
+    radius = diameter / 2
+    if shape == "square":
+        return "rect", (x, y, radius, radius, angle)
+    if shape == "octagon":
+        # Bound both vertex- and flat-based diameter conventions.
+        radius /= math.cos(math.pi / 8)
+    elif shape != "round":
+        raise UnverifiedGeometry(f"Unsupported copper land shape {shape!r} at ({x}, {y})")
+    return "circle", (x, y, radius)
 
 
 def _ring(rules: dict, kind: str, drill: float) -> float:
@@ -261,8 +272,8 @@ def board_obstacles(root: ET.Element, *, checkpoint=None) -> tuple[list[Obstacle
             for side in ((stack[0], stack[-1]), stack[1:-1]):
                 layers = tuple(layer for layer in side if layer in diameters)
                 if layers:
-                    obs.append(Obstacle("circle", s.get("name"), False,
-                                        (via.x, via.y, diameters[layers[0]] / 2),
+                    kind, data = _land_shape(via.shape, via.x, via.y, diameters[layers[0]])
+                    obs.append(Obstacle(kind, s.get("name"), False, data,
                                         frozenset(layers), tags.get(id(via)), is_via=True))
     pkgs = {}
     for lib in board.iterfind("./libraries/library"):
@@ -296,23 +307,25 @@ def board_obstacles(root: ET.Element, *, checkpoint=None) -> tuple[list[Obstacle
         for pad in pk.iterfind("pad"):
             if checkpoint:
                 checkpoint()
-            LibraryPad.from_xml(pad).require_supported_geometry(el.get("name"))
+            LibraryPad.from_xml(pad).require_supported_geometry(el.get("name"), rules=rules)
             cx, cy = _xf(_f(pad, "x"), _f(pad, "y"), ex, ey, ang, mir)
             drill = _f(pad, "drill")
-            dia = max(_f(pad, "diameter"), drill + 2 * _ring(rules, "Pad", drill))
+            dia = max(annular_copper(rules, "Pad", drill, _f(pad, "diameter"), len(stack) > 2).values())
             net_ = pad_net.get((el.get("name"), pad.get("name")))
             shape = (pad.get("shape") or "round").lower()
+            prot, _ = parse_rot(pad.get("rot"))
+            a = (ang + prot) * (-1 if mir else 1)
             if shape in ("long", "offset"):
-                # LONG: elongated to 2x the diameter along the pad's x (psElongationLong 100%), with
-                # round ends; OFFSET: the same shape, shifted to one side
-                prot, _ = parse_rot(pad.get("rot"))
-                a = (ang + prot) * (-1 if mir else 1)
+                rule = "psElongationLong" if shape == "long" else "psElongationOffset"
+                extension = dia * _f(rules, rule, 100) / 100
                 if shape == "offset":
                     ra = math.radians(a)
-                    cx, cy = cx + math.cos(ra) * dia / 2, cy + math.sin(ra) * dia / 2
-                obs.append(_stadium(net_, cx, cy, 2 * dia, dia, a, None))
+                    direction = -1 if mir else 1
+                    cx, cy = cx + direction * math.cos(ra) * extension / 2, cy + direction * math.sin(ra) * extension / 2
+                obs.append(_stadium(net_, cx, cy, dia + extension, dia, a, None))
             else:
-                obs.append(Obstacle("circle", net_, True, (cx, cy, dia / 2)))
+                kind, data = _land_shape(shape, cx, cy, dia, a)
+                obs.append(Obstacle(kind, net_, True, data))
         for h in pk.iterfind("hole"):
             if checkpoint:
                 checkpoint()
@@ -366,6 +379,14 @@ def board_obstacles(root: ET.Element, *, checkpoint=None) -> tuple[list[Obstacle
 
 def outline_vertices(segments, *, checkpoint=None):
     """Walk a single closed contour from unordered straight Dimension segments."""
+    contours = outline_contours(segments, checkpoint=checkpoint)
+    if len(contours) != 1:
+        raise UnverifiedGeometry("outline has more than one closed contour")
+    return contours[0]
+
+
+def outline_contours(segments, *, checkpoint=None):
+    """Walk unordered straight edges, keeping closed cutouts separate."""
     neighbors = defaultdict(set)
     for x1, y1, x2, y2 in segments:
         if checkpoint:
@@ -377,17 +398,19 @@ def outline_vertices(segments, *, checkpoint=None):
         neighbors[b].add(a)
     if len(neighbors) < 3 or any(len(row) != 2 for row in neighbors.values()):
         raise ValueError("outline is open or branched")
-    start = min(neighbors)
-    vertices = [start]
-    previous, cursor = start, min(neighbors[start])
-    while cursor != start:
-        if checkpoint:
-            checkpoint()
-        vertices.append(cursor)
-        previous, cursor = cursor, next(iter(neighbors[cursor] - {previous}))
-    if len(vertices) != len(neighbors):
-        raise UnverifiedGeometry("outline has more than one closed contour")
-    return tuple(vertices)
+    contours = []
+    for start in sorted(neighbors):
+        if start not in neighbors:
+            continue
+        vertices = [start]
+        previous, cursor = start, min(neighbors.pop(start))
+        while cursor != start:
+            if checkpoint:
+                checkpoint()
+            vertices.append(cursor)
+            previous, cursor = cursor, next(iter(neighbors.pop(cursor) - {previous}))
+        contours.append(tuple(vertices))
+    return contours
 
 
 def _inside_poly(poly, x, y) -> bool:
@@ -490,7 +513,7 @@ def plan_stitching(root: ET.Element, net: str, pitch: float = 2.0, drill: float 
     ys = [v for s in outline for v in (s[1], s[3])]
     x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
     edge_segs = [Obstacle("seg", None, False, (a, b, c, d, 0.0)) for a, b, c, d in outline]
-    existing = [(o.data[0], o.data[1]) for o in obs if o.kind == "circle" and o.net == net and not o.is_pad]
+    existing = [(o.data[0], o.data[1]) for o in obs if o.is_via and o.net == net]
     # where another net pours (a power island over the plane), a via would only nick that pour
     # without tying the net's copper together: skip those spots
     foreign = []

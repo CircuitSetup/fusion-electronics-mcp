@@ -750,11 +750,11 @@ def _design_rules_xml(stackup_file: str | None):
 def run_drc() -> dict:
     """Run Fusion's DRC on the board and return every violation (check_drc summarises them and
     shows what changed instead)."""
-    session.run("DRC;", "board", check_dialogs=False)
-    return session.errors("board")
+    errors = session.check_native("board")
+    return {"kind": "board", "count": len(errors), "errors": errors}
 
 
-_DRC_LAST: dict[str, list] = {}     # design -> errors of its last check_drc (this server)
+_DRC_LAST: dict[tuple[str, ...], list] = {}     # board identity -> last check_drc errors
 
 
 @tool(READ)
@@ -766,36 +766,46 @@ def check_drc(compare: bool = True, top: int = 5) -> dict:
     from fusion_offline import drc as DRC
     lock = getattr(session.bridge, "lock", None)
     with (lock.hold("check_drc") if lock else contextlib.nullcontext()):   # DRC and its errors in one hold
-        active = session.active_design()
-        errs = session.drc_errors()
-    out = {"design": active, **DRC.summarize(errs)}
-    prev = _DRC_LAST.get(active or "")
-    if compare and prev is not None:
-        out["since_last_check"] = DRC.diff(prev, errs, top)
-    elif compare:
-        out["since_last_check"] = None
-        out["note"] = "first check of this design in this session; the next check_drc shows what changed"
-    _DRC_LAST[active or ""] = errs
-    return out
+        source, board = session.edit_target("board")
+        document_id = board["document_id"]
+        project_id, file_id = board.get("project_id"), board.get("data_file_id")
+        identity = ("saved", project_id, file_id) if project_id and file_id else ("session", document_id)
+        errs = session.drc_errors(expected_document_id=source["document_id"], expected_board_id=document_id)
+        out = {"design": board.get("name"), **DRC.summarize(errs)}
+        prev = _DRC_LAST.get(identity)
+        if compare and prev is not None:
+            out["since_last_check"] = DRC.diff(prev, errs, top)
+        elif compare:
+            out["since_last_check"] = None
+            out["note"] = "first check of this design in this session; the next check_drc shows what changed"
+        _DRC_LAST[identity] = errs
+        return out
 
 
 @tool(READ)
 def run_erc() -> dict:
     """Run Fusion's ERC on the schematic and return the findings."""
-    session.run("ERC;", "schematic")
-    return session.errors("schematic")
+    errors = session.check_native("schematic")
+    return {"kind": "schematic", "count": len(errors), "errors": errors}
 
 
 @tool(READ)
 def review_schematic(include_erc: bool = True) -> dict:
     """Schematic review: offline rules (unconnected power pins, single-pin nets, output conflicts,
     undriven nets, missing JLC codes, empty values) plus Fusion's ERC."""
-    s = _snap(board=False)
+    if include_erc:
+        lock = getattr(session.bridge, "lock", None)
+        with lock.hold("review schematic") if lock else contextlib.nullcontext():
+            s = session.edit_snapshot(board=False)
+            errors = session.check_native("schematic", expected_document_id=s.document_id,
+                                          expected_target_document_id=s.target_document_id)
+    else:
+        s = _snap(board=False)
     findings = review_rules.review(s.schematic())
     out: dict[str, Any] = {"findings": findings,
                            "counts": {k: sum(1 for f in findings if f["severity"] == k) for k in ("error", "warning", "info")}}
     if include_erc:
-        out["erc"] = run_erc()
+        out["erc"] = {"kind": "schematic", "count": len(errors), "errors": errors}
     return out
 
 
@@ -4615,10 +4625,16 @@ def _save_rule_file(name: str, text: str, out_dir: str | None, suffix: str = '.e
     if not any(real == a or real.startswith(a + os.sep) for a in allowed):
         raise ValueError(f"out_dir must be inside {', '.join(allowed)}")
     os.makedirs(folder, exist_ok=True)
-    path = os.path.join(folder, re.sub(r"[^\w.+-]+", "_", name) + suffix)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(text)
-    return path
+    prefix = re.sub(r"[^\w.+-]+", "_", name)[:120] + "-"
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=real, prefix=prefix,
+                                     suffix=suffix, delete=False) as f:
+        try:
+            f.write(text)
+        except BaseException:
+            f.close()
+            os.unlink(f.name)
+            raise
+    return f.name
 
 
 @tool(ADDITIVE)

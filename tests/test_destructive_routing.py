@@ -35,11 +35,11 @@ class RoutingBridge(FakeFusion):
             return {"xml": '<layerstackup><layerdef type="Signal" layer="1" name="Top"/>'
                            '<layerdef type="Signal" layer="304" name="Bottom"/></layerstackup>'}
         if op == "errors":
-            return {"errors": []}
+            return {"kind": "board", "count": 0, "errors": []}
         if op == "run":
             commands = args["commands"]
             if "DRC;" in commands:
-                return {"raw": ""}
+                return {"raw": "", "messages": ["DRC: No errors."]}
             if any(verb in commands for verb in ("RIPUP", "DELETE", "WIRE 'D_P'")):
                 self.ran.append(commands)
                 self.undo.append(self.xml)

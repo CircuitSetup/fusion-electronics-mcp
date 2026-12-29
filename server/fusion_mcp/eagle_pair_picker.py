@@ -88,16 +88,36 @@ def begin(bridge, args, *, journal_dir=None, expected_binding=None) -> dict:
         return ticket
 
 
+def import_history(bridge, session_id, cursor):
+    """Catch up to the latest observed event, including terminations during paging."""
+    rows = []
+    latest = cursor
+    # The add-in retains 500 events and returns at most 200 per page.
+    for _ in range(3):
+        events = bridge.call('events', dict(session_id=session_id, after_seq=cursor, limit=200), timeout=10)
+        end, next_cursor = events.get('latest_seq'), events.get('next_after_seq')
+        page = events.get('events')
+        if (events.get('session_id') != session_id or events.get('reset') or events.get('dropped')
+                or events.get('truncated') or type(end) is not int or type(next_cursor) is not int
+                or not cursor <= next_cursor <= end or not isinstance(page, list)
+                or not len(page) == next_cursor - cursor <= 200
+                or not {'commandStarting', 'commandTerminated'} <= set(events.get('supported_events', []))
+                or any(not isinstance(row, dict) or row.get('seq') != seq
+                       for seq, row in enumerate(page, cursor + 1))):
+            break
+        if end < latest or next_cursor == cursor < end:
+            break
+        latest = end
+        rows.extend(page)
+        if next_cursor == end:
+            return rows
+        cursor = next_cursor
+    raise ValueError('Import command event history is incomplete')
+
+
 def _active_import(bridge, journal):
     cursor = journal['after_seq']
-    events = bridge.call('events', dict(session_id=journal['binding']['session_id'],
-                                       after_seq=cursor, limit=200), timeout=10)
-    if (events.get('session_id') != journal['binding']['session_id'] or events.get('reset')
-            or events.get('dropped') or events.get('truncated')
-            or events.get('next_after_seq') != events.get('latest_seq')
-            or not {'commandStarting', 'commandTerminated'} <= set(events.get('supported_events', []))):
-        raise ValueError('Import command event history is incomplete')
-    rows = events.get('events', [])
+    rows = import_history(bridge, journal['binding']['session_id'], cursor)
     starts = [row for row in rows if row.get('event') == 'commandStarting'
               and row.get('command_id') == 'ImportSCHAndBRDCmd']
     if (len(starts) != 1 or starts[0].get('seq', 0) <= cursor

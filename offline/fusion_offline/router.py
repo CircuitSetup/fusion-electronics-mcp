@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import heapq
 import math
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
 from dataclasses import replace
 from itertools import combinations
 from array import array
@@ -25,6 +27,7 @@ import numpy as np
 from dataclasses import dataclass, field
 
 from .junctions import overlapping_runs
+from .eagle import UnverifiedGeometry
 from .route_groups import TraceProfile, trace_profiles
 from .sch_plan import GROUND, SUPPLY
 from .routing_budget import MAX_SEARCH_STATES, BudgetStop, RoutingBudget, RoutingJob, SearchDiagnostics, SearchProgress
@@ -150,6 +153,9 @@ class Grid:
                  via_radii=None, via_drill=None, wire_clearances=None, net_clearance=None, profiles=None,
                  guide_layers=None):
         checkpoint = self.checkpoint = progress.checkpoint if progress else None
+        dimension = root.iterfind("./drawing/board/plain/*[@layer='20']")
+        if any(edge.tag != "wire" or float(edge.get("curve", "0")) for edge in dimension):
+            raise UnverifiedGeometry("Routing requires a straight wire Dimension outline")
         obs, rules, outline = cache if cache else board_obstacles(root)
         obs = [replace(o, trace_holes=()) if o.trace_holes and o.trace_holes_for[0] != net else o for o in obs]
         self.rules, self.outline, self.net, self.step = rules, outline, net, step
@@ -554,7 +560,7 @@ def route(root: ET.Element, net: str, start: tuple[float, float], start_layers: 
           rip_cost: float = 15.0, neck_width: float | None = None, neck_len: float = 1.5, hug: float = DEFAULT_HUG,
           layers: tuple | None = None, via_spans: list | None = None, *,
           budget: RoutingBudget | None = None, max_vias_per_connection: int | None = None,
-          clock=None, _progress: SearchProgress | None = None, _tap_exclude=None, min_width_mm=0.0,
+          clock=None, _progress: SearchProgress | None = None, _prepare=None, min_width_mm=0.0,
           auto_via_diameter: bool = True, wire_clearances: dict | None = None,
           net_clearance: dict | None = None, profiles=None, min_drill_mm=0.0, min_diameter_mm=0.0) -> Route:
     """Route `net` from pad centre `start` (on any of start_layers) to pad centre `goal`, or
@@ -584,8 +590,8 @@ def route(root: ET.Element, net: str, start: tuple[float, float], start_layers: 
                 if type(max_vias_per_connection) is not int or max_vias_per_connection <= 0:
                     raise ValueError("max_vias_per_connection must be a positive integer")
                 progress.via_limit = min(progress.via_limit, max_vias_per_connection)
-            if _tap_exclude is not None:
-                tap_exclude = _tap_exclude(progress.checkpoint)
+            if _prepare is not None:
+                start, start_layers, goal, goal_layers, tap_exclude = _prepare(progress.checkpoint)
         result = _route(root, net, start, start_layers, goal, goal_layers, width, clearance,
                         prefer_layer, vias, via_drill, via_d, step, turn_cost, via_cost, layer_cost,
                         max_nodes, join_existing, margin_mm, soft_cost, tap_exclude, pour_cost, plane_cost,
@@ -1457,8 +1463,16 @@ def fragment(root: ET.Element, net: str, start: tuple[float, float], start_layer
     stack = copper_layers(root)
     if sig is None:
         return set(), stack
-    segs = [(key(w.get("x1"), w.get("y1")), key(w.get("x2"), w.get("y2")), int(w.get("layer")))
-            for w in sig.iterfind("wire") if int(w.get("layer")) in stack and not float(w.get('curve', '0'))]
+    segs = []
+    points = defaultdict(set)
+    for wire in sig.iterfind("wire"):
+        if checkpoint:
+            checkpoint()
+        layer = int(wire.get("layer"))
+        if layer in stack and not float(wire.get("curve", "0")):
+            a, b = (key(wire.get(f"x{i}"), wire.get(f"y{i}")) for i in (1, 2))
+            segs.append((a, b, layer))
+            points[layer].update((a, b))
     vias = {}
     for v in sig.iterfind('via'):
         if checkpoint:
@@ -1469,35 +1483,65 @@ def fragment(root: ET.Element, net: str, start: tuple[float, float], start_layer
             checkpoint()
         x, y, ls, _ = pad_target(root, c.get('element'), c.get('pad'))
         if len(ls) > 1: vias.setdefault(key(x, y), set()).update(ls)
-    def on(p, a, b):                       # p on segment a-b (a tap ending part-way along it)
+    s0 = key(*start)
+    for layer in points:
+        points[layer].add(s0)
+    for point, layers in vias.items():
+        for layer in layers:
+            points[layer].add(point)
+    axes = {layer: (sorted((p[0], p[1]) for p in ends), sorted((p[1], p[0]) for p in ends))
+            for layer, ends in points.items()}
+    by_point = defaultdict(list)
+    by_wire = []
+    tolerance = .002
+    # A tap can end mid-run. Find possible tap points in the narrower indexed bounding range.
+    for i, (a, b, layer) in enumerate(segs):
         if checkpoint:
             checkpoint()
-        return _seg_dist(p[0], p[1], (a[0], a[1], b[0], b[1])) <= 0.002
+        bounds = []
+        for axis, index in enumerate(axes[layer]):
+            lo = bisect_left(index, (min(a[axis], b[axis]) - tolerance, -math.inf))
+            hi = bisect_right(index, (max(a[axis], b[axis]) + tolerance, math.inf))
+            bounds.append((hi - lo, axis, lo, hi))
+        _, axis, lo, hi = min(bounds)
+        other = 1 - axis
+        low, high = sorted((a[other], b[other]))
+        hits = []
+        index = axes[layer][axis]
+        for j in range(lo, hi):
+            if checkpoint:
+                checkpoint()
+            if not low - tolerance <= index[j][1] <= high + tolerance:
+                continue
+            p = index[j] if axis == 0 else index[j][::-1]
+            if p in (a, b) or _seg_dist(*p, (*a, *b)) <= tolerance:
+                hits.append(p)
+                by_point[p, layer].append(i)
+        by_wire.append(hits)
 
-    s0 = key(*start)
-    layers_at = {l for a, b, l in segs if s0 in (a, b) or on(s0, a, b)} | set(vias.get(s0, ()))
+    layers_at = {layer for layer in stack if (s0, layer) in by_point} | set(vias.get(s0, ()))
     if start_layers is not None:
         layers_at &= set(start_layers)
     if layers_at & set(vias.get(s0, ())):
         layers_at |= set(vias[s0])
-    seen_pts = {(s0, l) for l in layers_at}
-    out, visited, changed = set(), set(), True
-    while changed:
-        changed = False
-        for a, b, l in segs:
-            if checkpoint:
-                checkpoint()
-            if (a, b, l) in visited:
+    seen = {(s0, layer) for layer in layers_at}
+    pending = list(sorted(seen))
+    out, visited = set(), set()
+    while pending:
+        if checkpoint:
+            checkpoint()
+        point = pending.pop()
+        for i in by_point.get(point, ()):
+            if i in visited:
                 continue
-            if (a, l) in seen_pts or (b, l) in seen_pts or any(ll == l and on(p, a, b) for p, ll in seen_pts):
-                out.add((l, a, b) if include_layers else (a, b))
-                visited.add((a, b, l))
-                hits = [a, b] + [q for a2, b2, l2 in segs if l2 == l for q in (a2, b2) if on(q, a, b)]
-                hits += [p for p, ls in vias.items() if l in ls and on(p, a, b)]
-                for p in hits:
-                    for ll in (vias[p] if l in vias.get(p, ()) else (l,)):
-                        if (p, ll) not in seen_pts:
-                            seen_pts.add((p, ll))
-                            changed = True
+            visited.add(i)
+            a, b, layer = segs[i]
+            out.add((layer, a, b) if include_layers else (a, b))
+            for p in by_wire[i]:
+                for next_layer in vias[p] if layer in vias.get(p, ()) else (layer,):
+                    node = p, next_layer
+                    if node not in seen:
+                        seen.add(node)
+                        pending.append(node)
     return out, tuple(sorted(layers_at)) or stack
 

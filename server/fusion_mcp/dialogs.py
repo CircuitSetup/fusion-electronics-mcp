@@ -52,7 +52,7 @@ foreach ($e in $el.FindAll($D,[System.Windows.Automation.Condition]::TrueConditi
     'ControlType.Text'        { if ($n) { $o.texts += $n } }
     'ControlType.Button'      { if ($n) { $o.buttons += $n } }
     'ControlType.RadioButton' { $o.radios += @{ name=$n; on=$e.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected } }
-    'ControlType.CheckBox'    { $o.checks += @{ name=$n; on=($e.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -eq 'On') } }
+    'ControlType.CheckBox'    { $o.checks += @{ name=$n; on=($e.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -ne 'Off') } }
     'ControlType.Edit'        { $v=''; try { $v=$e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch {}; $o.edits += @{ name=$n; value=$v } }
     'ControlType.ListItem'    { if ($n) { $o.items += $n } }
     'ControlType.List'        { }
@@ -78,7 +78,13 @@ foreach ($step in ($Actions | ConvertFrom-Json)) {
     'select' { $x.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select() }
     'off'    { $p=$x.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern); if ($p.Current.ToggleState -eq 'On') { $p.Toggle() } }
     'on'     { $p=$x.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern); if ($p.Current.ToggleState -ne 'On') { $p.Toggle() } }
-    'press'  { $x.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
+    'press'  {
+      if ($step.unchecked) {
+        $check = Named $step.unchecked
+        if (-not $check -or $check.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -ne 'Off') { return 'unsafe' }
+      }
+      $x.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    }
     'activate' { $x.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
   }
   $done += $step.do + ":" + $step.target
@@ -161,8 +167,10 @@ def _ps(script: str, **params) -> str:
 def read(w: Window) -> dict:
     try:
         info = json.loads(_ps(_PS_READ, Hwnd=w.hwnd) or "{}")
+        if not isinstance(info, dict):
+            raise ValueError("Invalid dialog response")
     except Exception as ex:
-        return {"error": str(ex)[:200], "texts": [], "buttons": []}
+        info = {"error": str(ex)[:200]}
     for k in ("ids", "texts", "buttons", "radios", "checks", "edits", "items"):
         v = info.get(k)
         info[k] = [] if v is None else (v if isinstance(v, list) else [v])
@@ -182,6 +190,8 @@ def _text(info: dict) -> str:
 
 
 def classify(w: Window, info: dict) -> str:
+    if "error" in info:
+        return "unknown"
     if w.is_toast or any("QTNotificationMessage" in i for i in info.get("ids", [])):
         return "toast"
     inputs = len(info["radios"]) + len(info["checks"]) + len(info["edits"]) + info.get("others", 0)
@@ -231,7 +241,7 @@ FORM_CAM_EXPORT = {
     "text": r"^One-Click Manufacturing Export .* ZIP archive .* based on job\.cam\.$",
     "unchecked": "Upload to Fusion",
     "requires": [],
-    "actions": [{"do": "press", "target": "OK"}],
+    "actions": [{"do": "press", "target": "OK", "unchecked": "Upload to Fusion"}],
     "label": "processed the temporary CAM job",
 }
 
@@ -250,13 +260,24 @@ def handle(w: Window, answers: list[tuple[str, str]] | None = None,
     """Read one window and answer it per the policy above."""
     info = read(w)
     kind = classify(w, info)
-    seen = Seen(kind, info.get("title", w.title), _text(info), info.get("buttons", []), raw=info)
+    seen = Seen(kind, info.get("title", w.title), info.get("error") or _text(info), info.get("buttons", []), raw=info)
     def apply(actions: list[dict], answer: str, expected: bool = False) -> None:
         if may_act is None or may_act():
             act(w, actions)
             seen.answer, seen.expected = answer, expected
 
     if kind == "toast" or kind == "unknown":
+        return seen
+    if w.title in ("CAM Processor", "CAM Export File List") or seen.title in ("CAM Processor", "CAM Export File List"):
+        # A pre-existing window belongs to the user. Never apply generic OK/Cancel to it.
+        if FORM_CAM_EXPORT not in (forms or []) or seen.title != "CAM Export File List":
+            return seen
+        checked = [c.get("on") for c in info["checks"] if c.get("name") == FORM_CAM_EXPORT["unchecked"]]
+        if (checked == [False] and "OK" in seen.buttons and re.fullmatch(FORM_CAM_EXPORT["text"], seen.text)):
+            if (may_act is None or may_act()) and act(w, FORM_CAM_EXPORT["actions"], strict=True) == "press:OK":
+                seen.answer, seen.expected = FORM_CAM_EXPORT["label"], True
+        elif "Cancel" in seen.buttons:
+            apply([{"do": "press", "target": "Cancel"}], "Cancel")
         return seen
     if kind == "message_box":
         for pat, btn in answers or []:
@@ -266,8 +287,7 @@ def handle(w: Window, answers: list[tuple[str, str]] | None = None,
     if kind == "form":
         names = {r.get("name") for r in info["radios"]} | {c.get("name") for c in info["checks"]}
         for f in forms or []:
-            if "unchecked" in f and [c.get("on") for c in info["checks"]
-                                     if c.get("name") == f["unchecked"]] != [False]:
+            if f == FORM_CAM_EXPORT:
                 continue
             if (re.search(f["title"], seen.title) and all(r in names for r in f["requires"])
                     and ("text" not in f or re.search(f["text"], seen.text))):

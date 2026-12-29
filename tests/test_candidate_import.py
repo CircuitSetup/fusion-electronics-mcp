@@ -155,13 +155,18 @@ class CandidateImportTest(unittest.TestCase):
         session.context.side_effect = lambda kind: dict(active_document=docs[active[0]], target_document=docs[kind])
         session.export.side_effect = lambda kind, **kw: xml[kind]
         session.activate.side_effect = lambda kind, **kw: active.__setitem__(0, kind)
-        session.errors.return_value = {"errors": []}
+        session.native_errors.side_effect = lambda *a, **kw: server.Session.native_errors(session, *a, **kw)
+        session.run.side_effect = lambda command, *a, **kw: {"raw": command.rstrip(";") + ": No errors."}
+        session.errors.side_effect = lambda kind, **kw: {"kind": kind, "count": 0, "errors": []}
         with patch.object(server, "session", session):
             self.assertEqual(workflows.resume_project(uid, check_fusion=True)["status"], "ready")
             summary = workflows.review_design(uid, native_checks=True)["summary"]
             self.assertEqual((summary["native_erc"], summary["native_drc"]), ("pass", "pass"))
             self.assertEqual(active, ["board"])
-            for field, other in (("version", 77), ("document_id", "other"), ("project_id", "another"),
+            for kind, doc in docs.items():
+                doc["document_id"] = "reopened-" + kind
+            self.assertEqual(workflows.resume_project(uid, check_fusion=True)["status"], "ready")
+            for field, other in (("version", 77), ("project_id", "another"),
                                  ("data_file_id", "different"), ("modified", True)):
                 with patch.dict(docs["schematic"], {field: other}):
                     self.assertEqual(workflows.resume_project(uid, check_fusion=True)["status"], "stale")
@@ -405,6 +410,17 @@ class CandidateImportTest(unittest.TestCase):
         self.terminate()
         self.assertEqual(self.import_()["status"], "state_unknown")
         self.assertNotIn("finish_eagle_pair_import", self.calls)
+
+    def test_retained_command_history_spanning_pages(self):
+        self.assertEqual(self.import_()["status"], "pending")
+        self.open_picker()
+        for _ in range(200):
+            self.events.append("dataFileComplete")
+        self.assertEqual(self.import_()["step"], "schematic_submitted")
+        self.native.identity = [20, 21, 22]
+        self.assertEqual(self.import_()["step"], "board_submitted")
+        self.terminate()
+        self.assertEqual(self.import_()["status"], "saved_linked")
 
     def test_non_windows_returns_staged_paths_and_finishes_after_manual_selection(self):
         self.assertEqual(self.import_(windows=False)["status"], "pending")

@@ -1,4 +1,6 @@
 import unittest
+from tempfile import TemporaryDirectory
+from isolated_profile import isolated_profile
 import xml.etree.ElementTree as ET
 from unittest.mock import patch
 from fusion_offline import design as D, router as R, route_all as RA
@@ -206,7 +208,8 @@ class MultilayerTest(unittest.TestCase):
 
     def test_inner_preference_without_vias_cannot_route_outer_smds(self):
         snap = Snapshot(board_xml=ET.tostring(board()))
-        with patch.object(S, '_planning_snapshot', return_value=(snap,None,{})), \
+        with TemporaryDirectory() as tmp, isolated_profile(tmp), \
+                patch.object(S, '_planning_snapshot', return_value=(snap,None,{})), \
                 patch.object(S.session, 'context', return_value={}):
             result = S.route_trace.__wrapped__('A.1','B.1',width_mm=.25,layer='inner1',allow_vias=False)
         self.assertTrue(result['route']['problems'])

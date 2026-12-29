@@ -96,11 +96,13 @@ class Pad:
                    shape=(node.get("shape") or "round").lower(), rot=parse_rot(node.get("rot"))[0],
                    slot_length=float(length) if length is not None else None)
 
-    def require_supported_geometry(self, ref: str):
+    def require_supported_geometry(self, ref: str, *, rules=None):
         if self.shape == "slot" or self.slot_length is not None:
             raise UnverifiedGeometry(f"Unverified SLOT geometry for {ref}.{self.name}: drill={self.drill}, "
                                      f"diameter={self.diameter}, slotLength={self.slot_length}, rot={self.rot}. "
                                      "This check cannot model slotted pads; no circular substitute is used.")
+        if rules and any(rules.get(key, "-1") != "-1" for key in ("psTop", "psBottom", "psFirst")):
+            raise UnverifiedGeometry("Unsupported design-rule pad shape override")
 
 
 class UnverifiedGeometry(ValueError):

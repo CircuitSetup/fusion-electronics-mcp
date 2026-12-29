@@ -128,6 +128,60 @@ class WorkflowsTest(unittest.TestCase):
             bridge.call.assert_not_called()
             self.assertIn("work_board", self.w.prepare_design_edit(uid)["artifacts"])
 
+    def test_reconcile_project_interruption_before_native_start(self):
+        from fusion_mcp import candidate_import as ci
+        receipt = self.start()
+        uid, path = receipt["project_id"], receipt["artifacts"]["manifest"]
+        bridge = Mock()
+        bridge.lock.hold.side_effect = lambda *args: contextlib.nullcontext()
+        write = ci._write
+
+        def interrupt_start_marker(path, data):
+            if data.get("stage") == "start_attempted":
+                raise SystemExit
+            write(path, data)
+
+        with (patch.object(ci, "data_dir", lambda *p: str(self.root.joinpath(*p))),
+              patch.object(server.session, "bridge", bridge),
+              patch.object(ci.picker, "_session", return_value=dict(session_id="session", pid=1))):
+            for index, (interruption, effect) in enumerate((("import_candidate", SystemExit),
+                                                          ("_advance", SystemExit), ("_write", interrupt_start_marker))):
+                rid = str(index) * 32
+                args = [path, receipt["manifest_sha256"], rid, "dest", "Test"]
+                with patch.object(ci, interruption, side_effect=effect):
+                    with self.assertRaises(SystemExit):
+                        server.import_eagle_candidate(*args, local_project=uid)
+                low_level = self.root / "import-requests" / (rid + ".json")
+                ci._write(low_level, {})
+                self.assertEqual(server.import_eagle_candidate(
+                    *args, local_project=uid, reconcile_only=True)["status"], "state_unknown")
+                low_level.unlink()
+                result = server.import_eagle_candidate(*args, local_project=uid, reconcile_only=True)
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(result["native_status"], "not_started")
+                self.assertEqual(server.import_eagle_candidate(*args), result)
+                self.assertEqual(self.w.resume_project(uid)["status"], "ready")
+        bridge.call.assert_not_called()
+
+    def test_reconcile_cannot_infer_no_dispatch_from_lost_journals(self):
+        from fusion_mcp import candidate_import as ci
+        receipt = self.start()
+        uid, rid = receipt["project_id"], "c" * 32
+        args = [receipt["artifacts"]["manifest"], receipt["manifest_sha256"], rid, "dest", "Test"]
+        bridge = Mock()
+        bridge.lock.hold.side_effect = lambda *args: contextlib.nullcontext()
+        with (patch.object(ci, "data_dir", lambda *p: str(self.root.joinpath(*p))),
+              patch.object(server.session, "bridge", bridge),
+              patch.object(ci.picker, "_session", return_value=dict(session_id="session", pid=1)),
+              patch.object(ci.picker, "begin", side_effect=SystemExit)):
+            with self.assertRaises(SystemExit):
+                server.import_eagle_candidate(*args, local_project=uid)
+            (self.root / "candidate-imports" / (rid + ".json")).unlink()
+            result = server.import_eagle_candidate(*args, local_project=uid, reconcile_only=True)
+            self.assertEqual(result["status"], "state_unknown")
+            self.assertIn(rid, self.w.resume_project(uid)["pending_imports"])
+        bridge.call.assert_not_called()
+
     def test_reconcile_existing_native_result_checks_destination(self):
         from fusion_mcp import candidate_import as ci
         receipt = self.start()
@@ -343,7 +397,9 @@ class WorkflowsTest(unittest.TestCase):
         mock.context.side_effect = lambda kind=None: dict(active_document=docs[active[0]], target_document=docs.get(kind))
         mock.export.side_effect = lambda kind, **kw: xml[kind]
         mock.activate.side_effect = lambda kind, **kw: active.__setitem__(0, kind)
-        mock.errors.return_value = {"errors": []}
+        mock.native_errors.side_effect = lambda *a, **kw: server.Session.native_errors(mock, *a, **kw)
+        mock.run.side_effect = lambda command, *a, **kw: {"raw": command.rstrip(";") + ": No errors."}
+        mock.errors.side_effect = lambda kind, **kw: {"kind": kind, "count": 0, "errors": []}
         with patch.object(server, "session", mock):
             docs["schematic"]["modified"] = True
             with self.assertRaisesRegex(ValueError, "saved|modified"):
@@ -353,8 +409,17 @@ class WorkflowsTest(unittest.TestCase):
             self.assertNotIn("fusion_board", result["artifacts"])
             self.assertEqual(self.w.review_design(uid, native_checks=True)["summary"]["native_drc"], "pass")
             self.assertEqual(active, ["board"])
+            for kind, doc in docs.items():
+                doc["document_id"] = "reopened-" + kind
+            self.assertEqual(self.w.resume_project(uid, check_fusion=True)["status"], "ready")
             docs["board"]["version"] += 1
             self.assertEqual(self.w.resume_project(uid, check_fusion=True)["status"], "stale")
             with self.assertRaisesRegex(ValueError, "changed"):
                 self.w.review_design(uid, native_checks=True)
             self.assertEqual(mock.run.call_count, 2)
+
+            docs["board"]["version"] -= 1
+            mock.run.side_effect = None
+            mock.run.return_value = {"raw": "command failed"}
+            stale = self.w.review_design(uid, native_checks=True)["summary"]
+            self.assertEqual((stale["native_erc"], stale["native_drc"]), ("unverified", "unverified"))

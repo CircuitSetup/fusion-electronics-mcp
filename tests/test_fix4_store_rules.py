@@ -18,18 +18,15 @@ from fusion_mcp.session import Session
 from fusion_offline import net_classes as NC
 from fusion_offline import rules_edit as RE
 
+from isolated_profile import isolated_profile
 from test_rules_edit import Bridge as RulesBridge, jlc_rules
 from test_server import load_addin
 
 
 class DesignStoreTest(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
-        self.p = mock.patch.object(DS, "data_dir", lambda *parts: os.path.join(self.dir, *parts))
-        self.p.start()
-
-    def tearDown(self):
-        self.p.stop()
+        self.dir = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(isolated_profile(self.dir))
 
     def test_similar_names_and_folders_get_their_own_files(self):
         names = {DS.path("Board v1"), DS.path("Board_v1"), DS.path("Board v1", folder="A"),
@@ -50,6 +47,10 @@ class DesignStoreTest(unittest.TestCase):
         self.assertEqual(DS.load("PoE")["net_currents"], {"VBUS": 1.0})
         self.assertEqual([f for f in os.listdir(os.path.dirname(where)) if f.startswith(".tmp_")], [])
 
+    def test_storage_update_keeps_the_lock_in_its_fixture_directory(self):
+        DS.update("Fixture", lambda data: data.update(length_groups={}))
+        self.assertTrue((Path(self.dir) / "fusion.lock").is_file())
+
     def test_write_failure_is_a_clear_error(self):
         with mock.patch.object(DS.os, "replace", side_effect=OSError(183, "Cannot create a file")):
             with self.assertRaises(DS.StoreError) as cm:
@@ -66,7 +67,7 @@ class DesignStoreTest(unittest.TestCase):
 class RoutingStoreTest(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
-        self.enterContext(mock.patch.object(DS, "data_dir", lambda *parts: os.path.join(directory, *parts)))
+        self.enterContext(isolated_profile(directory))
         self.doc = {"kind": "board", "name": "Controller", "document_id": "session:one"}
         self.saved = {**self.doc, "data_file_id": "file:board"}
 

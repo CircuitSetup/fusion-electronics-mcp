@@ -1,10 +1,13 @@
 import json
+import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from unittest import mock
 
 from fusion_mcp import server as S
-from fusion_mcp.session import Session
+from fusion_mcp.bridge import BridgeOpError
+from fusion_mcp.session import Session, WriteFailed
 from fusion_offline import drc as DRC
 
 from test_move_parts import FakeFusion, parts_root
@@ -21,6 +24,11 @@ def cc(x, y, sig=None):
 
 
 class OfflineTest(unittest.TestCase):
+    def test_diff_counts_two_errors_at_the_same_rounded_location(self):
+        result = DRC.diff([cc(20, 5)], [cc(20, 5), cc(20.003, 5)], pair_moved=True)
+        self.assertEqual((result["new_copper"], result["unchanged_count"]), (1, 1))
+        self.assertEqual(result["new"]["Copper Clearance"]["at"], [[20.003, 5, "Top"]])
+
     def test_summary_groups_and_counts_airwires(self):
         s = DRC.summarize([AIR, AIR, cc(1, 2), cc(3, 4), {"code": "Overlap", "description": "Overlap"}])
         self.assertEqual(s, {"total": 5, "airwires": 2, "by_type": {"Copper Clearance": 2, "Overlap": 1}})
@@ -47,11 +55,11 @@ class DrcFusion(FakeFusion):
         self.drc_runs = 0
 
     def call(self, op, args=None, timeout=60, answers=None, forms=None):
+        r1 = next(e for e in ET.fromstring(self.xml).iter("element") if e.get("name") == "R1")
         if op == "run" and args["commands"].replace("GRID MM 0.0001;", "").replace("GRID LAST;", "").strip() == "DRC;":
             self.drc_runs += 1
-            return {"raw": "", "dialogs": [{"text": "DRC", "expected": False}]}   # its window is not a failure
+            return {"raw": "", "messages": [f"DRC: {2 if r1.get('x') == '8' else 1} errors."]}
         if op == "errors":
-            r1 = next(e for e in ET.fromstring(self.xml).iter("element") if e.get("name") == "R1")
             errs = [AIR] + ([cc(8, 5)] if r1.get("x") == "8" else [])
             return {"kind": "board", "count": len(errs), "errors": errs}
         return super().call(op, args, timeout, answers, forms)
@@ -91,8 +99,116 @@ class WriteDrcTest(unittest.TestCase):
         res = self.move(fake, 8)
         self.assertNotIn("DRC", res["detail"])
 
+    def test_second_copper_error_at_same_rounded_location_rolls_back(self):
+        class CrowdedErrors(DrcFusion):
+            def call(self, op, args=None, **kw):
+                result = super().call(op, args, **kw)
+                if op == "errors":
+                    result["errors"] = [cc(20, 5)] + ([cc(20.003, 5)] if result["count"] == 2 else [])
+                return result
+
+        fake = CrowdedErrors(parts_root())
+        fake.undo_on_new_drc = True
+        self.session = Session(fake)
+        before = fake.xml
+        with self.assertRaisesRegex(WriteFailed, "added 1 copper DRC"):
+            self.move(fake, 8)
+        self.assertEqual(fake.xml, before)
+
+    def test_rejected_write_restores_editor_settings(self):
+        class RejectBody(DrcFusion):
+            bend = 1
+            code = "bad_args"
+
+            def call(self, op, args=None, **kw):
+                commands = (args or {}).get("commands", "")
+                if op == "run" and "SET WIRE_BEND" in commands:
+                    self.bend = int(commands.split("SET WIRE_BEND ")[1][0])
+                if op == "run" and "MOVE" in commands:
+                    raise BridgeOpError(self.code, "Rejected command")
+                return super().call(op, args, **kw)
+
+        for code in ("bad_args", "needs_addin", "wrong_editor", "wrong_document"):
+            with self.subTest(code=code):
+                fake = RejectBody(parts_root())
+                fake.code = code
+                with self.assertRaisesRegex(BridgeOpError, code):
+                    Session(fake).verified_write("board", "SET WIRE_BEND 2; MOVE 'R1' (8 5); SET WIRE_BEND 1;",
+                                                 lambda *_: (True, ""), schematic=False)
+                self.assertEqual(fake.bend, 1)
+
+
+class NativeCheckTest(unittest.TestCase):
+    def test_public_checks_fail_closed_or_return_raw_findings_for_the_pinned_editor(self):
+        class NativeChecks(DrcFusion):
+            confirmed = False
+
+            def call(self, op, args=None, **kwargs):
+                if op == "run" and args["commands"] in ("DRC;", "ERC;"):
+                    command = args["commands"].rstrip(";")
+                    return {"raw": f"{command}: No errors." if self.confirmed else ""}
+                if op == "errors":
+                    if args.get("expected_document_id") != self._document(self.editor)["document_id"]:
+                        raise BridgeOpError("wrong_document", "Findings should be document-bound")
+                    return {"kind": self.editor, "count": 0, "errors": []}
+                return super().call(op, args, **kwargs)
+
+        fake = NativeChecks(parts_root())
+        with mock.patch.object(S, "session", Session(fake)):
+            for check, kind in ((S.run_drc.__wrapped__, "board"), (S.run_erc.__wrapped__, "schematic")):
+                with self.subTest(kind=kind):
+                    fake.confirmed = False
+                    with self.assertRaisesRegex(BridgeOpError, "completion"):
+                        check()
+                    fake.confirmed = True
+                    self.assertEqual(check(), {"kind": kind, "count": 0, "errors": []})
+
+    def test_drc_requires_fresh_completion_and_sends_bare_command(self):
+        fake = DrcFusion(parts_root())
+        session = Session(fake)
+        findings = {"kind": "board", "count": 0, "errors": []}
+        for receipt in ({"raw": ""}, {"raw": "command failed", "messages": ["DRC: No errors."]},
+                        {"raw": "No errors", "messages": None}, {"raw": "No errors", "dialogs": [None]}):
+            with self.subTest(receipt=receipt), mock.patch.object(session, "run", return_value=receipt):
+                with self.assertRaisesRegex(BridgeOpError, "completion"):
+                    session.drc_errors(restore_editor=False)
+
+        with mock.patch.object(session, "run", return_value={"raw": "", "messages": ["1 error(s)"]}):
+            self.assertEqual(session.drc_errors(restore_editor=False), [AIR])
+        with mock.patch.object(fake, "call", wraps=fake.call) as call:
+            self.assertEqual(session.drc_errors(restore_editor=False), [AIR])
+            commands = [entry.args[1]["commands"] for entry in call.call_args_list if entry.args[0] == "run"]
+            self.assertEqual(commands, ["DRC;"])
+        with mock.patch.object(session, "run", return_value={"raw": "", "messages": ["DRC: No errors."]}), \
+                mock.patch.object(session, "errors", return_value=findings):
+            self.assertEqual(session.drc_errors(restore_editor=False), [])
+
 
 class CheckDrcTest(unittest.TestCase):
+    def test_reopened_saved_board_uses_persistent_comparison_baseline(self):
+        class SavedBoard(DrcFusion):
+            session_id = "first"
+
+            def _document(self, editor):
+                return dict(super()._document(editor), project_id="project", data_file_id=editor,
+                            document_id=self.session_id + ":" + editor)
+
+        fake = SavedBoard(parts_root())
+        with mock.patch.dict(S._DRC_LAST, clear=True), mock.patch.object(S, "session", Session(fake)):
+            self.assertIsNone(S.check_drc()["since_last_check"])
+            fake.session_id = "second"
+            self.assertEqual(S.check_drc()["since_last_check"]["new_count"], 0)
+
+    def test_same_name_boards_have_separate_comparison_baselines(self):
+        class OtherBoard(DrcFusion):
+            def _document(self, editor):
+                return dict(super()._document(editor), document_id="other:" + editor)
+
+        with mock.patch.dict(S._DRC_LAST, clear=True):
+            for fake in (DrcFusion(parts_root()), OtherBoard(parts_root())):
+                with mock.patch.object(S, "session", Session(fake)):
+                    self.assertIsNone(S.check_drc()["since_last_check"])
+
     def test_first_and_second_check(self):
         S._DRC_LAST.clear()
         fake = DrcFusion(parts_root())
@@ -105,6 +221,15 @@ class CheckDrcTest(unittest.TestCase):
             second = S.check_drc()
         self.assertEqual(second["since_last_check"]["new_count"], 1)
         self.assertEqual(second["design"], "PoE Magnetics Test Board")
+
+
+class RuleFileTest(unittest.TestCase):
+    def test_same_sanitized_name_preserves_the_first_rule_artifact(self):
+        with tempfile.TemporaryDirectory() as folder:
+            first = Path(S._save_rule_file("Board 1", "<first/>", folder))
+            second = Path(S._save_rule_file("Board_1", "<second/>", folder))
+            self.assertEqual(first.read_text(), "<first/>")
+            self.assertEqual(second.read_text(), "<second/>")
 
 
 if __name__ == "__main__":

@@ -53,6 +53,28 @@ class CompilerValidationTest(unittest.TestCase):
         self.assertEqual(report["status"], "fail")
         self.assertEqual(candidate.data["status"], "fail")
 
+    def test_different_nets_on_overlapping_pads_in_one_footprint_fail(self):
+        library = self.data["libraries"][0]
+        root = ET.parse(library["path"]).getroot()
+        for pad in root.findall(".//package[@name='RES_0805']/smd"):
+            pad.set("dx", "2.2")
+        self.set_asset(library, root)
+        candidate = self.compile()
+        self.assertEqual(candidate.data["status"], "fail")
+        details = " ".join(finding["detail"] for finding in candidate.data["findings"])
+        self.assertIn("R1.1", details)
+        self.assertIn("R1.2", details)
+
+    def test_unassigned_pad_cannot_bridge_two_assigned_pads(self):
+        library = self.data["libraries"][0]
+        root = ET.parse(library["path"]).getroot()
+        package = root.find(".//package[@name='RES_0805']")
+        ET.SubElement(package, "smd", name="NC", x="0", y="0", dx="1.7", dy="1", layer="1")
+        self.set_asset(library, root)
+        candidate = self.compile()
+        self.assertEqual(candidate.data["status"], "fail")
+        self.assertIn("R1.NC", str(candidate.data["findings"]))
+
     def add_preroute(self):
         self.data["nets"][0].update(wires=[
             {"x1": 4, "y1": 10, "x2": 8, "y2": 16, "layer": 16, "width": 0.4},

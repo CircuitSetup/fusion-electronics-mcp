@@ -9,6 +9,7 @@ from fusion_mcp import server as S
 from fusion_mcp.session import Session
 from fusion_offline import current as CU
 
+from isolated_profile import isolated_profile
 from test_move_parts import FakeFusion
 
 
@@ -101,9 +102,9 @@ class CheckTest(unittest.TestCase):
 
 class ToolTest(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
-        self.patches = [mock.patch.object(design_store, "data_dir", lambda *parts: os.path.join(self.dir, *parts)),
-                        mock.patch.object(part_ratings, "path", lambda: os.path.join(self.dir, "ratings.json")),
+        self.dir = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(isolated_profile(self.dir))
+        self.patches = [mock.patch.object(part_ratings, "path", lambda: os.path.join(self.dir, "ratings.json")),
                         mock.patch.object(S, "session", Session(FakeFusion(vin_board(0.2, parts=True)))),
                         mock.patch.object(S, "_v2_rules", lambda **kw: (None, "none"))]
         for p in self.patches:
