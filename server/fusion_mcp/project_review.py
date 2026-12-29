@@ -135,6 +135,27 @@ class Review:
 
 def changes(before, after):
     rows = []
+    def geometry(view):
+        board = view.design.root.find("./drawing/board")
+        schematic = ET.fromstring(view.design.files["schematic"])
+        result = {}
+        for label, node in [("Board", board), *[(f"Sheet {i}", sheet) for i, sheet in
+                enumerate(schematic.findall("./drawing/schematic/sheets/sheet"), start=1)]]:
+            for el in node.findall("plain/*") + node.findall("instances/instance"):
+                name = el.get("part") if el.tag == "instance" else el.get("layer")
+                key = (label, el.tag, name or "")
+                result.setdefault(key, []).append(ET.canonicalize(ET.tostring(el)))
+        return result
+
+    old_shapes, new_shapes = geometry(before), geometry(after)
+    for key in sorted(old_shapes.keys() | new_shapes.keys()):
+        old, new = old_shapes.get(key, []), new_shapes.get(key, [])
+        if sorted(old) != sorted(new):
+            label, tag, name = key
+            state = "removed" if not new else "added" if not old else "changed"
+            detail = name if tag == "instance" else f"layer {name}" if name else tag
+            rows.append(_finding(f"{label} {tag}", state, detail, **({"ref": name} if tag == "instance" else {})))
+
     for label, field, path, key in (
         ("Part", "board", "./drawing/board/elements/element", "ref"),
         ("Copper", "board", "./drawing/board/signals/signal", "net"),

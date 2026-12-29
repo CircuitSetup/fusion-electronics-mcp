@@ -35,6 +35,16 @@ def library():
 
 
 class KeepoutLibraryUpdateTest(unittest.TestCase):
+    def test_preserves_meaningful_text_spaces_but_ignores_xml_indentation(self):
+        before = library()
+        ET.SubElement(before.find('.//package[@name="MODULE"]'), 'text', layer='21').text = 'ABC'
+        after = copy.deepcopy(before)
+        ET.indent(after)
+        self.assertFalse(self.check(before, after)['changed'])
+        after.find('.//package[@name="MODULE"]/text').text = ' ABC '
+        with self.assertRaisesRegex(ValueError, 'unrelated library content'):
+            self.check(before, after)
+
     def check(self, before, after):
         self.assertIsNotNone(importlib.util.find_spec('fusion_offline.library_update'), 'Source footprint preservation check is missing')
         module = importlib.import_module('fusion_offline.library_update')

@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import os
 import re
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Callable
 
@@ -147,13 +148,28 @@ class Session:
     def snapshot(self, board: bool = True, schematic: bool = True, *,
                  expected_document_id: str | None = None, editor: str | None = None,
                  target_document_id: str | None = None) -> Snapshot:
+        targets = {editor: target_document_id}
+        if board and schematic:
+            # Resolve both members before the first export. A tab switch or a
+            # newly linked revision must invalidate the whole pair.
+            for kind in ("board", "schematic"):
+                if expected_document_id and targets.get(kind):
+                    continue
+                context = self.context(kind)
+                active = context.get("active_document") or {}
+                active_id = active.get("document_id")
+                if not active_id or (expected_document_id and active_id != expected_document_id):
+                    raise BridgeOpError("wrong_document", "Active document changed or is unidentified")
+                expected_document_id = active_id
+                target = context.get("target_document") or (active if active.get("kind") == kind else {})
+                targets[kind] = target.get("document_id")
         snap = Snapshot(document_id=expected_document_id, editor=editor, target_document_id=target_document_id)
         for kind, include, field in (("board", board, "board_xml"), ("schematic", schematic, "sch_xml")):
-            if not include:
+            if not include or (board and schematic and not targets.get(kind)):
                 continue
             try:
                 setattr(snap, field, self.export(kind, expected_document_id=expected_document_id,
-                                                 target_document_id=target_document_id if kind == editor else None))
+                                                 target_document_id=targets.get(kind)))
             except BridgeOpError as ex:
                 if ex.code != "not_linked":
                     raise
@@ -250,8 +266,11 @@ class Session:
         (possibly off-grid) position, so a coarse grid moves parts to the wrong
         spot; and a bare GRID MM would permanently change the user's grid.
         GRID LAST restores the exact previous setting (unit, distance, alt)."""
-        body = re.sub(r"(?<![A-Za-z])GRID\s+MM(?:\s+[\d.]+)?\s*;", "", commands, flags=re.I)
-        body = re.sub(r"\s+", " ", body).strip()
+        parts = commands.split("'")
+        for index in range(0, len(parts), 2):
+            text = re.sub(r"(?<![A-Za-z])GRID\s+MM(?:\s+[\d.]+)?\s*;", "", parts[index], flags=re.I)
+            parts[index] = re.sub(r"\s+", " ", text)
+        body = "'".join(parts).strip()
         if re.fullmatch(r"(?:\s*(UNDO|REDO)\s*;)+\s*", body, re.I):
             return body
         return f"GRID MM 0.0001; {body} GRID LAST;"
@@ -446,8 +465,10 @@ class Session:
         messages = list(res.get("messages", []))
         try:
             ok, detail = verify(before, after)
-        except (BridgeUnavailable, BridgeOpError) as ex:
-            raise WriteUncertain(f"Could not verify the write: {ex}. {uncertain}.") from None
+        except (BridgeUnavailable, BridgeOpError, OSError, ValueError, LookupError, ET.ParseError, StopIteration) as ex:
+            self._drc_cache = None
+            operation = commands.split(maxsplit=1)[0] if commands else "write"
+            raise WriteUncertain(f"Could not verify {operation} on {editor} {target_id}: {ex}. {uncertain}.") from ex
         if editor == 'board' and after.board_xml is not None:
             from fusion_offline import requirements as requirements_checks
             try:
@@ -477,9 +498,8 @@ class Session:
         if ok and not unexpected and drc_before is not None:
             try:
                 errs = self.drc_errors(restore_editor=False, expected_document_id=target_id)
-                # an existing error without a signature moves with the part it is on: pair those up
-                # (same type, layer) instead of counting them as new
-                d = DRC.diff(drc_before, errs, pair_moved=True)
+                d = DRC.diff(drc_before, errs, pair_moved=True,
+                             boards=(before.fab(), after.fab()) if drc_before and errs else None)
                 after_drc = errs
                 self.last_drc = d
                 drc_note = "; " + DRC.line(d)

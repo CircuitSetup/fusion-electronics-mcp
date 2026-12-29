@@ -4,6 +4,18 @@ import hashlib
 import xml.etree.ElementTree as ET
 
 
+def _remove_indentation(node, preserve=False):
+    preserve = node.get('{http://www.w3.org/XML/1998/namespace}space', 'preserve' if preserve else 'default') == 'preserve'
+    mixed = (node.tag in ('text', 'description') or (node.text or '').strip()
+             or any((child.tail or '').strip() for child in node))
+    if len(node) and not preserve and not mixed:
+        node.text = None
+        for child in node:
+            child.tail = None
+    for child in node:
+        _remove_indentation(child, preserve)
+
+
 def check_keepout_update(source_xml: bytes, proposed_xml: bytes, package_name: str) -> dict:
     """Require every non-keepout library definition to remain identical; never apply an update."""
     if not isinstance(package_name, str) or not package_name:
@@ -26,12 +38,13 @@ def check_keepout_update(source_xml: bytes, proposed_xml: bytes, package_name: s
         if any(not name for name in names) or len(set(names)) != len(names):
             raise ValueError('Physical pad identifiers must be unique and nonempty')
         counts.append(len(names))
-        packages.append(hashlib.sha256(ET.canonicalize(ET.tostring(package, encoding='unicode'), strip_text=True).encode()).hexdigest())
+        _remove_indentation(root)
+        packages.append(hashlib.sha256(ET.canonicalize(ET.tostring(package, encoding='unicode')).encode()).hexdigest())
         for shape in list(package):
             if (shape.tag in ('wire', 'circle', 'rectangle', 'polygon')
                     and shape.get('layer') in ('39', '40', '41', '42', '43')):
                 package.remove(shape)
-        signatures.append(ET.canonicalize(ET.tostring(root, encoding='unicode'), strip_text=True))
+        signatures.append(ET.canonicalize(ET.tostring(root, encoding='unicode')))
     if signatures[0] != signatures[1]:
         raise ValueError('Update changes pads, connections, identities, model definitions, paste or unrelated library content')
     return {'status': 'source_geometry_only', 'package': package_name, 'physical_pads': counts[0],

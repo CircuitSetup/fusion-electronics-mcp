@@ -26,11 +26,11 @@ def load_addin():
     core.CustomEventHandler = object
     adsk.core = core
     adsk.electron = types.ModuleType("adsk.electron")
-    sys.modules.update({"adsk": adsk, "adsk.core": core, "adsk.electron": adsk.electron})
     path = os.path.join(ROOT, "server", "fusion_mcp", "addin", "FusionElectronicsMCP", "FusionElectronicsMCP.py")
     spec = importlib.util.spec_from_file_location("fem_addin", path)
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    with patch.dict(sys.modules, {"adsk": adsk, "adsk.core": core, "adsk.electron": adsk.electron}):
+        spec.loader.exec_module(mod)
     return mod
 
 
@@ -448,9 +448,9 @@ class ThreeDCheckTest(unittest.TestCase):
         from fusion_mcp import server as S
         devs = {"devices": [{"device": "D", "package": "PKG", "packages3d": ["PKG", "PKG_V2"]}]}
         with mock.patch.object(S.session.bridge, "call", return_value=devs):
-            self.assertEqual(S._next_3d_name("PKG"), "PKG_V3")
+            self.assertEqual(S._next_3d_name("PKG", "lib"), "PKG_V3")
         with mock.patch.object(S.session.bridge, "call", return_value={"devices": []}):
-            self.assertIsNone(S._next_3d_name("PKG"))
+            self.assertIsNone(S._next_3d_name("PKG", "lib"))
 
 
 class InferStyleTest(unittest.TestCase):

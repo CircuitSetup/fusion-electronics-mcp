@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import json
 import hashlib
+import math
 import re
+import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 import os
@@ -69,13 +71,27 @@ class Library:
 
     def add(self, data: dict, overwrite: bool = False) -> str:
         """Save a part definition as <id>.json in the library folder; returns the path."""
+        part = Part(data)
+        if not isinstance(part.id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", part.id):
+            raise ValueError("Part ID must contain lowercase letters, digits and hyphens")
+        payload = json.dumps(data, indent=2, allow_nan=False)
+        build_script(part)
         os.makedirs(self.directory, exist_ok=True)
-        path = os.path.join(self.directory, f"{data['id']}.json")
-        if os.path.exists(path) and not overwrite:
-            raise FileExistsError(f"part {data['id']!r} already exists ({path}); pass overwrite=true to replace it")
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-        self.parts[data["id"]] = Part(data)
+        path = os.path.join(self.directory, f"{part.id}.json")
+        with tempfile.NamedTemporaryFile(dir=self.directory, suffix=".tmp", delete=False) as stream:
+            temp = Path(stream.name)
+        try:
+            temp.write_text(payload, encoding="utf-8")
+            if overwrite:
+                temp.replace(path)
+            else:
+                # Publish complete bytes only if the name is still unused.
+                os.link(temp, path)
+        except FileExistsError:
+            raise FileExistsError(f"part {part.id!r} already exists ({path}); pass overwrite=true to replace it") from None
+        finally:
+            temp.unlink(missing_ok=True)
+        self.parts[part.id] = part
         return path
 
     def search(self, query: str, limit: int = 20) -> list[dict]:
@@ -94,7 +110,7 @@ class Library:
 
 
 def same_package(el, pkg: dict, tol: float = 0.02) -> bool:
-    """Compare pad geometry for reuse, including SMD side and SLOT shape, length and axis.
+    """Compare pads, NPTH drills and the Milling wire contours emitted by package scripts.
     Matching XML fields do not certify native SLOT extents or manufactured cuts."""
     def key(name, x, y, a, b):
         return (str(name).upper(), round(float(x) / tol), round(float(y) / tol), round(float(a) / tol), round(float(b) / tol))
@@ -119,7 +135,34 @@ def same_package(el, pkg: dict, tol: float = 0.02) -> bool:
     # Package scripts draw these pads unmirrored on layer 1.
     want = sorted(smd_key(s["name"], s["x"], s["y"], s["dx"], s["dy"], 1, s.get("roundness", 0), s.get("rot", 0))
                   for s in pkg.get("smds", []))
-    return got == want and sorted(map(pad_key, got_pads)) == sorted(map(pad_key, want_pads))
+    if got != want or sorted(map(pad_key, got_pads)) != sorted(map(pad_key, want_pads)):
+        return False
+
+    def hole_key(h):
+        return tuple(round(float(h[k]) / tol) for k in ("x", "y", "drill"))
+
+    def edge_key(a, b, curve):
+        start = tuple(round(v / tol) for v in a)
+        end = tuple(round(v / tol) for v in b)
+        sweep = round(curve, 6)
+        return min((start, end, sweep), (end, start, -sweep))
+
+    try:
+        if sorted(hole_key(h.attrib) for h in el.findall("hole")) != sorted(map(hole_key, pkg.get("holes", []))):
+            return False
+        milling = []
+        for node in el.findall(f"*[@layer='{MILLING_LAYER}']"):
+            if node.tag != "wire" or len(node) or float(node.get("width", "0")) != 0:
+                return False
+            a, b = (tuple(float(node.attrib[f"{axis}{end}"]) for axis in "xy") for end in (1, 2))
+            curve = float(node.get("curve", 0))
+            if a != b or curve:
+                milling.append(edge_key(a, b, curve))
+        expected = [edge_key(a, b, curve) for slot in pkg.get("slots", [])
+                    for a, b, curve in _slot_edges(slot) if a != b or curve]
+        return sorted(milling) == sorted(expected)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
 
 
 def configure_part(part: dict, pin_groups=None, pin_units=None, pin_sides=None, datasheet=None) -> None:
@@ -336,16 +379,22 @@ def _top_left(pkg: dict) -> tuple[float, float]:
 def _stadium(slot: dict) -> list[tuple[str, str]]:
     """The outline of a width x length slot (rounded ends) as four WIRE segments, each a pair of
     EAGLE points; the ends are 180-degree arcs (`-180`, clockwise)."""
-    import math
+    def point(p):
+        return f"({n(p[0])} {n(p[1])})"
+    return [(point(a), f"{curve} {point(b)}" if curve else point(b)) for a, b, curve in _slot_edges(slot)]
+
+
+def _slot_edges(slot):
     a = math.radians(float(slot.get("rot", 0)))
     ux, uy = math.cos(a), math.sin(a)                 # along the slot
     nx, ny = -uy, ux                                  # across it
     r = float(slot["width"]) / 2
     h = max(float(slot["length"]) / 2 - r, 0.0)
     cx, cy = float(slot["x"]), float(slot["y"])
-    pt = lambda s, t: f"({n(cx + s * ux + t * nx)} {n(cy + s * uy + t * ny)})"
-    p1, p2, p3, p4 = pt(h, r), pt(h, -r), pt(-h, -r), pt(-h, r)
-    return [(p4, p1), (p1, f"-180 {p2}"), (p2, p3), (p3, f"-180 {p4}")]
+    def point(s, t):
+        return (cx + s * ux + t * nx, cy + s * uy + t * ny)
+    p1, p2, p3, p4 = point(h, r), point(h, -r), point(-h, -r), point(-h, r)
+    return [(p4, p1, 0), (p1, p2, -180), (p2, p3, 0), (p3, p4, -180)]
 
 
 def variant_script(part: Part, deviceset: str, variant: str, connects: dict[str, str],

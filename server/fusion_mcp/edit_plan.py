@@ -96,6 +96,8 @@ def apply(session,plan_path,expected_sha256,directory=None):
                 if commands:
                     result=session.bridge.call('run',{'commands':session.with_grid(commands) if hasattr(session,'with_grid') else commands,
                          'editor':'schematic','expected_document_id':snap['document_id']},timeout=120)
+                    if ((result or {}).get('batch') or {}).get('success') is False:
+                        raise ValueError('Fusion reported a failed command batch')
                     if any(not d.get('expected') for d in (result or {}).get('dialogs',[])): raise ValueError('Unexpected Fusion dialog; inspect the design')
                 after=snapshot(session,plan['operations'],plan['evidence'])
                 if P.identity(after)!=P.identity(snap) or P.electrical(after['sch_xml'])!=P.electrical(expected): raise ValueError('Read-back did not match the reviewed operation')

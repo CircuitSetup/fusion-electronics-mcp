@@ -63,6 +63,23 @@ class KiCadBoardImportTest(unittest.TestCase):
           (segment (start 1 1) (end 3 1) (width 0.2) (layer "In1.Cu") (net 1))''')
         self.assertEqual(K.read_routing(text)["segments"][0][1], "inner1")
 
+    def test_outline_arc_bounds_include_cardinal_extrema(self):
+        text = '''(kicad_pcb
+          (gr_arc (start 0.70710678 -0.70710678) (mid 0.70710678 0.70710678)
+            (end -0.70710678 0.70710678) (layer "Edge.Cuts"))
+          (gr_line (start -0.70710678 0.70710678) (end 0.70710678 -0.70710678) (layer "Edge.Cuts"))
+          (footprint "R" (layer "F.Cu") (at 0 0) (property "Reference" "R1")
+            (pad "1" smd rect (at 0 0)))
+          (segment (start 0 0) (end 0.1 0.1) (width 0.2) (layer "F.Cu") (net "SIG")))'''
+        self.assertEqual(K.read_placement(text)["board_mm"], [1.7071, 1.7071])
+        self.assertEqual(K.read_pads(text)["R1"]["pads"]["1"], (0.7071, 1))
+        self.assertEqual(K.read_routing(text)["segments"][0][3], (0.7071, 1))
+
+    def test_shallow_track_retains_sweep_before_coordinate_rounding(self):
+        rows = K.read_routing(kicad_board('''(net 1 "SIG")
+          (arc (start 2 5) (mid 4 5.00001) (end 6 5) (width 0.2) (layer "F.Cu") (net 1))'''))
+        self.assertAlmostEqual(rows["arcs"][0][-1], .001, places=3)
+
     def test_blind_via_never_becomes_a_through_via(self):
         path = self.source('''(net 1 "SIG")
           (via blind (at 4 4) (size 0.5) (drill 0.3) (layers "F.Cu" "In1.Cu") (net 1))''')

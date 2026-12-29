@@ -3,10 +3,12 @@ one timeout budget, and the MCP session kept on ordinary Fusion errors."""
 
 import io
 import json
+import sys
 import threading
 import time
 import types
 import unittest
+from unittest.mock import patch
 
 from fusion_mcp import builtin as B
 
@@ -44,12 +46,14 @@ class SessionLossTest(unittest.TestCase):
 
 class SessionKeptTest(unittest.TestCase):
     def test_document_ids_persist_across_operation_scripts(self):
-        load_addin()
+        addin = load_addin()
         document = object()
         activate, undo = {}, {}
-        exec(B.build_script("activate", {"kind": "board"}, False), activate)
-        expected = activate["_document_id"](document)
-        exec(B.build_script("run", {"commands": "UNDO;", "expected_document_id": expected}, False), undo)
+        with patch.dict(sys.modules, {"adsk": addin.adsk, "adsk.core": addin.adsk.core,
+                                      "adsk.electron": addin.adsk.electron}):
+            exec(B.build_script("activate", {"kind": "board"}, False), activate)
+            expected = activate["_document_id"](document)
+            exec(B.build_script("run", {"commands": "UNDO;", "expected_document_id": expected}, False), undo)
         self.assertEqual(undo["_document_id"](document), expected)
         self.assertNotEqual(undo["_document_id"](object()), expected)
 

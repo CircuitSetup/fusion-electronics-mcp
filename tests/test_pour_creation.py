@@ -43,9 +43,13 @@ class FakeSession:
         self.layers = [1, 304]
         self.inventory = None
         self.physical_names = None
+        self.pour_guards = []
 
     def hold(self, label):
         return contextlib.nullcontext()
+
+    def context(self):
+        return {"active_document": {"document_id": "pour-board"}}
 
     def snapshot(self, board=True, schematic=True):
         return snapshot(self.after if self.commands else self.before, self.layers)
@@ -66,9 +70,11 @@ class FakeSession:
                 f'<layerdef type="Signal" layer="{n}" name="{self.physical_names[i] if self.physical_names else ""}"/>'
                 for i, n in enumerate(self.layers)) + '</layerstackup>'}
         assert op == 'pours', op
+        self.pour_guards.append(args[0] if args else None)
         return {'pours': copy.deepcopy(self.after if self.commands else self.before)}
 
     def verified_write(self, editor, commands, verify, **kwargs):
+        self.write_guard = kwargs
         self.commands.append(commands)
         ok, detail = verify(snapshot(self.before, self.layers), snapshot(self.after, self.layers))
         if not ok:
@@ -160,12 +166,32 @@ class PourCreationTest(unittest.TestCase):
         self.assertIn("DISPLAY NONE 'L3'; CHANGE THERMALWIDTH 0.35", fake.commands[0])
         self.assertIn("DISPLAY NONE 'Top' 'Route2' 'L3' 'Bottom'", fake.commands[0])
 
+    def test_thermal_edit_pins_all_reads_and_dispatch_to_the_reviewed_board(self):
+        fake = FakeSession([pour()], [dict(pour(), thermal_width_mm=.35)])
+        fake.run = lambda command, editor: fake.commands.append(command)
+        with patch.object(S, 'session', fake):
+            S.set_pour_thermals.__wrapped__('GND', .35)
+        self.assertEqual(fake.pour_guards, [dict(expected_document_id='pour-board',
+                                                target_document_id='pour-board')] * 2)
+        self.assertEqual(fake.write_guard['expected_document_id'], 'pour-board')
+        self.assertIn('expected_board_sha256', fake.write_guard)
+
+    def test_thermal_edit_rejects_missing_or_collateral_changes(self):
+        other = dict(pour(), net="VCC", layer=1)
+        for after in ([other], [dict(pour(), thermal_width_mm=.35), dict(other, rank=4)]):
+            fake = FakeSession([pour(), other], after)
+            fake.run = lambda command, editor: fake.commands.append(command)
+            with self.subTest(after=after), patch.object(S, 'session', fake):
+                with self.assertRaises(WriteFailed):
+                    S.set_pour_thermals.__wrapped__('GND', .35)
+
     def test_thermal_pick_does_not_reinterpret_inventory_id_as_physical_id(self):
         target = pour(); target['layer'] = 16
         changed = copy.deepcopy(target); changed['thermal_width_mm'] = .35
         fake = self.classic_session([changed], [target])
         fake.layers = [1, 16, 303, 304]
         exported = snapshot([target], [1, 2, 303, 304])
+        exported.document_id = 'pour-board'
         fake.run = lambda command, editor: fake.commands.append(command)
         with patch.object(S, 'session', fake), patch.object(S, '_snap', return_value=exported), \
                 patch.object(S._only_layers, 'last_view', None, create=True):

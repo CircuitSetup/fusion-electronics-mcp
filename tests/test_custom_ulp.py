@@ -154,7 +154,7 @@ class CustomUlpTest(unittest.TestCase):
 
     def test_bad_readback_timeout_and_unexpected_dialog_consume_attempt(self):
         U, M = self.modules(); entry = self.register()
-        for outcome in ('wrong', 'timeout', 'dialog', 'export_failed', 'unrelated'):
+        for outcome in ('wrong', 'timeout', 'dialog', 'export_failed', 'unrelated', 'failed_batch'):
             session = FakeSession(entry); session.outcome = outcome
             directory = self.root / outcome
             result = M.preview(session, 'example', [], 'session:one', self.root / 'registry', directory)
@@ -275,6 +275,8 @@ class FakeSession:
         root.find(CHANGE['xpath']).set('x', '7' if self.outcome == 'wrong' else '6')
         if self.outcome == 'unrelated': root.find(".//element[@name='R2']").set('value', 'wrong')
         self.xml = ET.tostring(root)
+        if self.outcome == 'failed_batch':
+            return {'batch': {'success': False}}
         return {'dialogs': [{'expected': False}]} if self.outcome == 'dialog' else {}
 
 

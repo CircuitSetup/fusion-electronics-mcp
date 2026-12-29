@@ -37,8 +37,8 @@
       "properties": {
         "path": {
           "type": "string",
-          "pattern": "^(?![\\s\\S]*\\x00)(?:/|[A-Za-z]:[/\\\\]|\\\\\\\\[^\\\\]+\\\\[^\\\\]+)",
-          "description": "Absolute POSIX, Windows drive, or Windows UNC path"
+          "pattern": "^(?![\\s\\S]*\\x00)(?:/(?![/\\\\])|[A-Za-z]:[/\\\\])",
+          "description": "Absolute local path for the compiler host. Network paths are unsupported."
         },
         "sha256": {"type":"string","pattern":"^[a-fA-F0-9]{64}(?![\\s\\S])"}
       }
@@ -51,8 +51,8 @@
         "name": {"$ref":"#/$defs/identifier"},
         "path": {
           "type": "string",
-          "pattern": "^(?![\\s\\S]*\\x00)(?:/|[A-Za-z]:[/\\\\]|\\\\\\\\[^\\\\]+\\\\[^\\\\]+)",
-          "description": "Absolute POSIX, Windows drive, or Windows UNC path"
+          "pattern": "^(?![\\s\\S]*\\x00)(?:/(?![/\\\\])|[A-Za-z]:[/\\\\])",
+          "description": "Absolute local path for the compiler host. Network paths are unsupported."
         },
         "sha256": {"type":"string","pattern":"^[a-fA-F0-9]{64}(?![\\s\\S])"}
       }

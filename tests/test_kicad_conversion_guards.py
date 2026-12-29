@@ -1,4 +1,5 @@
 import copy
+import json
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -34,6 +35,19 @@ class ConversionGuardsTest(unittest.TestCase):
         for area in (KEEPOUT,'(rule_area (layers "F.Cu"))'):
             with self.subTest(area=area),self.assertRaisesRegex(ValueError,'Unsupported.*(keepout|zone|rule area)'):
                 self.convert(PAD+area)
+
+    def test_footprint_and_pad_aperture_overrides_are_rejected(self):
+        for field in ("solder_mask_margin", "solder_paste_margin", "solder_paste_margin_ratio"):
+            override = f"({field} -0.1)"
+            for body in (PAD + override, PAD[:-1] + override + ")"):
+                with self.subTest(body=body), self.assertRaisesRegex(ValueError, "Unsupported.*aperture"):
+                    self.convert(body)
+
+    def test_drill_offsets_are_not_discarded(self):
+        with self.assertRaisesRegex(ValueError, "Unsupported.*offset"):
+            self.convert(THERMAL.replace("(drill 0.2)", "(drill 0.2 (offset 0.1 0))"))
+        part, _ = self.convert(THERMAL.replace("(drill 0.2)", "(drill 0.2 (offset 0 0))"))
+        self.assertEqual(part["package"]["pads"][0]["drill"], 0.2)
 
     def test_supported_footprint_keeps_all_distinct_physical_connections(self):
         part,_=self.convert(PAD+THERMAL.replace('"41"','"42"'))
@@ -107,7 +121,8 @@ class ConversionGuardsTest(unittest.TestCase):
         part,_=self.convert(PAD)
         part['package']['pads']=[{'name':'41','x':1,'y':1,'drill':0.2,'diameter':0.6}]
         with tempfile.TemporaryDirectory() as directory:
-            L.Library(directory).add(part)
+            # Model a legacy cache entry created before validation on publication.
+            (Path(directory) / 'module.json').write_text(json.dumps(part), encoding="utf-8")
             with patch.object(S,'session') as session:
                 for operation in (lambda:S.insert_library_part('module',library_directory=directory),
                                   lambda:S.add_library_variant('module','EXISTING','NEW',library_directory=directory)):

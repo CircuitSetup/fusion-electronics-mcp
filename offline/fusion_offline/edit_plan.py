@@ -235,7 +235,10 @@ def geometry_hash(element):
     numeric={'x','y','x1','y1','x2','y2','dx','dy','width','radius','drill','diameter','size','curve','roundness','spacing'}
     def node(e):
         attrs={k:(float(v) if k in numeric else v) for k,v in e.attrib.items() if not k.endswith('urn') and k not in ('locally_modified','library_version')}
-        return [e.tag,attrs,(e.text or '').strip(),sorted([node(c) for c in e if c.tag!='description'],key=lambda x:json.dumps(x,sort_keys=True))]
+        children = [node(c) for c in e if c.tag != 'description']
+        if e.find('vertex') is None:
+            children.sort(key=lambda x: json.dumps(x, sort_keys=True))
+        return [e.tag, attrs, (e.text or '').strip(), children]
     return digest(node(element))
 
 

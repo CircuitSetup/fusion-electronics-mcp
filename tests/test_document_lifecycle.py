@@ -527,7 +527,7 @@ class LifecycleTest(unittest.TestCase):
         self.addin._ui = types.SimpleNamespace(activeWorkspace=types.SimpleNamespace(
             toolbarPanels=types.SimpleNamespace(count=0)))
         fusion = types.SimpleNamespace(Design=types.SimpleNamespace(cast=lambda p: p))
-        with patch.dict(sys.modules, {"adsk.fusion": fusion}), patch.object(self.addin.adsk, "fusion", fusion, create=True):
+        with patch.dict(sys.modules, {"adsk": self.addin.adsk, "adsk.fusion": fusion}), patch.object(self.addin.adsk, "fusion", fusion, create=True):
             with self.assertRaises(self.addin.BridgeError) as cm:
                 self.addin.op_push_3d({})
         self.assertEqual(cm.exception.code, "unsupported")

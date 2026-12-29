@@ -49,11 +49,12 @@ def _sig(root, net):
 
 
 def canonicalize_routed_signals(root, nets, **options):
+    locate = RT.pad_locator(root)
     for net in sorted(set(nets)):
         signal = _sig(root, net)
         anchors = []
         for contact in signal.findall("contactref"):
-            x, y, layers, _ = RT.pad_target(root, contact.attrib["element"], contact.attrib["pad"])
+            x, y, layers = locate(contact.attrib["element"], contact.attrib["pad"])
             anchors.extend((round(x, 4), round(y, 4), layer) for layer in layers)
         canonicalize_signal(signal, anchors, **options)
 

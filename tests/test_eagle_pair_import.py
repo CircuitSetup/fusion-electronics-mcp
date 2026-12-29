@@ -352,6 +352,8 @@ class PairImportTest(unittest.TestCase):
                 result=self.a.op_finish_eagle_pair_import({'request_id':self.args['request_id']})
                 self.assertEqual(result['status'],'state_unknown')
                 self.assertEqual(self.saves,[])
+                self.assertEqual(self.sch.read_text(), SCH)
+                self.assertEqual(self.brd.read_text(), BRD)
 
     def test_uncertain_save_is_not_submitted_twice(self):
         self.start(); self.a._launch_eagle_pair_import(self.args['request_id'])

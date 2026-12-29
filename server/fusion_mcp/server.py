@@ -1680,7 +1680,15 @@ def _jlc_from_snapshot(snap, orientation):
             else:
                 review[ref] = d
     res = bompnp.generate(snap.fab(), overrides=overrides)
-    res.orientation = {"applied": overrides or {}, "needs_review": review, "from_library": from_library}
+    applied = {}
+    for row in res.pnp:
+        ref = row.designator
+        if row.used_offsets and overrides and ref in overrides:
+            applied[ref] = overrides[ref]
+        elif row.marker_suppressed or (overrides and ref in overrides):
+            review[ref] = {"reason": "JLC_FOOTPRINT marker suppressed the correction",
+                           "correction": from_library.pop(ref, None) or overrides[ref]}
+    res.orientation = {"applied": applied, "needs_review": review, "from_library": from_library}
     return res
 
 
@@ -1769,8 +1777,20 @@ def check_jlc_orientation(refs: list[str] | None = None, fetch: bool = False) ->
 MERGE_PROMPT = r"^(Merge net segment .+ into given net .+|Connect \S+ and \S+)\?$"
 
 
-def _pin_map(sch) -> dict[tuple[str, str], str | None]:
-    return {(p.part, p.gate, p.pin): sch.net_of(p.part, p.pin, p.gate) for p in sch.pins}
+def _pin_map(sch) -> dict[tuple[str, str, str], str | None]:
+    nets = {}
+    for net in sch.nets.values():
+        for ref in net.pins:
+            key = (ref.part, ref.gate, ref.pin)
+            if nets.setdefault(key, net.name) != net.name:
+                raise ValueError(f"Pin {'.'.join(key)} belongs to multiple nets")
+    result = {}
+    for pin in sch.pins:
+        key = (pin.part, pin.gate, pin.pin)
+        if key in result:
+            raise ValueError(f"Ambiguous pin {'.'.join(key)}")
+        result[key] = nets.get(key)
+    return result
 
 
 def _resolve_pin(sch, spec: str):
@@ -1924,7 +1944,8 @@ def _add_part(device, library_name, ref, x_mm, y_mm, angle, sheet, board_x_mm, b
         new_defs = P.library_definitions(D.read_xml(after.sch_xml))
         if any(new_defs.get(r) != definition for r, definition in old_defs.items()):
             return False, "An existing component library definition changed"
-        if any(_pin_map(sch).get(pin) != net for pin, net in _pin_map(old).items()) or any(i not in sch.instances for i in old.instances):
+        new_pins = _pin_map(sch)
+        if not _pin_map(old).items() <= new_pins.items() or any(i not in sch.instances for i in old.instances):
             return False, "An existing schematic connection or placement changed"
         try:
             verify_board({'board_xml': before.board_xml.decode('utf-8') if before.board_xml is not None else None},
@@ -2026,9 +2047,15 @@ def connect_pins(net: str, pins: list[str], allow_merge: bool = False, labels: b
     it); style='labels' explicitly requests separate labeled stubs for distant block ports.
     Refuses existing-net merges unless allow_merge=true. Verifies actual wire geometry and
     linked PCB pad connections. Does not save."""
+    return _connect_pins(net, pins, allow_merge, labels, style)
+
+
+def _connect_pins(net, pins, allow_merge=False, labels=True, style="wired", *, expected_schematic_id=None):
     from fusion_offline import sch_wiring as W
     net = net.upper()
     snap = _snap(edit=True)
+    if expected_schematic_id and (snap.target_document_id or snap.document_id) != expected_schematic_id:
+        raise WriteFailed("The batch schematic document changed. No pins were connected.")
     sch = snap.schematic()
     targets = [_resolve_pin(sch, p) for p in pins]
     for t in targets:
@@ -2619,10 +2646,17 @@ def add_via(net: str, x_mm: float, y_mm: float, drill_mm: float = 0.3) -> dict:
     """Add a through via on a net at (x, y) mm. The pad diameter follows the design's restring rules."""
     def verify(before, after):
         b0, b1 = before.board(), after.board()
-        n0 = len(b0.signals[net].vias) if net in b0.signals else 0
-        s = b1.signals.get(net)
-        hit = s and any(math.isclose(v.x, x_mm, abs_tol=1e-3) and math.isclose(v.y, y_mm, abs_tol=1e-3) for v in s.vias)
-        return bool(hit and len(s.vias) == n0 + 1), f"{net} vias {n0} -> {len(s.vias) if s else 0}"
+        old = b0.signals[net].vias if net in b0.signals else []
+        new = b1.signals[net].vias if net in b1.signals else []
+        remaining = list(new)
+        for via in old:
+            if via not in remaining:
+                return False, f"{net}: an existing via changed"
+            remaining.remove(via)
+        hit = (len(remaining) == 1 and _matches_via(remaining[0], x_mm, y_mm, drill_mm, None)
+               and D.via_span(b1.copper_layers, remaining[0].extent) == tuple(b1.copper_layers))
+        return hit, (f"{net} vias {len(old)} -> {len(new)}" if hit else
+                     f"{net}: expected one new Auto through via at ({x_mm}, {y_mm}), drill {drill_mm} mm")
     after, detail = session.verified_write("board", C.add_via(net, x_mm, y_mm, drill_mm), verify, schematic=False)
     return {"ok": True, "detail": detail}
 
@@ -2853,16 +2887,17 @@ def route_pair(p_net: str, n_net: str, centreline_mm: list[list[float]], width_m
         net = plan[side]["net"]
         for t in plan[side]["traces"]:
             pts = [tuple(q) for q in t["points"]]
-            cmds.append(C.add_trace(net, wmap[t["layer"]], t.get("width", width_mm), pts))
-            checks.append((net, t["layer"], pts))
+            width = t.get("width", width_mm)
+            cmds.append(C.add_trace(net, wmap[t["layer"]], width, pts))
+            checks.append((net, t["layer"], pts, width))
         for vx, vy in plan[side]["vias"]:
             cmds.append(C.add_via(net, vx, vy, plan["via_drill_mm"], via_diameter_mm))
     vias = [(plan[s]["net"], v) for s in ("p", "n") for v in plan[s]["vias"]]
 
     def verify(before, after):
         bad = []
-        for net, wl, pts in checks:
-            missing, _ = _uncovered(after, net, wl, pts)
+        for net, wl, pts, width in checks:
+            missing, _ = _uncovered(after, net, wl, pts, width_mm=width)
             if missing:
                 bad.append(f"{net} not covered near {missing[:2]}")
         b = after.board()
@@ -3392,7 +3427,8 @@ def lay_bus(nets: list[str], path_mm: list[list[float]], pitch_mm: float = 0.6, 
                                             for ln in plan["lanes"]] + ["SET WIRE_BEND 1;"]
 
     def verify(before, after):
-        bad = [ln["net"] for ln in plan["lanes"] if _uncovered(after, ln["net"], lay, ln["points"])[0]]
+        bad = [ln["net"] for ln in plan["lanes"]
+               if _uncovered(after, ln["net"], lay, ln["points"], width_mm=width_mm)[0]]
         return not bad, (f"{len(plan['lanes'])} lanes laid" if not bad else f"lanes not as drawn: {bad}")
     after, detail = session.verified_write("board", " ".join(cmds), verify, schematic=False, **snap.write_options())
     out.update(written=True, detail=detail)
@@ -3706,11 +3742,13 @@ def _ensure_view() -> None:
         session.run("DISPLAY NONE " + " ".join(C.layer_token(_command_layer(l, inventory=inventory)) for l in want if l not in _NO_DISPLAY) + ";", "board")
 
 
-def _routing_layers(root) -> tuple[dict, dict]:
+def _routing_layers(root, guard=None) -> tuple[dict, dict]:
     """Export -> physical IDs and names; refuse incomplete multilayer mapping."""
     from fusion_offline import stackup as ST
     classic = D.parse_board_design(root).copper_layers
-    st = ST.parse_stackup(session.bridge.call('design_rules', timeout=60)['xml'])
+    rules = (session.bridge.call('design_rules', guard, timeout=60) if guard
+             else session.bridge.call('design_rules', timeout=60))
+    st = ST.parse_stackup(rules['xml'])
     native = [c.number for c in st.copper] if st else []
     if len(native) != len(classic) or len(set(native)) != len(native) or None in native:
         raise ValueError('Native/export copper stack mismatch; cannot safely map routing layers')
@@ -3804,20 +3842,23 @@ def _route_layer(root, layer):
     raise ValueError('Choose any/top/bottom/innerN or a configured export copper layer')
 
 
-def _inventory_layer(layer) -> dict:
+def _inventory_layer(layer, snap=None) -> dict:
     """Live API inventory entry, separate from export and physical stack IDs."""
-    root = D.read_xml(_snap(schematic=False).board_xml)
-    mapping, physical_names = _routing_layers(root)
+    guard = ({"expected_document_id": snap.document_id,
+              "target_document_id": snap.target_document_id or snap.document_id} if snap else None)
+    root = D.read_xml((snap or _snap(schematic=False)).board_xml)
+    mapping, physical_names = _routing_layers(root, guard) if guard else _routing_layers(root)
     native = _native_layer(layer, mapping=mapping)
     exported = next(e for e, n in mapping.items() if n == native)
-    inventory = session.bridge.call('layers', timeout=60)['layers']
+    inventory = (session.bridge.call('layers', guard, timeout=60) if guard
+                 else session.bridge.call('layers', timeout=60))['layers']
     name = _mapped_layer_names(mapping, inventory, {exported}, physical_names=physical_names)[exported]
     return next(row for row in inventory if row['name'] == name)
 
 
-def _write_layer(layer) -> str:
+def _write_layer(layer, snap=None) -> str:
     """CLI selector, separate from export geometry and physical stack IDs."""
-    return _inventory_layer(layer)['name']
+    return _inventory_layer(layer, snap)['name']
 
 
 def _native_layer(layer, *, mapping=None) -> int:
@@ -4050,29 +4091,53 @@ def set_pour_thermals(net: str, width_mm: float, layer: str | int | None = None)
     """Set the thermal-relief spoke width of a net's existing pours (all its pours, or one layer).
     Each pour is picked on its outline with the other copper layers hidden, then the view is
     restored."""
-    pours = [p for p in session.bridge.call("pours", timeout=60)["pours"] if p["net"] == net]
-    wl = _inventory_layer(layer)['number'] if layer is not None else None
-    if layer is not None:
-        pours = [p for p in pours if p["layer"] == wl]
-    if not pours:
-        raise KeyError(f"no pours on {net}" + (f" layer {layer}" if layer is not None else ""))
-    cmds = []
-    for p in pours:
-        if len(p["outline"]) < 2:
-            raise ValueError(f"cannot read the outline of the {net} pour on layer {p['layer']}")
-        (xa, ya), (xb, yb) = p["outline"][0], p["outline"][1]
-        pre, post = _only_layers([p["layer"]])
-        cmds.append(f"{pre} CHANGE THERMALWIDTH {C.n(width_mm)} {C.pt((xa + xb) / 2, (ya + yb) / 2)}; {post}")
-    try:
-        session.run(" ".join(cmds), "board")
-    finally:
-        _ensure_view()
-    now = [p for p in session.bridge.call("pours", timeout=60)["pours"] if p["net"] == net
-           and (layer is None or p["layer"] == wl)]
-    bad = [p["layer"] for p in now if abs(p["thermal_width_mm"] - width_mm) > 1e-3]
-    if bad:
-        raise WriteFailed(f"thermal width not applied on layer(s) {bad}")
-    return {"ok": True, "pours": [{"layer": p["layer"], "thermal_width_mm": p["thermal_width_mm"]} for p in now]}
+    if not math.isfinite(width_mm) or width_mm <= 0:
+        raise ValueError("Thermal width must be positive and finite")
+    with session.bridge.lock.hold("set pour thermal widths"):
+        snap = _snap(schematic=False, edit=True)
+        target = snap.target_document_id or snap.document_id
+        guard = {"expected_document_id": snap.document_id, "target_document_id": target}
+        original = session.bridge.call("pours", guard, timeout=60)["pours"]
+        wl = _inventory_layer(layer, snap)["number"] if layer is not None else None
+
+        def selected(p):
+            return p["net"] == net and (wl is None or p["layer"] == wl)
+
+        pours = [p for p in original if selected(p)]
+        if not pours:
+            raise KeyError(f"no pours on {net}" + (f" layer {layer}" if layer is not None else ""))
+        cmds = []
+        current_layer = pours[0]["layer"]
+        for p in pours:
+            if len(p["outline"]) < 2:
+                raise ValueError(f"cannot read the outline of the {net} pour on layer {p['layer']}")
+            if current_layer != p["layer"]:
+                current_layer = p["layer"]
+                cmds.append(_layer_selection([current_layer], guard)[0])
+            (xa, ya), (xb, yb) = p["outline"][:2]
+            cmds.append(f"CHANGE THERMALWIDTH {C.n(width_mm)} {C.pt((xa + xb) / 2, (ya + yb) / 2)};")
+
+        result = []
+
+        def verify(before, after):
+            read_guard = dict(guard, expected_document_id=target)
+            remaining = list(session.bridge.call("pours", read_guard, timeout=60)["pours"])
+            for old in original:
+                if not selected(old):
+                    if old not in remaining:
+                        return False, "An unrelated pour changed"
+                    remaining.remove(old)
+                    continue
+                match = next((p for p in remaining if abs(p["thermal_width_mm"] - width_mm) <= .001
+                              and dict(p, thermal_width_mm=old["thermal_width_mm"]) == old), None)
+                if match is None:
+                    return False, f"Thermal width or outline mismatch on layer {old['layer']}"
+                remaining.remove(match)
+                result.append({k: match[k] for k in ("layer", "thermal_width_mm")})
+            return not remaining, "Unexpected extra pours" if remaining else "Thermal widths verified"
+
+        _verified_pick_write(snap, [pours[0]["layer"]], " ".join(cmds), verify)
+        return {"ok": True, "pours": result}
 
 
 @tool(ADDITIVE)
@@ -4364,33 +4429,44 @@ def delete_copper(net: str, vias: list[list[float]] | None = None,
     properly, delete it here and add_pour it again. Each deletion is verified: exactly the
     listed copper goes, parts stay put."""
     snap = _snap(schematic=False, edit=True)
-    for px, py in pours or []:
-        root = D.read_xml(snap.board_xml)
-        sig_el = next((s for s in root.iter("signal") if s.get("name") == net), None)
-        hit, best = None, 0.15
-        for pg in (sig_el.findall("polygon") if sig_el is not None else []):
-            pts = [(float(v.get("x")), float(v.get("y"))) for v in pg.findall("vertex")]
-            for (x1, y1), (x2, y2) in zip(pts, pts[1:] + pts[:1]):
-                vx, vy = x2 - x1, y2 - y1
-                L = vx * vx + vy * vy
-                t = 0 if L == 0 else max(0.0, min(1.0, ((px - x1) * vx + (py - y1) * vy) / L))
-                # the export holds the outline inset by half its width, so click on that line
-                # (a plain DELETE on a polygon edge only removes a corner, Shift deletes the polygon)
-                d = math.hypot(px - x1 - t * vx, py - y1 - t * vy)
-                if d < best:
-                    hit, best, click = int(pg.get("layer")), d, (x1 + t * vx, y1 + t * vy)
-        if hit is None:
-            raise ValueError(f"no {net} pour has an outline through ({px}, {py})")
-        wl = _write_layer(hit)
-        count = lambda sn: sn.board().signals[net].polygons
-        copper = lambda sn: (len(sn.board().signals[net].wires), len(sn.board().signals[net].vias))
 
-        def verify_pour(before, after):
-            same_parts = [(e.name, e.x, e.y) for e in before.fab().elements] == \
-                         [(e.name, e.x, e.y) for e in after.fab().elements]
-            ok = count(after) == count(before) - 1 and copper(after) == copper(before) and same_parts
-            return ok, f"{net} pours {count(before)} -> {count(after)}"
-        snap, _ = _verified_pick_write(snap, [wl], f"DELETE (S {C.pt(*click)[1:]};", verify_pour)
+    def remove_verified(board, layers, commands):
+        expected = _board_signature(board)
+
+        def verify(before, after):
+            if _board_signature(_authored_board(after)) != expected:
+                return False, f"{net}: deleted copper differs from request or other geometry changed"
+            return True, f"Verified exact copper removal on {net}"
+
+        return _verified_pick_write(snap, layers, commands, verify)[0]
+
+    for px, py in pours or []:
+        board = _authored_board(snap)
+        hits = []
+        for signal in board.findall("./signals/signal"):
+            for pg in signal.findall("polygon"):
+                pts = [(float(v.get("x")), float(v.get("y"))) for v in pg.findall("vertex")]
+                best = .15
+                click = None
+                for (x1, y1), (x2, y2) in zip(pts, pts[1:] + pts[:1]):
+                    vx, vy = x2 - x1, y2 - y1
+                    length2 = vx * vx + vy * vy
+                    t = 0 if not length2 else max(0., min(1., ((px - x1) * vx + (py - y1) * vy) / length2))
+                    d = math.hypot(px - x1 - t * vx, py - y1 - t * vy)
+                    if d < best:
+                        best, click = d, (x1 + t * vx, y1 + t * vy)
+                if click is not None:
+                    hits.append((signal, pg, click))
+        candidates = [h for h in hits if h[0].get("name") == net]
+        if not candidates:
+            raise ValueError(f"no {net} pour has an outline through ({px}, {py})")
+        signal, polygon, click = candidates[0]
+        layer = polygon.get("layer")
+        if len(candidates) != 1 or sum(pg.get("layer") == layer for _, pg, _ in hits) != 1:
+            raise ValueError(f"ambiguous pour selection at ({px}, {py})")
+        signal.remove(polygon)
+        # Shift deletes the complete polygon. A plain DELETE removes only a corner.
+        snap = remove_verified(board, [_write_layer(int(layer), snap)], f"DELETE (S {C.pt(*click)[1:]};")
     sig = snap.board().signals.get(net)
     if sig is None:
         raise KeyError(f"no net {net!r}")
@@ -4403,7 +4479,7 @@ def delete_copper(net: str, vias: list[list[float]] | None = None,
             (near(w.x1, x2) and near(w.y1, y2) and near(w.x2, x1) and near(w.y2, y1)))), None)
         if w is None:
             raise ValueError(f"no {net} segment from ({x1}, {y1}) to ({x2}, {y2})")
-        wl = _write_layer(w.layer)
+        wl = _write_layer(w.layer, snap)
         # click near the end fewer other wires and vias meet, so the pick cannot land on a neighbour
         meets = lambda x, y: sum(1 for o in sig.wires if o is not w and o.layer != 19 and (
             (near(o.x1, x) and near(o.y1, y)) or (near(o.x2, x) and near(o.y2, y)))) +             sum(1 for v in sig.vias if near(v.x, x) and near(v.y, y))
@@ -4413,19 +4489,24 @@ def delete_copper(net: str, vias: list[list[float]] | None = None,
         sig = snap.board().signals[net]
         done["segments"].append([w.x1, w.y1, w.x2, w.y2])
     if vias:
-        have = {(round(v.x, 3), round(v.y, 3)) for v in sig.vias}
+        board = _authored_board(snap)
         want = {(round(x, 3), round(y, 3)) for x, y in vias}
-        if want - have:
-            raise ValueError(f"no {net} via at {sorted(want - have)}")
-        cmd = " ".join(f"DELETE {C.pt(x, y)};" for x, y in want)
-        key = lambda sn: {(round(v.x, 3), round(v.y, 3)) for v in sn.board().signals[net].vias}
-
-        def verify(before, after):
-            gone = key(before) - key(after)
-            same_parts = [(e.name, e.x, e.y) for e in before.fab().elements] == \
-                         [(e.name, e.x, e.y) for e in after.fab().elements]
-            return gone == want and same_parts, f"removed {len(gone)} of {len(want)} {net} vias"
-        _verified_pick_write(snap, [18], cmd, verify)
+        matches = {}
+        for signal in board.findall("./signals/signal"):
+            for via in signal.findall("via"):
+                point = (round(float(via.get("x")), 3), round(float(via.get("y")), 3))
+                if point in want:
+                    if point in matches:
+                        raise ValueError(f"ambiguous via selection at {point}")
+                    matches[point] = (signal, via)
+        commands = []
+        for point in sorted(want):
+            if point not in matches or matches[point][0].get("name") != net:
+                raise ValueError(f"no {net} via at {point}")
+            signal, via = matches[point]
+            signal.remove(via)
+            commands.append(f"DELETE {C.pt(float(via.get('x')), float(via.get('y')))};")
+        remove_verified(board, [18], " ".join(commands))
         done["vias"] = sorted(want)
     return {"ok": True, "net": net, "deleted": done}
 
@@ -4488,11 +4569,15 @@ def attach_3d_model(package: str, step_path: str, offset_mm: list[float] | None 
     Refused on Fusion builds known to crash in Create 3D Package (see CRASHING_3D_BUILDS) unless
     accept_crash_risk=true: save the library first, since a crash loses unsaved library edits."""
     _check_3d_build(accept_crash_risk)
-    if name is None:
-        name = _next_3d_name(package)
+    active = session.context()
+    document_id = (active.get("active_document") or {}).get("document_id")
+    if active.get("active_editor") != "library" or not document_id:
+        raise WriteFailed("Activate the exact library before attaching a 3D model")
+    name = _next_3d_name(package, document_id, name)
     res = session.bridge.call("create_package3d", {"package": package, "step_path": step_path,
                                                     "offset_mm": offset_mm, "rotation_deg": rotation_deg,
                                                     "folder": folder, "doc_name": name,
+                                                    "expected_document_id": document_id,
                                                     "require_up": not allow_below_board},
                               timeout=300, answers=[(r"If you don't save", "Save")])
     mb, pb = res.get("model_bbox_mm"), res.get("pad_bbox_mm")
@@ -4507,7 +4592,7 @@ def attach_3d_model(package: str, step_path: str, offset_mm: list[float] | None 
         if not overlap:
             res["warning"] = "the model does not overlap the pads; check offset/rotation before using it"
     linked = [n for d in res.get("devices", []) for n in d["packages3d"]]
-    if not linked or (name and name not in linked and res["package"] not in linked):
+    if (name or package) not in linked:
         raise WriteFailed(f"the 3D package was created but is not linked to {package}: {res}")
     return {"ok": True, **res, "next": "save_design; then on each board update_from_libraries(refresh_parts=[...]) and push_3d"}
 
@@ -4521,24 +4606,30 @@ CRASHING_3D_BUILDS = {"2706.1.14": "Create 3D Package crashes Fusion (heap corru
 
 
 def _check_3d_build(accept_crash_risk: bool) -> None:
+    if accept_crash_risk:
+        return
     try:
         ver = str(session.bridge.call("ping", {}, timeout=15).get("fusion_version") or "")
-    except Exception:
-        return
+    except (BridgeOpError, BridgeUnavailable, OSError, ValueError) as exc:
+        raise ValueError("Could not verify the Fusion version before attaching a 3D model") from exc
+    if not ver:
+        raise ValueError("Could not verify the Fusion version before attaching a 3D model")
     hit = next((why for b, why in CRASHING_3D_BUILDS.items() if ver.startswith(b)), None)
-    if hit and not accept_crash_risk:
+    if hit:
         raise ValueError(f"Fusion {ver}: {hit}. Not attaching a 3D model; save the library and attach it "
                          "by hand, update Fusion, or pass accept_crash_risk=true after saving")
 
 
-def _next_3d_name(package: str) -> str | None:
+def _next_3d_name(package: str, document_id: str, requested: str | None = None) -> str | None:
     """None (use the package name) for a package without a 3D model yet, else the next free
     <package>_V<n>."""
-    try:
-        devs = session.bridge.call("lib_device3d", {"match": package}, timeout=60).get("devices", [])
-    except Exception:
-        return None
+    devs = session.bridge.call("lib_device3d", {"match": package, "expected_document_id": document_id},
+                               timeout=60)["devices"]
     names = {n for d in devs if d.get("package", "").upper() == package.upper() for n in d.get("packages3d", [])}
+    if requested is not None:
+        if not requested.strip() or requested.strip().upper() in {n.upper() for n in names}:
+            raise WriteFailed("A replacement 3D package needs a new, nonempty name")
+        return requested
     if not names:
         return None
     vers = [int(m.group(1)) for n in names if (m := re.match(re.escape(package) + r"_V(\d+)$", n, re.I))]
@@ -4905,6 +4996,11 @@ def autoroute(nets: list[str] | None = None, engine: str = "fusion", timeout_s: 
     # another session cannot act on Fusion in between
     lock = getattr(session.bridge, "lock", None)
     with (lock.hold("autoroute") if lock else contextlib.nullcontext()):
+        if AR.dg.supported():
+            try:
+                AR.require_idle(session.bridge)
+            except AR.AutorouteStateUnknown as ex:
+                return {"ok": False, "status": "state_unknown", "message": str(ex), "settings_backup": None}
         source, target = session.edit_target("board")
         board_id = target["document_id"]
         if DR.bound(session, document=target):
@@ -4955,6 +5051,8 @@ def autoroute(nets: list[str] | None = None, engine: str = "fusion", timeout_s: 
             try:
                 if not rewind or not reverse_no_op_swap(before):
                     settings(f"AUTO LOAD {C.q(saved)};")
+                    if not original_settings_active():
+                        raise WriteFailed("Read-back differs from the original settings")
             except (BridgeOpError, BridgeUnavailable, WriteFailed, OSError) as ex:
                 raise WriteUncertain(f"Could not confirm settings restore on board {board_id}. "
                                      f"Original settings retained at {saved}: {ex}") from ex
@@ -5155,7 +5253,14 @@ def import_netlist_from_kicad(pcb_path: str, part_map: dict[str, str], sheet: in
         if unmapped and not dry_run:
             raise ValueError(f"no part_map entry for {unmapped} (map their refdes or footprint)")
         return {"ok": True, "applied": False, **plan}
-    sch = _snap(board=False).schematic()
+    with session.bridge.lock.hold("import grid netlist"):
+        target_id = session.activate_target("schematic")["document_id"]
+        return _import_grid(parts, nets, names, part_map, sheet, plan, target_id)
+
+
+def _import_grid(parts, nets, names, part_map, sheet, plan, target_id):
+    sch = session.snapshot(board=False, expected_document_id=target_id, editor="schematic",
+                           target_document_id=target_id).schematic()
     # rows inside the frame, tallest parts first; heights from pin counts (2.54 mm per pin pair)
     order = sorted(parts, key=lambda r: -len(parts[r]["pads"]))
     x, y, row_h, placed = 25.4, 254.0, 0.0, []
@@ -5167,7 +5272,8 @@ def import_netlist_from_kicad(pcb_path: str, part_map: dict[str, str], sheet: in
             x, y, row_h = 25.4, y - row_h - 12.7, 0.0
         if r not in sch.parts:
             dev, _, lib = (part_map.get(r) or part_map[parts[r]["footprint"]]).partition("@")
-            add_part(dev, lib, r, round(x / 2.54) * 2.54, round((y - h / 2) / 2.54) * 2.54, 0, sheet)
+            _add_part(dev, lib, r, round(x / 2.54) * 2.54, round((y - h / 2) / 2.54) * 2.54,
+                      0, sheet, None, None, False, expected_schematic_id=target_id)
             placed.append(r)
         x += w + 12.7
         row_h = max(row_h, h)
@@ -5175,9 +5281,9 @@ def import_netlist_from_kicad(pcb_path: str, part_map: dict[str, str], sheet: in
     for net, refs in sorted(nets.items()):
         name = names[net]
         try:
-            connect_pins(name, [f"{r}.{p}" for r, p in refs], style='labels')
+            _connect_pins(name, [f"{r}.{p}" for r, p in refs], style='labels', expected_schematic_id=target_id)
             done.append(name)
-        except ToolError as ex:
+        except (ValueError, KeyError, ToolError) as ex:
             failed[name] = str(ex)[:300]
     return {"ok": not failed, "applied": True, **plan, "placed": placed, "nets_connected": len(done),
             "failed_nets": failed}
@@ -5656,6 +5762,8 @@ def insert_library_part(part_id: str, library_directory: str | None = None) -> d
     exp = (len(want.get("smds", [])), len(want.get("pads", [])), len(want.get("holes", [])))
     if (got_smd, got_pad, got_hole) != exp:
         raise WriteFailed(f"package has smd/pad/hole {got_smd}/{got_pad}/{got_hole}, expected {exp[0]}/{exp[1]}/{exp[2]}")
+    if not same_package(pk, want):
+        raise WriteFailed(f"Package {want['name']} pad, hole or slot geometry differs from the requested footprint")
     pads = pk.findall("smd") + pk.findall("pad")
     from .library import deviceset_info, symbol_units
     want_conn = {(gate.upper(), p["name"].upper()): sorted(str(p["pad"]).upper().split())
@@ -5718,11 +5826,16 @@ def add_library_variant(part_id: str, deviceset: str, variant: str, pin_map: dic
                          "pads; rename this part's package")
     session.run_script(variant_script(part, deviceset, variant, connects, technologies,
                                       reuse_package=have is not None), "library", expected_document_id=library_id)
-    after = deviceset_info(D.read_xml(session.export("library", expected_document_id=library_id)), deviceset)
+    readback = D.read_xml(session.export("library", expected_document_id=library_id))
+    after = deviceset_info(readback, deviceset)
     session.require_active(library_id)
-    got = next((v for v in after["variants"] if up(v["variant"]) == up(variant)), None)
+    got = next((v for v in after["variants"] if up(v["variant"]) == up(variant)), None) if after else None
     if got is None:
         raise WriteFailed(f"variant {variant!r} was not created in {deviceset}")
+    want = part.data["package"]
+    packages = [e for e in readback.iter("package") if up(e.get("name")) == up(want["name"])]
+    if up(got["package"]) != up(want["name"]) or len(packages) != 1 or not same_package(packages[0], want):
+        raise WriteFailed(f"Variant {variant!r} package identity or geometry differs from {want['name']}")
     norm = lambda m: {k: sorted(v.split()) for k, v in m.items()}
     if norm(got["connects"]) != norm(connects):
         raise WriteFailed(f"pin-pad connections are {got['connects']}, expected {connects}")
@@ -5780,16 +5893,26 @@ def update_from_libraries(refresh_parts: list[str] | None = None) -> dict:
     "J9"]) re-pulls those parts' devices from their library with REPLACE, accepting Fusion's
     "a different version of device set ... update?" question (every part of that device follows).
     Returns the attribute changes and every part's 3D model afterwards, listing parts with none."""
+    with session.bridge.lock.hold("update from libraries"):
+        return _update_from_libraries(refresh_parts, session.activate_target("board")["document_id"])
+
+
+def _update_from_libraries(refresh_parts, board_id):
+    guard = {"expected_document_id": board_id}
+    board_guard = dict(guard, target_document_id=board_id)
+
+    def snapshot(schematic=False):
+        return session.snapshot(schematic=schematic, editor="board", **board_guard)
+
     def attrs(sn):
         root = D.read_xml(sn.board_xml)
         return {e.get("name"): {a.get("name"): a.get("value") for a in e.iterfind("attribute")}
                 for e in root.iterfind(".//board/elements/element")}
-    session.activate("board")
-    before = attrs(_snap(schematic=False))
-    session.bridge.call("update_libraries", {}, timeout=300)
+    before = attrs(snapshot())
+    session.bridge.call("update_libraries", guard, timeout=300)
     refreshed, unexpected = [], []
     if refresh_parts:
-        snap = _snap(schematic=True)
+        snap = snapshot(schematic=True)
         broot, sroot = D.read_xml(snap.board_xml), D.read_xml(snap.sch_xml)
         els = {e.get("name"): e for e in broot.iterfind(".//board/elements/element")}
         parts = {p.get("name"): p for p in sroot.iterfind(".//parts/part")}
@@ -5799,22 +5922,26 @@ def update_from_libraries(refresh_parts: list[str] | None = None) -> dict:
                 raise ValueError(f"no part {ref!r} on the board and schematic")
             spec = f"{p.get('deviceset')}{p.get('device') or ''}@{p.get('library')}"
             mirrored = (e.get("rot") or "").startswith("M")
-            pre, post = _only_layers([24 if mirrored else 23])     # pick the part by its origin
+            pre, post, visible = _layer_selection([24 if mirrored else 23], board_guard)
             res = session.bridge.call("run", {"commands": f"GRID MM; {pre} REPLACE {C.q(spec)} "
                                                           f"{C.pt(float(e.get('x')), float(e.get('y')))}; {post}",
-                                              "editor": "board"}, timeout=300,
+                                              "editor": "board", **guard}, timeout=300,
                                       answers=[(r"already present in this file and needs to be updated", "Yes")])
-            _ensure_view()
+            layers = session.bridge.call("layers", board_guard, timeout=60)["layers"]
+            if {l["number"] for l in layers if l["visible"]} - _NO_DISPLAY != set(visible) - _NO_DISPLAY:
+                session.run(post, "board", **guard)
+            if (res.get("batch") or {}).get("success") is False:
+                raise WriteFailed(f"Fusion rejected REPLACE for {ref}: {res['batch'].get('failed')}")
             refreshed.append({"part": ref, "device": spec, "messages": res.get("messages")})
             unexpected += [f"{d.get('title')}: {d.get('text')}"[:160] for d in res.get("dialogs") or []
                            if not d.get("expected") and d.get("title") != "REPLACE"]
-    after = attrs(_snap(schematic=False))
+    after = attrs(snapshot())
     changed = {ref: {k: v for k, v in a.items() if before.get(ref, {}).get(k) != v}
                for ref, a in after.items() if a != before.get(ref)}
     out = {"ok": not unexpected, "parts_changed": len(changed), "changes": changed, "refreshed": refreshed,
            "unexpected_dialogs": unexpected}
     try:
-        els3d = session.bridge.call("elements3d", {}, timeout=60)["elements"]
+        els3d = session.bridge.call("elements3d", guard, timeout=60)["elements"]
         out["models"] = {e["name"]: e["package3d"] for e in els3d}
         out["parts_without_3d_model"] = sorted(e["name"] for e in els3d if not e["package3d"])
     except Exception as ex:                      # add-in older than 0.13

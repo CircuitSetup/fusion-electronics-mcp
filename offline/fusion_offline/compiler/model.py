@@ -74,8 +74,9 @@ def _asset(asset, field, *, library=False):
     _object(asset, field, "name path sha256" if library else "path sha256")
     path = asset["path"]
     if (not isinstance(path, str) or "\x00" in path
+            or path.replace("\\", "/").startswith("//")
             or not (PureWindowsPath(path).is_absolute() or PurePosixPath(path).is_absolute())):
-        raise ValueError(f"{field}.path must be absolute")
+        raise ValueError(f"{field}.path must be an absolute local path")
     sha = asset["sha256"]
     if not isinstance(sha, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", sha):
         raise ValueError(f"{field}.sha256 must be a 64-hex SHA-256")

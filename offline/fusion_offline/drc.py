@@ -49,11 +49,12 @@ def _same_kind(err: dict) -> tuple:
     return (kind(err), str(err.get("description") or ""), str(err.get("layer") or ""))
 
 
-def diff(before: list[dict], after: list[dict], top: int = 5, pair_moved: bool = False) -> dict:
+def diff(before: list[dict], after: list[dict], top: int = 5, pair_moved: bool = False,
+         *, boards=None) -> dict:
     """New and fixed errors between two DRC runs, grouped by type, with up to `top` locations
-    per type; airwires as counts. pair_moved: an unsigned error that is gone and an unsigned one
-    of the same type, description and layer that appeared count as one error that moved (with
-    the part or trace a write moved), not as fixed + new; they are counted under "moved"."""
+    per type and airwires as counts. pair_moved alone is an advisory heuristic.
+    For verified writes, boards limits pairing to errors at the same component's
+    old and new origins, with a unique component at each position."""
     def unmatched(errors, other):
         remaining = Counter(key(e) for e in other if not is_airwire(e))
         out = []
@@ -73,26 +74,37 @@ def diff(before: list[dict], after: list[dict], top: int = 5, pair_moved: bool =
     fixed, _ = unmatched(before, after)
     moved = 0
     if pair_moved:
-        def count(errs):
-            n: dict[tuple, int] = {}
-            for e in errs:
-                if not e.get("signature"):
-                    n[_same_kind(e)] = n.get(_same_kind(e), 0) + 1
-            return n
-        cn, cf = count(new), count(fixed)
-        pairs = {k: min(cn[k], cf.get(k, 0)) for k in cn}
+        def origins(board):
+            refs = {}
+            for element in board.elements:
+                xy = (element.x, element.y)
+                refs[xy] = element.name if xy not in refs else None
+            return refs
+
+        def movement_key(error, refs):
+            if error.get("signature"):
+                return None
+            if refs is None:
+                return _same_kind(error)
+            ref = refs.get((error.get("x_mm"), error.get("y_mm")))
+            return (_same_kind(error), ref) if ref else None
+
+        old, current = map(origins, boards) if boards else (None, None)
+        old_keys = [movement_key(e, old) for e in fixed]
+        new_keys = [movement_key(e, current) for e in new]
+        pairs = Counter(old_keys) & Counter(new_keys)
+        pairs.pop(None, None)
         moved = sum(pairs.values())
 
-        def drop(errs):
-            left, out = dict(pairs), []
-            for e in errs:
-                k = _same_kind(e)
-                if not e.get("signature") and left.get(k):
+        def drop(errs, keys):
+            left, out = pairs.copy(), []
+            for e, k in zip(errs, keys):
+                if left[k]:
                     left[k] -= 1
                 else:
                     out.append(e)
             return out
-        new, fixed = drop(new), drop(fixed)
+        new, fixed = drop(new, new_keys), drop(fixed, old_keys)
     groups = {}
     for e in new:
         g = groups.setdefault(kind(e), {"count": 0, "at": [], "description": e.get("description")})

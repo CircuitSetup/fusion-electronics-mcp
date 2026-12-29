@@ -233,9 +233,26 @@ def _restrict_shape(shape, stack, source_ref=None, transform=lambda x, y: (x, y)
         raise UnverifiedGeometry(f'{source_ref or "board"}: unverified restrict geometry: {error}') from None
 
 
+def _restrict_circle(node, stack, source_ref=None, transform=lambda x, y: (x, y), mirror=False):
+    try:
+        if len(node) or _f(node, "width") != 0:
+            raise ValueError("restrict circle must be a filled disk")
+        x, y, radius = (float(node.attrib[key]) for key in ("x", "y", "radius"))
+        if radius <= 0 or not all(math.isfinite(v) for v in (x, y, radius)):
+            raise ValueError("restrict circle needs finite coordinates and a positive radius")
+        layer = int(node.attrib["layer"])
+        layers = _restrict_layers(layer, stack, mirror, node.get("restrictlayers"))
+        return Obstacle("circle", None, True, (*transform(x, y), radius), layers,
+                        restrict_layer=layer, source_ref=source_ref)
+    except (ValueError, KeyError) as error:
+        raise UnverifiedGeometry(f"{source_ref or 'board'}: unverified restrict circle: {error}") from None
+
+
 def board_obstacles(root: ET.Element, *, checkpoint=None) -> tuple[list[Obstacle], dict, list[tuple[float, float, float, float]]]:
     """(obstacles, rules, outline segments) from a board XML root."""
     board = root.find("./drawing/board")
+    if board.find("./plain/*[@layer='46']") is not None:
+        raise UnverifiedGeometry("Unsupported board geometry on the Milling layer")
     from .annular import copper as annular_copper, via_copper
     from .design import parse_board_design
     design = parse_board_design(root)
@@ -291,6 +308,8 @@ def board_obstacles(root: ET.Element, *, checkpoint=None) -> tuple[list[Obstacle
             continue
         ang, mir = parse_rot(el.get("rot"))
         ex, ey = _f(el, "x"), _f(el, "y")
+        if pk.find("./*[@layer='46']") is not None:
+            raise UnverifiedGeometry(f"{el.get('name')}: unsupported package geometry on the Milling layer")
         for smd in pk.iterfind("smd"):
             if checkpoint:
                 checkpoint()
@@ -343,6 +362,12 @@ def board_obstacles(root: ET.Element, *, checkpoint=None) -> tuple[list[Obstacle
             if polygon.get('layer') in ('41', '42', '43'):
                 obs.append(_restrict_polygon(polygon, stack, el.get('name'),
                            lambda x, y: _xf(x, y, ex, ey, ang, mir), mir, checkpoint=checkpoint))
+        for circle in pk.findall("circle"):
+            if checkpoint:
+                checkpoint()
+            if circle.get("layer") in ("41", "42", "43"):
+                obs.append(_restrict_circle(circle, stack, el.get("name"),
+                           lambda x, y: _xf(x, y, ex, ey, ang, mir), mir))
     outline = []
     for w in board.iterfind("./plain/wire"):
         if checkpoint:
@@ -356,14 +381,8 @@ def board_obstacles(root: ET.Element, *, checkpoint=None) -> tuple[list[Obstacle
     for c in board.iterfind("./plain/circle"):
         if checkpoint:
             checkpoint()
-        if c.get("layer") in ("41", "42", "43") and _f(c, "width") == 0:
-            layer = int(c.attrib["layer"])
-            try:
-                layers = _restrict_layers(layer, stack, mask=c.get("restrictlayers"))
-            except ValueError as error:
-                raise UnverifiedGeometry(f"board: unverified restrict circle: {error}") from None
-            obs.append(Obstacle("circle", None, True, (_f(c, "x"), _f(c, "y"), _f(c, "radius")),
-                                layers, restrict_layer=layer))
+        if c.get("layer") in ("41", "42", "43"):
+            obs.append(_restrict_circle(c, stack))
     for shape in list(board.findall('./plain/rectangle')) + list(board.findall('./plain/polygonshape')):
         if checkpoint:
             checkpoint()

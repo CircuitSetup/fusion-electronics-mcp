@@ -181,7 +181,8 @@ class DatasheetPartTest(unittest.TestCase):
     def test_insert_checks_gate_qualified_connections(self):
         self.create(pin_units={'A': ['IN', 'OUT'], 'P': ['VDD', 'GND']})
         xml = '''<eagle><drawing><library><packages><package name="TEST4">
-        <smd name="1"/><smd name="2"/><smd name="3"/><smd name="4"/>
+        <smd name="1" x="1" y="0" dx="1" dy="1"/><smd name="2" x="2" y="0" dx="1" dy="1"/>
+        <smd name="3" x="3" y="0" dx="1" dy="1"/><smd name="4" x="4" y="0" dx="1" dy="1"/>
         </package></packages><symbols>
         <symbol name="TEST4_A"><pin name="IN"/><pin name="OUT"/></symbol>
         <symbol name="TEST4_P"><pin name="VDD"/><pin name="GND"/></symbol>
@@ -192,6 +193,7 @@ class DatasheetPartTest(unittest.TestCase):
         <connect gate="P" pin="VDD" pad="3"/><connect gate="P" pin="GND" pad="4"/>
         </connects></device></devices></deviceset></devicesets></library></drawing></eagle>'''
         for text, error in [(xml, None),
+                            (xml.replace('x="1" y="0"', 'x="1" y="5"'), 'geometry'),
                             (xml.replace('gate="P" pin="GND"', 'gate="A" pin="GND"'), 'pin-pad'),
                             (xml.replace('<pin name="OUT"/>', ''), 'symbol pins')]:
             with self.subTest(error=error), mock.patch.object(S, 'session') as session:

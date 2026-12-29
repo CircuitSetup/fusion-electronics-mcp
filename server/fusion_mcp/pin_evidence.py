@@ -7,6 +7,7 @@ from fusion_offline import pin_evidence as E
 from fusion_offline import design as D
 from fusion_offline import land_pattern
 
+from . import datasheets, design_store
 
 def _source_hash(path, source):
     if not isinstance(source, str) or not source:
@@ -32,19 +33,27 @@ def check_land_pattern(root, ref, path, evidence, actual_sha256, *, identity=Non
 
 def record_review(path,expected_content_sha256,status,reviewer):
     if status not in ('approved','rejected') or not reviewer.strip(): raise ValueError('Explicit approval/rejection and named reviewer required')
-    path=Path(path).resolve(); e,actual=load(path)
-    if E.content_hash(e)!=expected_content_sha256: raise ValueError('Evidence changed since review')
-    if not actual or actual!=e.get('sha256'): raise ValueError('Datasheet unavailable or changed')
-    pattern = e.get('land_pattern')
-    if status == 'approved' and isinstance(pattern, dict) and 'source' in pattern:
-        drawing_hash = _source_hash(path, pattern['source'])
-        if not drawing_hash or drawing_hash != pattern.get('sha256'):
-            raise ValueError('Land-pattern drawing unavailable or changed')
-    e.setdefault('reviews',[]).append({'status':status,'reviewer':reviewer,'reviewed_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'content_sha256':expected_content_sha256})
-    # Preserve the exact pre-review bytes beside the record before replacing it.
-    backup=path.with_name(path.name+'.'+hashlib.sha256(path.read_bytes()).hexdigest()+'.bak')
-    if not backup.exists(): backup.write_bytes(path.read_bytes())
-    temp=path.with_suffix('.review.tmp'); temp.write_text(json.dumps(e,indent=2),encoding='utf-8'); temp.replace(path)
+    path = Path(path).resolve()
+    with design_store.locked():
+        e, actual = load(path)
+        if E.content_hash(e) != expected_content_sha256:
+            raise ValueError('Evidence changed since review')
+        if not actual or actual != e.get('sha256'):
+            raise ValueError('Datasheet unavailable or changed')
+        pattern = e.get('land_pattern')
+        if status == 'approved' and isinstance(pattern, dict) and 'source' in pattern:
+            drawing_hash = _source_hash(path, pattern['source'])
+            if not drawing_hash or drawing_hash != pattern.get('sha256'):
+                raise ValueError('Land-pattern drawing unavailable or changed')
+        e.setdefault('reviews', []).append({'status': status, 'reviewer': reviewer,
+                                           'reviewed_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                                           'content_sha256': expected_content_sha256})
+        # Preserve the exact pre-review bytes beside the record before replacing it.
+        raw = path.read_bytes()
+        backup = path.with_name(path.name + '.' + hashlib.sha256(raw).hexdigest() + '.bak')
+        if not backup.exists():
+            datasheets._save_bytes(backup, raw)
+        datasheets._save(path, e)
     return {'status':status,'content_sha256':expected_content_sha256,'backup':str(backup)}
 
 

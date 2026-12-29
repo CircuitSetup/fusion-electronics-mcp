@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import os
 import re
 import sys
 import urllib.request
 import uuid
+import xml.etree.ElementTree as ET
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, "server", "fusion_mcp", "data")
@@ -51,7 +53,7 @@ RULES = {
 
 
 def apply_rules(text: str) -> str:
-    for name, value in RULES.items():
+    for name, value in (RULES | classic_stack_rules(text)).items():
         text, n = re.subn(rf'(<param name="{name}" value=")[^"]*(")', rf"\g<1>{value}\g<2>", text)
         if n != 1:
             raise ValueError(f"rule {name} found {n} times")
@@ -60,6 +62,29 @@ def apply_rules(text: str) -> str:
     for attr in ("value", "preferredvalue"):
         text = _set_rule_size(text, "copper-clearance-4", attr, RULES["mdPadPad"])
     return clamp_same_signal_text(text)
+
+
+def classic_stack_rules(text: str) -> dict[str, str]:
+    stack = ET.fromstring(text).find(".//layerstackup")
+    layers = [layer for layer in stack.findall("layerdef") if layer.get("type") in ("Signal", "Core", "Prepreg")]
+    if any((layer.get("type") == "Signal") != (index % 2 == 0) for index, layer in enumerate(layers)):
+        raise ValueError("Expected alternating copper and dielectric layers in the native stackup")
+    copper = layers[::2]
+    native_ids = [int(layer.attrib["layer"]) for layer in copper]
+    setup_ids = [n if n <= 8 else n - 240 for n in native_ids]
+
+    # The classic setup uses the 64-layer IDs, with thickness vectors laid out by EAGLE export ID.
+    exported_ids = [n if n <= 8 else n - 48 for n in setup_ids]
+    copper_thickness = ["0.035mm"] * 16
+    dielectric_thickness = ["0.2mm"] * 15
+    setup = [str(setup_ids[0])]
+    for layer, exported in zip(copper, exported_ids):
+        copper_thickness[exported - 1] = layer.find("material").attrib["thickness"]
+    for dielectric, exported, next_id in zip(layers[1::2], exported_ids, setup_ids[1:]):
+        dielectric_thickness[exported - 1] = dielectric.find("material").attrib["thickness"]
+        setup.extend(("*" if dielectric.get("type") == "Core" else "+", str(next_id)))
+    return {"layerSetup": "(" + "".join(setup) + ")",
+            "mtCopper": " ".join(copper_thickness), "mtIsolate": " ".join(dielectric_thickness)}
 
 
 def _set_rule_size(text: str, name: str, attr: str, value: str) -> str:
@@ -78,7 +103,6 @@ def _set_rule_size(text: str, name: str, attr: str, value: str) -> str:
 def clamp_same_signal_text(text: str) -> str:
     """Lower same-signal clearances (md* params and the built-in samesignal rules) to the smallest
     different-signal one, as edit_design_rules does, editing only those values in the text."""
-    import xml.etree.ElementTree as ET
     sys.path.insert(0, os.path.join(ROOT, "offline"))
     from fusion_offline import rules_edit as RE
     root = ET.fromstring(text.encode("utf-8"))
@@ -120,11 +144,11 @@ def parse(html: str) -> dict:
             if not m:
                 continue
             mm = float(m.group(1))
-            if mm <= 0.071:
-                layers.append({"kind": "copper", "mm": mm})
-            elif glass:
+            if glass:
                 layers.append({"kind": "prepreg", "glass": glass, "mm": mm})
                 glass = None
+            elif mm <= 0.071:
+                layers.append({"kind": "copper", "mm": mm})
             else:
                 layers.append({"kind": "core", "mm": mm})
         out[name] = layers
@@ -133,9 +157,11 @@ def parse(html: str) -> dict:
 
 def fetch() -> None:
     req = urllib.request.Request(URL, headers={"User-Agent": "Mozilla/5.0 (fusion-electronics-mcp stackup refresh)"})
-    html = urllib.request.urlopen(req, timeout=60).read().decode("utf-8", "replace")
+    with urllib.request.urlopen(req, timeout=60) as response:
+        html = response.read().decode("utf-8", "replace")
     data = {"source": URL, "retrieved": datetime.date.today().isoformat(),
             "dielectric_constants": {**ER, "core": CORE_ER, "solder_mask": MASK_ER}, "stackups": parse(html)}
+    validate_catalog(data["stackups"])
     with open(SRC, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=1)
     print(f"{len(data['stackups'])} stackups -> {SRC}")
@@ -159,10 +185,35 @@ def keep_ids(text: str, path: str) -> str:
     return re.sub(r'(<layerdef [^>]*id=")[^"]*(")', lambda m: m.group(1) + next(it) + m.group(2), text)
 
 
-def stackup_xml(name: str, layers: list[dict], retrieved: str) -> str | None:
+def _copper_indices(name: str, layers: list[dict]) -> list[int]:
+    match = re.fullmatch(r"JLC0([46])161H-[0-9A-Z]+", name)
+    if not match:
+        raise ValueError(f"Unrecognized stackup name: {name}")
+    for layer in layers:
+        if (layer.get("kind") not in ("copper", "prepreg", "core")
+                or type(layer.get("mm")) not in (int, float)
+                or not math.isfinite(layer["mm"]) or layer["mm"] <= 0
+                or (layer["kind"] == "prepreg" and not isinstance(layer.get("glass"), str))):
+            raise ValueError(f"{name}: invalid layer material or thickness")
     cu = [i for i, layer in enumerate(layers) if layer["kind"] == "copper"]
-    if len(cu) < 2 or cu[0] != 0 or cu[-1] != len(layers) - 1:
+    if len(cu) != int(match[1]):
+        raise ValueError(f"{name}: expected {match[1]} copper layers, found {len(cu)}")
+    if cu[0] != 0 or cu[-1] != len(layers) - 1:
         raise ValueError(f"{name}: copper is not on the outside")
+    if any(right - left < 2 for left, right in zip(cu, cu[1:])):
+        raise ValueError(f"{name}: missing dielectric between copper layers")
+    return cu
+
+
+def validate_catalog(stackups: dict) -> None:
+    if not stackups:
+        raise ValueError("No recognized JLCPCB stackup tables")
+    for name, layers in stackups.items():
+        _copper_indices(name, layers)
+
+
+def stackup_xml(name: str, layers: list[dict], retrieved: str) -> str | None:
+    cu = _copper_indices(name, layers)
     n = len(cu)
     half = (n - 2) // 2
     # Fusion numbers inner copper from the top (2, 3, ...) and from the bottom (..., 302, 303)
@@ -188,8 +239,6 @@ def stackup_xml(name: str, layers: list[dict], retrieved: str) -> str | None:
         if k == n - 1:
             break
         plies = layers[cu[k] + 1:cu[k + 1]]
-        if not plies:
-            raise ValueError(f"{name}: no dielectric between copper {k + 1} and {k + 2}")
         kinds = {p["kind"] for p in plies}
         # some 6-layer stackups put prepreg + a bare core (no copper) + prepreg between two copper
         # layers: electrically one dielectric, combined like stacked prepreg plies
@@ -216,9 +265,10 @@ def stackup_xml(name: str, layers: list[dict], retrieved: str) -> str | None:
 def build() -> None:
     with open(SRC, encoding="utf-8") as f:
         data = json.load(f)
+    validate_catalog(data["stackups"])
     with open(RULES_TEMPLATE, encoding="utf-8") as f:
         rules = f.read()
-    made, skipped = [], []
+    made, skipped, output = [], [], {}
     head = '<?xml version="1.0" encoding="utf-8"?>\n<!DOCTYPE eagle SYSTEM "eagle.dtd">\n<eagle version="9.7.0">\n'
     for name, layers in data["stackups"].items():
         xml = stackup_xml(name, layers, data["retrieved"])
@@ -229,17 +279,17 @@ def build() -> None:
         base = f"{name} {n}-layer"
         path = os.path.join(DATA, "stackups", base + ".estackup")
         xml = keep_ids(xml, path)                 # the rule file carries the same stackup and ids
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(head + xml + "\n</eagle>\n")
+        output[path] = head + xml + "\n</eagle>\n"
         r = re.sub(r"<layerstackup .*?</layerstackup>", lambda _: xml, rules, count=1, flags=re.S)
         r = re.sub(r'<designrules name="[^"]*"', f'<designrules name="{name} (Groundplane rules)"', r, count=1)
-        with open(os.path.join(DATA, "rules", base + ".edru"), "w", encoding="utf-8") as f:
-            f.write(apply_rules(r))
+        output[os.path.join(DATA, "rules", base + ".edru")] = apply_rules(r)
         made.append(base)
     with open(TWO_LAYER, encoding="utf-8") as f:
         two = f.read()
-    with open(TWO_LAYER, "w", encoding="utf-8") as f:
-        f.write(apply_rules(two))
+    output[TWO_LAYER] = apply_rules(two)
+    for path, text in output.items():
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
     print(f"built {len(made)}; skipped (an Er JLC does not state): {skipped}")
 
 

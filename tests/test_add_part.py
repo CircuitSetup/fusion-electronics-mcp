@@ -51,6 +51,11 @@ class AddPartTest(unittest.TestCase):
         self.assertTrue(self.add()['ok'])
         self.assertIn('Yes', [answer for _, answer in self.answers])
 
+    def test_pin_connectivity_is_indexed_once_per_snapshot(self):
+        with patch.object(S, '_pin_map', wraps=S._pin_map) as index:
+            self.assertTrue(self.add()['ok'])
+        self.assertEqual(index.call_count, 2)
+
     def test_changed_existing_pin_definition_is_rejected(self):
         self.root.find('.//symbols/symbol/pin').set('x', '123')
         with self.assertRaisesRegex(ToolError, 'existing'):

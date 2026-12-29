@@ -53,6 +53,28 @@ class KicadSlotTest(unittest.TestCase):
 
 
 class BuildScriptTest(unittest.TestCase):
+    def test_package_comparison_checks_unplated_holes_and_slots(self):
+        package = ET.fromstring('''<package>
+            <hole x="-3.75" y="0" drill=".7"/>
+            <wire x1="3.54" y1=".29" x2="3.96" y2=".29" width="0" layer="46"/>
+            <wire x1="3.96" y1="-.29" x2="3.96" y2=".29" curve="180" width="0" layer="46"/>
+            <wire x1="3.96" y1="-.29" x2="3.54" y2="-.29" width="0" layer="46"/>
+            <wire x1="3.54" y1="-.29" x2="3.54" y2=".29" curve="-180" width="0" layer="46"/>
+        </package>''')
+        pkg = {kind: plug_part().data["package"][kind] for kind in ("holes", "slots")}
+        self.assertTrue(LIB.same_package(package, pkg))
+        for selector, attr, value in (
+            ("hole", "x", "-3.5"), ("hole", "drill", ".8"), ("wire", "x1", "3.1"),
+            ("wire[@curve='180']", "curve", "-180"), ("wire", "width", ".1"),
+        ):
+            with self.subTest(attr=attr, value=value):
+                changed = ET.fromstring(ET.tostring(package))
+                changed.find(selector).set(attr, value)
+                self.assertFalse(LIB.same_package(changed, pkg))
+        package.remove(package.find("hole"))
+        self.assertFalse(LIB.same_package(package, pkg))
+        self.assertFalse(LIB.same_package(ET.fromstring('<package><circle layer="46"/></package>'), {}))
+
     def test_standard_symbol_text_sets_proportional_font(self):
         commands = SS.art_commands("res")
         self.assertEqual(commands[0], "CHANGE FONT PROPORTIONAL;")

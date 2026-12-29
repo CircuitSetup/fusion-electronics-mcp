@@ -125,12 +125,18 @@ def load_routing_job(job_manifest_path, expected_sha256) -> RoutingJobManifest:
     return job
 
 
-def nearest_contact_tree(groups, centres):
+def _check_deadline(deadline):
+    if deadline is not None and monotonic() >= deadline:
+        raise ValueError("Shared routing budget exhausted during preparation")
+
+
+def nearest_contact_tree(groups, centres, *, deadline=None):
     """Choose a deterministic minimum spanning tree between existing copper groups.
 
     Prim updates compare each pair of groups once and retain one best edge per
     unjoined group, avoiding storage of the complete contact graph.
     """
+    _check_deadline(deadline)
     groups = sorted(tuple(sorted(tuple(contact) for contact in group)) for group in groups)
     if len(groups) < 2:
         return []
@@ -139,20 +145,23 @@ def nearest_contact_tree(groups, centres):
     joined = 0
     while remaining:
         for target in remaining:
-            candidate = min(
-                (sum((a - b) ** 2 for a, b in zip(centres[start], centres[goal])),
-                 *sorted((start, goal)))
-                for start in groups[joined] for goal in groups[target]
-            )
-            if target not in best or candidate < best[target]:
-                best[target] = candidate
+            for start in groups[joined]:
+                _check_deadline(deadline)
+                candidate = min(
+                    (sum((a - b) ** 2 for a, b in zip(centres[start], centres[goal])),
+                     *sorted((start, goal)))
+                    for goal in groups[target]
+                )
+                if target not in best or candidate < best[target]:
+                    best[target] = candidate
         joined = min(remaining, key=lambda target: best[target])
         edges.append(best.pop(joined)[1:])
         remaining.remove(joined)
     return edges
 
 
-def _request(base, board, selected_nets, prior, *, router_version=None):
+def _request(base, board, selected_nets, prior, *, router_version=None, deadline=None):
+    _check_deadline(deadline)
     router_version = ROUTER_CONTRACT_VERSION if router_version is None else router_version
     intent = json.loads(base.read_artifact("routing_intent"))
     policy = intent["routing"]
@@ -168,6 +177,7 @@ def _request(base, board, selected_nets, prior, *, router_version=None):
             raise ValueError("missing current evidence for routing nets: " + ", ".join(missing))
     schematic = base.read_artifact("schematic")
     report = validate_candidate(schematic, board, intent, provenance=prior)
+    _check_deadline(deadline)
     blocked = [row["check"] for row in report["findings"]
                if row["required"] and row["status"] != "pass" and row["check"] != "full_routing"]
     if blocked:
@@ -183,6 +193,7 @@ def _request(base, board, selected_nets, prior, *, router_version=None):
     signals = {node.attrib["name"]: node for node in document.findall("./signals/signal")}
     connections = []
     for net in policy["selected_nets"]:
+        _check_deadline(deadline)
         groups = report["contact_components"].get(net, [])
         if len(groups) < 2:
             continue
@@ -227,7 +238,7 @@ def _request(base, board, selected_nets, prior, *, router_version=None):
                 ),
             ) for first, second in pairwise(groups)]
         else:
-            edges = nearest_contact_tree(groups, centres)
+            edges = nearest_contact_tree(groups, centres, deadline=deadline)
         for start, goal in edges:
             source, source_layers = launch(pads[start], pads[goal][0][:2])
             target, target_layers = launch(pads[goal], source)
@@ -349,9 +360,11 @@ def _verify_board_delta(original, routed, request, provenance, *, check_clearanc
 def plan_routing_job(manifest_path, expected_manifest_sha256, selected_nets=None, *,
                      output_directory=None, clock=None, deadline=None) -> RoutingJobManifest:
     """Search once, then publish all pinned job artifacts in one rename."""
+    _check_deadline(deadline)
     base = load_candidate_manifest(manifest_path, expected_manifest_sha256)
     original = base.read_artifact("board")
-    request, root, connections = _request(base, original, selected_nets, _prior_provenance(base))
+    request, root, connections = _request(base, original, selected_nets, _prior_provenance(base), deadline=deadline)
+    _check_deadline(deadline)
     request_bytes = canonical_json_bytes(request)
     policy = request["policy"]
     board_pin, policy_pin = _digest(original), canonical_digest(policy)

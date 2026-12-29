@@ -71,6 +71,29 @@ class RoutingStoreTest(unittest.TestCase):
         self.doc = {"kind": "board", "name": "Controller", "document_id": "session:one"}
         self.saved = {**self.doc, "data_file_id": "file:board"}
 
+    def test_first_save_preserves_bound_requirements_with_or_without_routing(self):
+        from fusion_mcp import design_requirements as DR
+        for routing in (False, True):
+            with self.subTest(routing=routing):
+                binding = {"path": "pinned", "sha256": "a" * 64}
+                DS.save("session:one", {"datasheet_requirements": binding})
+                DS.save("file:board", {})
+                if routing:
+                    DS.update_routing_settings(self.doc, lambda d: d.update(net_currents={"BUS": 2}))
+                DS.routing_settings(self.saved)
+                with mock.patch.object(DR, "_load", side_effect=lambda value: value):
+                    self.assertEqual(DR.bound(None, document=self.saved), binding)
+                self.assertNotIn("datasheet_requirements", DS.load("session:one"))
+
+    def test_external_first_save_does_not_bypass_or_overwrite_requirements(self):
+        from fusion_mcp import design_requirements as DR
+        DS.save("session:one", {"datasheet_requirements": {"path": "unsaved"}})
+        DS.save("file:board", {"datasheet_requirements": {"path": "existing"}})
+        with self.assertRaisesRegex(DS.StoreError, "conflict"):
+            DR.bound(None, document=self.saved)
+        self.assertEqual(DS.load("session:one")["datasheet_requirements"]["path"], "unsaved")
+        self.assertEqual(DS.load("file:board")["datasheet_requirements"]["path"], "existing")
+
     def test_first_save_merges_proven_values_once_and_preserves_unrelated_data(self):
         DS.update_routing_settings(self.doc, lambda d: d.update(
             length_groups={"DDR": 1}, net_currents={"BUS": 0.1, "AUX": 0.3}))
@@ -232,8 +255,8 @@ class AddinStalenessTest(unittest.TestCase):
     def test_addin_change_says_how_to_reload_the_addin(self):
         addin = os.path.join(ST.ADDIN_DIR, "FusionElectronicsMCP.py")
 
-        def newest(server_only=False):
-            return (ST.STARTED, "x.py") if server_only else (ST.STARTED + 60, addin)
+        def newest(server_only=False, *, addin_only=False):
+            return (ST.STARTED + 60, addin) if addin_only else (ST.STARTED, "x.py")
         with mock.patch.object(ST, "newest", newest):
             msg = ST.note(clock=lambda: 100.0)
         self.assertIn("Scripts and Add-Ins", msg)

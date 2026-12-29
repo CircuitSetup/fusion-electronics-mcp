@@ -159,7 +159,7 @@ class InspectionTest(unittest.TestCase):
         app.activeProduct = design; app.activeDocument = doc
         addin._app = app; addin._inspection_module = self.I
         fusion = types.ModuleType('adsk.fusion'); fusion.Design = types.SimpleNamespace(cast=lambda value: value)
-        with patch.dict(sys.modules, {'adsk.fusion': fusion}), patch.object(addin.adsk, 'fusion', fusion, create=True):
+        with patch.dict(sys.modules, {'adsk': addin.adsk, 'adsk.fusion': fusion}), patch.object(addin.adsk, 'fusion', fusion, create=True):
             self.assertEqual(addin._inspection_design(), (design, doc))
         with patch.object(addin, '_inspection_design', return_value=(design, doc)), \
              patch.object(addin, '_document_id', return_value='current'), \

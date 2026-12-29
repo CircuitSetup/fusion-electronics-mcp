@@ -14,6 +14,7 @@ does not; coordinates are %.2f; rotations are %.2f with trailing zeros trimmed.
 
 from __future__ import annotations
 
+import csv
 import io
 from dataclasses import dataclass, field
 
@@ -227,7 +228,7 @@ def _natural_key(name: str) -> tuple:
     """EAGLE iterates B.elements in natural designator order (C9 before C10);
     match it so exports are byte-comparable with the ULP's."""
     import re
-    return tuple(int(part) if part.isdigit() else part
+    return tuple((0, int(part)) if part.isdecimal() else (1, part)
                  for part in re.findall(r"\d+|\D+", name))
 
 
@@ -255,13 +256,21 @@ def consolidate_by_code(res: "ExportResult") -> None:
     res.bom = out
 
 
+def _procurement(el):
+    # The ULP preserves whitespace in manufacturer fields. Supplier identifiers
+    # must be stripped before cache lookup and grouping.
+    a = el.attrs
+    code = a.get("JLCPCB", "").strip() or a.get("LCSC", "").strip()
+    mp = a.get("MP", "")
+    return code.upper(), a.get("MF", ""), mp if mp.strip() else a.get("MPN", "")
+
+
 def generate(board: Board,
              overrides: dict[str, tuple[float, float, float]] | None = None,
              forced: dict[str, tuple[float, float, float]] | None = None
              ) -> ExportResult:
     res = ExportResult()
-    groups: dict[tuple[str, str], BomRow] = {}   # (value, package) -> row, first-seen order
-
+    groups = {}
     for el in sorted(board.elements, key=lambda e: _natural_key(e.name)):
         reason = exclusion_reason(el)
         if reason:
@@ -270,23 +279,16 @@ def generate(board: Board,
                                      pnp_placement(board, el, overrides, forced)))
             continue
 
-        key = (el.value, el.package)
+        code, mf, mp = _procurement(el)
+        key = (el.value, el.package, code, mf.strip(), mp.strip())
         row = groups.get(key)
         if row is None:
             row = BomRow(qty=0, value=normalize_ohms(el.value), designators=[],
-                         footprint=el.package, jlcpcb="", mf="", mp="")
+                         footprint=el.package, jlcpcb=code, mf=mf, mp=mp)
             groups[key] = row
             res.bom.append(row)
         row.qty += 1
         row.designators.append(el.name)
-        # MF/MP stay raw (the ULP ships trailing whitespace as-is, 'Diodes
-        # Incorporated ', and the golden diff holds us to that) but the C-code
-        # is an IDENTIFIER: a padded 'C22373907 ' from a sloppy library attr
-        # misses every cache/queue/price lookup downstream, so strip it
-        row.jlcpcb = row.jlcpcb or el.attrs.get("JLCPCB", "").strip()
-        row.mf = row.mf or el.attrs.get("MF", "")
-        row.mp = row.mp or el.attrs.get("MP", "")
-
         res.pnp.append(pnp_placement(board, el, overrides, forced))
 
     return res
@@ -296,51 +298,35 @@ def generate(board: Board,
 # CSV writers (formats preserved from the ULP, minus EQUIV_OK)
 
 
-def _csv_field(s: str) -> str:
-    """The ULP wrote fields raw; keep that, but rescue any field containing a comma
-    or quote so the CSV stays parseable (deviation from the ULP, safe superset)."""
-    if "," in s or '"' in s:
-        return '"' + s.replace('"', '""') + '"'
-    return s
+def _csv(header, rows, *, bom=True):
+    out = io.StringIO(newline="")
+    if bom:
+        out.write("\ufeff")
+    writer = csv.writer(out)
+    writer.writerow(header.split(","))
+    writer.writerows(rows)
+    return out.getvalue()
 
 
 def bom_csv(res: ExportResult) -> str:
-    out = io.StringIO()
-    out.write("\ufeff")
-    out.write(BOM_HEADER + "\r\n")
-    for r in res.bom:
-        desig = ", ".join(r.designators)
-        if r.qty > 1:
-            desig = '"' + desig + '"'
-        out.write(f"{r.qty},{_csv_field(r.value)},{desig},{_csv_field(r.footprint)},"
-                  f"{_csv_field(r.jlcpcb)},{_csv_field(r.mf)},{_csv_field(r.mp)}\r\n")
-    return out.getvalue()
+    return _csv(BOM_HEADER, (
+        (r.qty, r.value, ", ".join(r.designators), r.footprint, r.jlcpcb, r.mf, r.mp)
+        for r in res.bom))
 
 
 def bom_excluded_csv(res: ExportResult) -> str:
-    out = io.StringIO()
-    out.write("\ufeff")
-    out.write(BOM_EXCL_HEADER + "\r\n")
-    for el, reason in res.bom_excluded:
-        out.write(f"{el.name},{_csv_field(normalize_ohms(el.value))},{_csv_field(el.package)},"
-                  f"{_csv_field(el.attrs.get('JLCPCB', ''))},{_csv_field(el.attrs.get('MF', ''))},"
-                  f"{_csv_field(el.attrs.get('MP', ''))},{reason}\r\n")
-    return out.getvalue()
+    return _csv(BOM_EXCL_HEADER, (
+        (el.name, normalize_ohms(el.value), el.package, *_procurement(el), reason)
+        for el, reason in res.bom_excluded))
 
 
 def pnp_csv(res: ExportResult) -> str:
-    out = io.StringIO()
-    out.write(PNP_HEADER + "\r\n")
-    for r in res.pnp:
-        out.write(f"{r.designator},{_fmt2(r.x)},{_fmt2(r.y)},{r.layer},{r.rotation}\r\n")
-    return out.getvalue()
+    return _csv(PNP_HEADER, (
+        (r.designator, _fmt2(r.x), _fmt2(r.y), r.layer, r.rotation)
+        for r in res.pnp), bom=False)
 
 
 def pnp_excluded_csv(res: ExportResult) -> str:
-    out = io.StringIO()
-    out.write("\ufeff")
-    out.write(PNP_EXCL_HEADER + "\r\n")
-    for el, reason, row in res.pnp_excluded:
-        out.write(f"{el.name},{_csv_field(normalize_ohms(el.value))},{row.layer},{reason},"
-                  f"{_fmt2(row.x)},{_fmt2(row.y)},{row.rotation}\r\n")
-    return out.getvalue()
+    return _csv(PNP_EXCL_HEADER, (
+        (el.name, normalize_ohms(el.value), row.layer, reason, _fmt2(row.x), _fmt2(row.y), row.rotation)
+        for el, reason, row in res.pnp_excluded))

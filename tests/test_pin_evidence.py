@@ -1,5 +1,11 @@
 import copy
+import json
+import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event, local
+from unittest.mock import patch
 from fusion_offline import pin_evidence as E
 
 PART={'id':'test','deviceset':'TEST','device':'','package':{'name':'QFN','smds':[{'name':'1'},{'name':'2'},{'name':'3'}]},'attributes':{'MPN':'PART-1'},'symbol':{'pins':[{'name':'IN','unit':'A','pad':'1','direction':'in'},{'name':'IN','unit':'B','pad':'2 3','direction':'in'}]}}
@@ -9,6 +15,55 @@ def evidence():
     e['reviews'].append({'status':'approved','reviewer':'Test reviewer','reviewed_at':'2026-11-05T00:00:00Z','content_sha256':E.content_hash(e)})
     return e
 class EvidenceTest(unittest.TestCase):
+    def test_concurrent_review_records_preserve_both_append_only_writes(self):
+        from fusion_mcp import design_store, pin_evidence
+        from isolated_profile import isolated_profile
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as folder, isolated_profile(folder):
+            path = Path(folder) / "evidence.json"
+            raw = b"fixture evidence"
+            (path.parent / "datasheet.pdf").write_bytes(raw)
+            data = evidence()
+            data.update(sha256=hashlib.sha256(raw).hexdigest(), reviews=[])
+            path.write_text(json.dumps(data), encoding="utf-8")
+            before = path.read_bytes()
+            first_loaded, second_ready = Event(), Event()
+            worker = local()
+            read = pin_evidence.load
+            lock = design_store.locked
+
+            def load(*args):
+                result = read(*args)
+                if worker.first:
+                    first_loaded.set()
+                    self.assertTrue(second_ready.wait(5))
+                return result
+
+            def lock_for_review():
+                if not worker.first:
+                    second_ready.set()
+                return lock()
+
+            def record(first):
+                worker.first = first
+                try:
+                    return pin_evidence.record_review(path, E.content_hash(data), "approved", "first" if first else "second")
+                finally:
+                    if not first:
+                        second_ready.set()
+
+            with (patch.object(pin_evidence, "load", side_effect=load),
+                  patch.object(design_store, "locked", side_effect=lock_for_review),
+                  ThreadPoolExecutor(2) as pool):
+                a = pool.submit(record, True)
+                self.assertTrue(first_loaded.wait(5))
+                b = pool.submit(record, False)
+                backups = [Path(task.result(5)["backup"]) for task in (a, b)]
+            self.assertEqual({row["reviewer"] for row in read(path)[0]["reviews"]}, {"first", "second"})
+            self.assertEqual(len(set(backups)), 2)
+            self.assertIn(before, [backup.read_bytes() for backup in backups])
+
     def test_valid_multi_pad_multi_unit(self):
         self.assertTrue(all(f['status']=='pass' for f in E.validate_pin_evidence(PART,evidence(),actual_sha256='a'*64)))
 
@@ -60,7 +115,10 @@ class EvidenceTest(unittest.TestCase):
             findings=E.validate_pin_evidence(PART,e,'a'*64)
             self.assertEqual(next(f['status'] for f in findings if f['rule_id']==field),'fail')
     def test_swapped_missing_unknown_and_variant_do_not_pass(self):
-        for mutation in ('swap','missing','ocr','package','mpn','hash','review'):
+        expected = {'swap': ('pin_mapping', 'fail'), 'missing': ('package_pad_coverage', 'fail'),
+                    'ocr': ('pin_evidence', 'unknown'), 'package': ('package', 'fail'), 'mpn': ('mpn', 'fail'),
+                    'hash': ('datasheet_hash', 'fail'), 'review': ('evidence_review', 'unknown')}
+        for mutation, finding in expected.items():
             e=evidence()
             if mutation=='swap': e['pins'][0]['gate']='B'
             if mutation=='missing': e['pins'].pop()
@@ -68,8 +126,11 @@ class EvidenceTest(unittest.TestCase):
             if mutation=='package': e['package']='SOT'
             if mutation=='mpn': e['mpn']='PART-2'
             if mutation=='review': e['reviews']=[]
+            else: e['reviews'][-1]['content_sha256']=E.content_hash(e)
             actual='b'*64 if mutation=='hash' else 'a'*64
-            with self.subTest(mutation=mutation): self.assertTrue(any(f['status'] in ('fail','unknown') for f in E.validate_pin_evidence(PART,e,actual_sha256=actual)))
+            with self.subTest(mutation=mutation):
+                observed = E.validate_pin_evidence(PART,e,actual_sha256=actual)
+                self.assertIn(finding, {(row['rule_id'], row['status']) for row in observed})
     def test_unknown_source_is_not_pass_and_approval_invalidates(self):
         e=evidence()
         self.assertTrue(any(f['status']=='unknown' for f in E.validate_pin_evidence(PART,e)))

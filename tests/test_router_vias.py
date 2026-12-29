@@ -82,16 +82,15 @@ class RouterViaTest(unittest.TestCase):
         self.assertAlmostEqual(route.via_diameter, .7564)
         self.assertTrue(route.via_tented)
         RA._commit(root, RA.Conn('test', 'S', (), (), (), ()), route)
-        for via in root.findall('.//via'):
-            self.assertEqual(float(via.get('drill')), .35)
-            self.assertIsNone(via.get('diameter'))
+        self.assertEqual([(float(via.get('drill')), via.get('diameter')) for via in root.findall('.//via')],
+                         [(.35, None), (.35, None)])
 
     def test_auto_uses_the_rule_derived_outline(self):
         root, route = self.route(min_outer="0mm")
         self.assertEqual(len(route.vias), 2)
         self.assertEqual(route.via_diameter, .525)
         RA._commit(root, RA.Conn('test', 'S', (), (), (), ()), route)
-        self.assertTrue(all(via.get('diameter') is None for via in root.findall('.//via')))
+        self.assertEqual([via.get('diameter') for via in root.findall('.//via')], [None, None])
 
     def test_native_preview_matches_the_fixed_via_commands(self):
         root, route = self.route(min_outer="0mm", auto_via_diameter=False)

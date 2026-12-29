@@ -30,8 +30,20 @@ class ReviewRegressions(unittest.TestCase):
              mock.patch.object(S.D, 'read_xml'), mock.patch('fusion_offline.net_classes.effective', return_value={}):
             self.assertEqual(S.get_board_summary.__wrapped__()['routed_nets'], 1)
 
-    def variant_result(self, extra=None, changed=False):
+    def variant_result(self, extra=None, changed=False, moved_hole=False):
         part = plug_part()
+        part.data['package']['slots'] = []
+        after = ET.fromstring(LIB_XML)
+        pkg = ET.fromstring('''<package name="PLUG_TEST">
+          <smd name="A1" x="2.75" y=".98" dx=".28" dy="1.06"/>
+          <smd name="B1" x="-2.75" y="-.98" dx=".28" dy="1.06"/>
+          <pad name="S1" x="-1.75" y="2.8" drill=".4" diameter=".8" shape="slot" slotLength="1.2"/>
+          <pad name="S2" x="4" y="0" drill=".5" diameter=".8" shape="slot" slotLength=".9" rot="R90"/>
+          <hole x="-3.75" y="0" drill=".7"/>
+        </package>''')
+        if moved_hole:
+            pkg.find('hole').set('x', '-4')
+        ET.SubElement(after.find('.//library'), 'packages').append(pkg)
         info = deviceset_info(ET.fromstring(LIB_XML), 'CONN_USBC')
         connects, techs = S.plan_variant(part, info, '_NEW', None, None, False)
         got = {t: dict(a, **(extra or {})) for t, a in techs.items()}
@@ -39,11 +51,13 @@ class ReviewRegressions(unittest.TestCase):
             got['']['VALUE'] = 'WRONG'
         variant = {'variant': '_NEW', 'package': part.data['package']['name'], 'connects': connects, 'technologies': got}
         with mock.patch.object(S.library, 'get', return_value=part), mock.patch.object(S, 'session'), \
-             mock.patch.object(S.D, 'read_xml', return_value=ET.fromstring(LIB_XML)), \
+             mock.patch.object(S.D, 'read_xml', side_effect=[ET.fromstring(LIB_XML), after]), \
              mock.patch('fusion_mcp.library.deviceset_info', side_effect=[info, {'variants': [variant]}]):
             return S.add_library_variant.__wrapped__('plug-test', 'CONN_USBC', '_NEW')
 
     def test_variant_readback_accepts_only_blank_fusion_defaults(self):
+        with self.assertRaisesRegex(WriteFailed, "geometry"):
+            self.variant_result(moved_hole=True)
         self.assertTrue(self.variant_result({'CATEGORY_L1': '', 'CATEGORY_L2': '', 'DATASHEET': '',
             'MANUFACTURER': '', 'MPN': '', 'VENDOR': '', 'VPN': ''})['ok'])
         for extras, changed in [({'MPN': 'unexpected'}, False), ({'UNKNOWN': ''}, False), ({}, True)]:
@@ -56,6 +70,7 @@ class ReviewRegressions(unittest.TestCase):
         board = {'kind': 'board', 'name': 'fixture', 'document_id': 'fixture-board'}
         sess.edit_target.return_value = (board, board)
         with mock.patch.object(S, 'session', sess), \
+             mock.patch.object(AR, 'require_idle'), \
              mock.patch.object(AR, 'run', side_effect=AR.AutorouteStateUnknown('still running')):
             result = S.autoroute.__wrapped__(nets=['TEST'], top_router=True)
         self.assertEqual(result['status'], 'state_unknown')

@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import importlib.util
 import json
+import sys
 from pathlib import Path
 import tempfile
 import types
@@ -109,7 +110,9 @@ class LifecycleTest(unittest.TestCase):
             addin = load_addin()
             path = Path(addin.__file__).parent.parent / M.HELPER_NAME / (M.HELPER_NAME + '.py')
             spec = importlib.util.spec_from_file_location('reload_test', path)
-            helper = importlib.util.module_from_spec(spec); spec.loader.exec_module(helper)
+            helper = importlib.util.module_from_spec(spec)
+            with patch.dict(sys.modules, {"adsk": addin.adsk, "adsk.core": addin.adsk.core}):
+                spec.loader.exec_module(helper)
             helper.adsk.terminate = MagicMock()
             helper._app = types.SimpleNamespace(fireCustomEvent=MagicMock())
             helper._status = self.root / 'status.json'; helper._request = {'request_id':'b'*32, 'status':'supervising'}
@@ -150,7 +153,9 @@ class LifecycleTest(unittest.TestCase):
         addin = load_addin()
         path = Path(addin.__file__).parent.parent / M.HELPER_NAME / (M.HELPER_NAME + '.py')
         spec = importlib.util.spec_from_file_location('reload_test', path)
-        helper = importlib.util.module_from_spec(spec); spec.loader.exec_module(helper)
+        helper = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"adsk": addin.adsk, "adsk.core": addin.adsk.core}):
+            spec.loader.exec_module(helper)
         event = Event()
         app = types.SimpleNamespace(registerCustomEvent=lambda _: event, unregisterCustomEvent=MagicMock(), fireCustomEvent=MagicMock())
         helper.adsk.core.Application = types.SimpleNamespace(get=lambda: app)

@@ -172,6 +172,19 @@ class RoutingJobsTest(unittest.TestCase):
         self.assertEqual(nearest_contact_tree([], {}), [])
         self.assertEqual(nearest_contact_tree([[("A", "1")]], {("A", "1"): (0, 0)}), [])
 
+    def test_expired_plan_does_not_load_or_prepare_candidate(self):
+        with (patch.object(self.service, "monotonic", return_value=10),
+              patch.object(self.service, "load_candidate_manifest") as load,
+              self.assertRaisesRegex(ValueError, "budget exhausted")):
+            self.service.plan_routing_job(self.root / "candidate.json", "0" * 64, deadline=9)
+        load.assert_not_called()
+
+    def test_nearest_contact_tree_stops_during_preparation(self):
+        centres = {(name, "1"): (i, 0) for i, name in enumerate("ABCDEF")}
+        with (patch.object(self.service, "monotonic", side_effect=(0, 1, 2, 3, 4, 5)),
+              self.assertRaisesRegex(ValueError, "budget exhausted")):
+            self.service.nearest_contact_tree([[key] for key in centres], centres, deadline=3)
+
     def test_same_request_in_two_directories_has_identical_bytes(self):
         base = self.compile()
         first = self.plan(base, ["VCC", "GND"])

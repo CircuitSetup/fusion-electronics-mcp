@@ -148,6 +148,7 @@ class LiveIsolationTest(unittest.TestCase):
             return {"raw": ""}
         session.bridge.call.side_effect = settings
         with (patch.object(S, "session", session),
+              patch("fusion_mcp.autoroute.require_idle"),
               patch("fusion_mcp.design_requirements.bound", return_value=None) as bound,
               patch("fusion_mcp.autoroute.run", return_value={"applied": {}, "variants": [],
                                                              "seconds": 1, "other_dialogs": []}) as run,
@@ -156,7 +157,7 @@ class LiveIsolationTest(unittest.TestCase):
         bound.assert_called_with(session, document={"document_id": "board"})
         session.activate.assert_called_once_with("board", expected_document_id="sch", target_document_id="board")
         self.assertEqual(run.call_args.kwargs["expected_document_id"], "board")
-        self.assertEqual(session.bridge.call.call_count, 3)
+        self.assertEqual(session.bridge.call.call_count, 4)
         self.assertTrue(all(call.kwargs.get("expected_document_id") == "board"
                             for call in session.snapshot.call_args_list))
         self.assertEqual(session.record_write.call_args.args[0], "board")
@@ -192,6 +193,7 @@ class LiveIsolationTest(unittest.TestCase):
         session.bridge.call.side_effect = settings
         session.undo.side_effect = undo
         with (patch.object(S, "session", session),
+              patch("fusion_mcp.autoroute.require_idle"),
               patch("fusion_mcp.design_requirements.bound", return_value=None),
               patch("fusion_mcp.autoroute.run", side_effect=route),
               patch.object(S, "_routing_state", return_value={"segments": 0}),

@@ -231,6 +231,8 @@ def apply(session, plan_path, expected_sha256, directory=None, plans=None):
                 'expected_document_id': before['document']['document_id']}, timeout=120)
             if any(not d.get('expected') for d in (result or {}).get('dialogs', [])): raise ValueError('Unexpected Fusion dialog')
             after = snapshot(session)
+            if ((result or {}).get('batch') or {}).get('success') is False:
+                raise ValueError('Fusion reported a failed command batch')
             if fingerprint(after) != fingerprint(expected): raise ValueError('Read-back differs from the reviewed changes')
             outcome = {'status': 'applied', 'sha256': expected_sha256, 'saved': False}
         except Exception as ex:

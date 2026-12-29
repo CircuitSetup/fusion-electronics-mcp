@@ -134,7 +134,7 @@ class BlockSchematic:
     def pad_nets(self, geo: dict) -> tuple[dict, list[str]]:
         """(ref, library pad) -> net, translating KiCad pad names: pad_map (by refdes or
         footprint), else identical names, else a lone pad."""
-        out, problems = {}, []
+        out, problems, sources = {}, [], {}
         for n, pp in self.netlist["nets"].items():
             for r, pad in pp:
                 g = geo[r]
@@ -146,7 +146,11 @@ class BlockSchematic:
                     else:
                         problems.append(f"{r} pad {pad}: the library device has pads {sorted(g.pad_pin)}; add a pad_map entry")
                         continue
-                out[(r, lp)] = n
+                key = (r, lp)
+                if key in out and (out[key] != n or sources[key] != pad):
+                    problems.append(f"{r} pads {sources[key]} ({out[key]}) and {pad} ({n}) both map to {lp}")
+                    continue
+                out[key], sources[key] = n, pad
         return out, problems
 
     # -- step 2 ------------------------------------------------------------

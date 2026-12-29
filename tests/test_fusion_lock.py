@@ -24,7 +24,7 @@ class FusionLockTest(unittest.TestCase):
     """2026-10-07: two servers (one per Claude session) were sending work to one Fusion when it hung."""
 
     def setUp(self):
-        self.path = os.path.join(tempfile.mkdtemp(), "fusion.lock")
+        self.path = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "fusion.lock")
         self.procs = []
 
     def tearDown(self):
@@ -88,7 +88,7 @@ class FusionLockTest(unittest.TestCase):
 
 class LockedWriteTest(unittest.TestCase):
     def test_write_refused_untouched_while_another_server_works(self):
-        path = os.path.join(tempfile.mkdtemp(), "fusion.lock")
+        path = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "fusion.lock")
         p = subprocess.Popen([sys.executable, "-c", HOLDER, path], stdout=subprocess.PIPE, text=True)
         try:
             self.assertEqual(p.stdout.readline().strip(), "held")

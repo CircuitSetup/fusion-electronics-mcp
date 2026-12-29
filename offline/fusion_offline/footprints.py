@@ -309,9 +309,8 @@ def courtyard_conflicts(cys: dict[str, Courtyard], refs=None, region=None, near_
         if not region:
             return True
         x0, y0, x1, y1 = region
-        return any(x0 <= x <= x1 and y0 <= y <= y1 for p in cy.polygons for x, y in p) or \
-            any(min(x for x, _ in p) <= x0 <= max(x for x, _ in p) and min(y for _, y in p) <= y0 <= max(y for _, y in p)
-                for p in cy.polygons)
+        bounds = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        return any(separation(polygon, bounds) <= tol for polygon in cy.polygons)
     out = []
     for i, ka in enumerate(keys):
         A = cys[ka]

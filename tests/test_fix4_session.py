@@ -111,6 +111,21 @@ class MovedErrorTest(unittest.TestCase):
     def setUp(self):
         S._PREVIEWED_ON.clear()
 
+    def test_unrelated_unsigned_error_elsewhere_triggers_rollback(self):
+        class ReplacementError(TravellingError):
+            def call(self, op, args=None, **kw):
+                result = super().call(op, args, **kw)
+                if op == "errors":
+                    result["errors"] = [AIR, cc(1, 1) if self.drc_runs == 1 else cc(30, 20)]
+                return result
+
+        fake = ReplacementError(parts_root())
+        fake.undo_on_new_drc = True
+        before = fake.xml
+        with self.assertRaisesRegex(WriteFailed, "added 1 copper DRC"):
+            move(Session(fake), 6)
+        self.assertEqual(fake.xml, before)
+
     def test_existing_error_moving_with_its_part_is_not_new(self):
         fake = TravellingError(parts_root())
         fake.undo_on_new_drc = True

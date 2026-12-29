@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import re
+import sys
 import tempfile
 import types
 import unittest
@@ -82,7 +83,9 @@ class BundledUlpTest(unittest.TestCase):
     def test_builtin_runner_finds_bundled_asset_without_cancelling_active_tool(self):
         from fusion_mcp.builtin import build_script, READ_ONLY_OPS
         scope = {}
-        exec(build_script("run_bundled_ulp", {}, read_only="run_bundled_ulp" in READ_ONLY_OPS), scope)
+        adsk = self.addin.adsk
+        with patch.dict(sys.modules, {"adsk": adsk, "adsk.core": adsk.core, "adsk.electron": adsk.electron}):
+            exec(build_script("run_bundled_ulp", {}, read_only="run_bundled_ulp" in READ_ONLY_OPS), scope)
         scope["WORK_DIR"] = self.tmp.name
         scope["_product_kind"] = lambda: "board"
         self.addin._app.userInterface = object()  # has no terminateActiveCommand: a read must not call it
