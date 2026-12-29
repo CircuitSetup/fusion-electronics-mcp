@@ -34,8 +34,6 @@ def _artwork(drawing, group, package, *, outlines):
         attrs = {'stroke': color, 'stroke-width': w, 'data-layer': layer,
                  'fill': 'none', 'stroke-linecap': 'round'}
         if node.tag == 'wire':
-            if not w:
-                attrs.update({'stroke-width': 1, 'vector-effect': 'non-scaling-stroke'})
             drawing.wire(group, node, **attrs)
         elif node.tag == 'circle':
             if not w:
@@ -102,6 +100,8 @@ def render(package, old, exportable):
     cx, cy = 530 - scale*(max(xs)+min(xs))/2, 330 - scale*(max(ys)+min(ys))/2
     group.set('transform', f'translate({cx} {cy}) scale({scale})')
     copper.set('stroke-width', str(1.4/scale))
+    for hairline in group.findall(".//path[@fill='none'][@stroke-width='0']"):
+        hairline.set('stroke-width', str(1.4/scale))
     if before:
         ghost = _node(group, 'g', id='original', fill='none', stroke='#9a4461',
                       **{'stroke-width': 2/scale, 'stroke-dasharray': f'{7/scale} {5/scale}'})

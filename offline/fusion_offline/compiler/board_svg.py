@@ -72,7 +72,13 @@ class _Drawing:
         path = [f"M {self.point(*start)}"]
         for x, y, curve in points[1:]:
             end = self.point(x, y)
-            if curve and start != (x, y):
+            if 0 < abs(curve) < .1:
+                # Avoid huge SVG radii in float32 renderers. Match both endpoints and the arc midpoint.
+                dx, dy = x - start[0], y - start[1]
+                t = math.tan(math.radians(curve) / 4)
+                control = self.point(x - dx/2 + dy*t, y - dy/2 - dx*t)
+                path.append(f"Q {control} {end}")
+            elif curve and start != (x, y):
                 cx, cy, radius = arc_centre(*start, x, y, curve)
                 first = math.atan2(start[1] - cy, start[0] - cx)
                 # Only cardinal points within the swept arc can expand the endpoint bounds.

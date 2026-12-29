@@ -141,6 +141,21 @@ class FootprintTest(unittest.TestCase):
         self.assertGreater(float(wire.get('stroke-width')), 0)
         self.assertIn('land_pattern.mounting_holes', view['manual_checks'])
 
+    def test_raster_preview_keeps_milling_and_shallow_arcs_within_their_bounds(self):
+        import pymupdf
+        changes = [*RESIZE, dict(add='wire', layer=51, width=.05, x1=-1, y1=1, x2=1, y2=1, curve=.001),
+                   dict(add='wire', layer=46, width=0, x1=-1, y1=-1, x2=1, y2=-1)]
+        view = server.preview_footprint(self.edit(changes)['plan'])
+        with pymupdf.open('svg', view['svg'].encode()) as doc:
+            image = doc[0].get_pixmap()
+        background = image.pixel(10, 10)
+        # The arc and milling centreline span x=315..745 at y=115 and y=545.
+        for point in [(25, 110), (530, 505)]:
+            with self.subTest(point=point):
+                self.assertEqual(image.pixel(*point), background)
+        for y in (115, 545):
+            self.assertNotEqual(image.pixel(530, y), background)
+
     def test_explicit_rotation_checks_local_oblique_sizes_and_preserves_orthogonal_axes(self):
         pad = self.evidence['land_pattern']['pads']['1']
         changes = [dict(RESIZE[0], rot=45), RESIZE[1]]
