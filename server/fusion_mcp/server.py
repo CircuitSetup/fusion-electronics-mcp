@@ -1667,7 +1667,7 @@ def _jlc_from_snapshot(snap, orientation):
     overrides, review = None, {}
     from_library = {e.name: {k: e.attrs.get(k) for k in ("JLC-ROTATION", "JLC-X-OFFSET", "JLC-Y-OFFSET")}
                     for e in snap.fab().elements
-                    if any(e.attrs.get(k) for k in ("JLC-ROTATION", "JLC-X-OFFSET", "JLC-Y-OFFSET"))}
+                    if any(e.attr(k) for k in ("JLC-ROTATION", "JLC-X-OFFSET", "JLC-Y-OFFSET"))}
     if orientation is not None:
         overrides = {}
         for ref, r in orientation.items():
@@ -1688,7 +1688,9 @@ def _jlc_from_snapshot(snap, orientation):
         elif row.marker_suppressed or (overrides and ref in overrides):
             review[ref] = {"reason": "JLC_FOOTPRINT marker suppressed the correction",
                            "correction": from_library.pop(ref, None) or overrides[ref]}
-    res.orientation = {"applied": applied, "needs_review": review, "from_library": from_library}
+    res.orientation = {"applied": applied, "needs_review": review,
+                       "from_library": {r.designator: from_library[r.designator] for r in res.pnp
+                                        if r.used_offsets and r.designator in from_library}}
     return res
 
 

@@ -511,6 +511,12 @@ def op_export(args):
     return _export_product(prod, kind)
 
 
+def _discard_export(path):
+    if os.path.dirname(path) == WORK_DIR and os.path.basename(path).startswith("export-"):
+        with contextlib.suppress(OSError):
+            os.remove(path)
+
+
 def _export_product(prod, kind):
     fn, ext = {'board': ('createEagleBrdExportOptions','.brd'),
                'schematic': ('createEagleSchExportOptions','.sch'),
@@ -519,10 +525,14 @@ def _export_product(prod, kind):
     path = os.path.join(WORK_DIR, f"export-{uuid.uuid4().hex}{ext}")
     t0 = time.perf_counter()
     em = prod.exportManager
-    if not em.execute(getattr(em, fn)(path)) or not os.path.exists(path):
-        raise BridgeError("export_failed", f"Fusion did not write the {kind} export")
-    return {"path": path, "bytes": os.path.getsize(path), "ms": round((time.perf_counter() - t0) * 1000, 1),
-            "name": prod.name}
+    try:
+        if not em.execute(getattr(em, fn)(path)) or not os.path.exists(path):
+            raise BridgeError("export_failed", f"Fusion did not write the {kind} export")
+        return {"path": path, "bytes": os.path.getsize(path), "ms": round((time.perf_counter() - t0) * 1000, 1),
+                "name": prod.name}
+    except Exception:
+        _discard_export(path)
+        raise
 
 
 def op_export_gerbers(args):
@@ -1414,12 +1424,6 @@ def _launch_eagle_pair_import(rid):
         _import_update(record, status='state_unknown' if attempted else 'not_started', error=str(ex))
 
 
-def _discard_import_export(path):
-    if os.path.dirname(path) == WORK_DIR and os.path.basename(path).startswith("export-"):
-        with contextlib.suppress(OSError):
-            os.remove(path)
-
-
 def _verify_import_links(doc, sch_doc, brd_doc, created, exports):
     design = _document_product(doc,'design')
     sch,brd = design.schematic,design.board
@@ -1440,7 +1444,7 @@ def _verify_import_links(doc, sch_doc, brd_doc, created, exports):
                     raise ValueError('Native document or reciprocal linked export differs from the imported family')
         finally:
             if linked['path'] != exports[kind]['path']:
-                _discard_import_export(linked['path'])
+                _discard_export(linked['path'])
 
 
 def _pending_import_first_save(record, family):
@@ -1559,7 +1563,7 @@ def op_finish_eagle_pair_import(args):
         _import_update(record, status='state_unknown', error=str(ex), next_action='Inspect native dialogs and documents; do not start a second import. Retry finish only for this same request after resolving its state.')
     finally:
         for path in transient:
-            _discard_import_export(path)
+            _discard_export(path)
     return op_eagle_pair_import_status({'request_id':rid})
 
 

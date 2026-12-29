@@ -653,6 +653,7 @@ def check(path: str, root: ET.Element, copper_layers: int, tol_mm: float = 0.05)
                 if s == "inner":
                     expected = {inner[p]} if p in inner else unidentified
                 if expected & required:
+                    info["status"] = "unverified"
                     problems.append(f"{os.path.basename(p)} has no verifiable copper artwork on a populated layer")
             if st.size and outline and (st.size[0] > outline[0] + 0.3 or st.size[1] > outline[1] + 0.3):
                 problems.append(f"{os.path.basename(p)} is {st.size} mm, larger than the board {outline} mm")

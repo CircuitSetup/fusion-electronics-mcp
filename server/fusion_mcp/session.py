@@ -459,15 +459,16 @@ class Session:
                 self.run(post, editor, timeout=30, expected_document_id=target_id)
             after = self.snapshot(board, schematic, expected_document_id=target_id,
                                   editor=editor, target_document_id=target_id)
-        except (BridgeUnavailable, BridgeOpError, OSError) as ex:
-            raise WriteUncertain(f"Could not verify the write: {ex}. {uncertain}.") from None
-        shown = list(res.get("dialogs", []))
-        messages = list(res.get("messages", []))
-        try:
+            if ((before.board_xml is not None and after.board_xml is None)
+                    or (before.sch_xml is not None and after.sch_xml is None)):
+                raise ValueError("A previously available design export is missing")
+            shown = list(res.get("dialogs", []))
+            messages = list(res.get("messages", []))
             ok, detail = verify(before, after)
-        except (BridgeUnavailable, BridgeOpError, OSError, ValueError, LookupError, ET.ParseError, StopIteration) as ex:
+        except (BridgeUnavailable, BridgeOpError, WriteFailed, OSError, ValueError, LookupError, ET.ParseError,
+                StopIteration, TypeError, AttributeError, OverflowError) as ex:
             self._drc_cache = None
-            operation = commands.split(maxsplit=1)[0] if commands else "write"
+            operation = commands.split(maxsplit=1)[0] if commands.strip() else "write"
             raise WriteUncertain(f"Could not verify {operation} on {editor} {target_id}: {ex}. {uncertain}.") from ex
         if editor == 'board' and after.board_xml is not None:
             from fusion_offline import requirements as requirements_checks

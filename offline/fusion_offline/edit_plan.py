@@ -15,10 +15,15 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 
 
+def xml_text(element):
+    text = element.text or ''
+    return text if element.tag in ('text', 'description') else text.strip()
+
+
 def xml_hash(xml):
     if xml is None: return None
     def node(e):
-        return [e.tag, sorted(e.attrib.items()), (e.text or '').strip(), [node(c) for c in e]]
+        return [e.tag, sorted(e.attrib.items()), xml_text(e), [node(c) for c in e]]
     return digest(node(D.read_xml(xml.encode() if isinstance(xml,str) else xml)))
 
 
@@ -238,7 +243,7 @@ def geometry_hash(element):
         children = [node(c) for c in e if c.tag != 'description']
         if e.find('vertex') is None:
             children.sort(key=lambda x: json.dumps(x, sort_keys=True))
-        return [e.tag, attrs, (e.text or '').strip(), children]
+        return [e.tag, attrs, xml_text(e), children]
     return digest(node(element))
 
 

@@ -19,7 +19,7 @@ from ..pairs import _seg_dist
 from ..placement_check import pads as placed_pads
 from ..part_placement import verify_names
 from ..router import route_minimums
-from ..stitch import _inside_poly, _restrict_polygon, board_obstacles, outline_vertices, segments_intersect
+from ..stitch import _inside_poly, _restrict_polygon, board_obstacles, outline_contours, segments_intersect
 from .board import route_geometry, route_owners
 from .canonical import canonical_digest, canonical_json_bytes
 from .manifest import finding_status
@@ -98,22 +98,30 @@ def _point(node, x="x", y="y"):
 
 
 def _outline(board):
+    contours = _board_contours(board)
+    if len(contours) != 1:
+        raise UnverifiedGeometry("outline has more than one closed contour")
+    return contours[0]
+
+
+def _board_contours(board):
     contour = board.findall("./plain/*[@layer='20']")
     if any(edge.tag != "wire" or float(edge.get("curve", "0")) != 0 for edge in contour):
-        raise UnverifiedGeometry("outline requires a straight, single closed wire contour")
+        raise UnverifiedGeometry("outline requires straight closed wire contours")
     if len(contour) < 3:
         raise ValueError("outline must have at least three segments")
-    vertices = outline_vertices(
+    contours = outline_contours(
         (*_point(edge, "x1", "y1"), *_point(edge, "x2", "y2")) for edge in contour
     )
-    polygon = ET.Element("polygon", layer="41")
-    for x, y in vertices:
-        ET.SubElement(polygon, "vertex", x=str(x), y=str(y))
-    try:
-        _restrict_polygon(polygon, (1, 16), "outline")
-    except UnverifiedGeometry as exc:
-        raise ValueError(str(exc)) from exc
-    return vertices
+    for vertices in contours:
+        polygon = ET.Element("polygon", layer="41")
+        for x, y in vertices:
+            ET.SubElement(polygon, "vertex", x=str(x), y=str(y))
+        try:
+            _restrict_polygon(polygon, (1, 16), "outline")
+        except UnverifiedGeometry as exc:
+            raise ValueError(str(exc)) from exc
+    return contours
 
 
 def _inside_outline(outline, point):

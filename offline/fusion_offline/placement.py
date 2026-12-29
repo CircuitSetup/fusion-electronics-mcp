@@ -63,6 +63,7 @@ class Model:
     outline: tuple        # x0, y0, x1, y1
     keepouts: list = field(default_factory=list)   # (x, y, r): holes and restrict circles
     contour: tuple | None = ()
+    cutouts: tuple = ()
 
 
 def load(root: ET.Element) -> Model:
@@ -102,13 +103,12 @@ def load(root: ET.Element) -> Model:
     keep = [(_f(h, "x"), _f(h, "y"), _f(h, "drill") / 2) for h in board.iterfind("./plain/hole")]
     keep += [(_f(c, "x"), _f(c, "y"), _f(c, "radius")) for c in board.iterfind("./plain/circle")
              if c.get("layer") in ("39", "40", "41", "42") and _f(c, "width") == 0]
-    from .compiler.validate import _outline
-    has_outline = board.find("./plain/*[@layer='20']") is not None
+    from .part_placement import placement_outline
     try:
-        contour = _outline(board) if has_outline else ()
+        contour, cutouts = placement_outline(board)
     except ValueError:
-        contour = None
-    return Model(parts, nets, (min(xs), min(ys), max(xs), max(ys)) if xs else (0, 0, 0, 0), keep, contour)
+        contour, cutouts = None, ()
+    return Model(parts, nets, (min(xs), min(ys), max(xs), max(ys)) if xs else (0, 0, 0, 0), keep, contour, cutouts)
 
 
 def _mst(points):
@@ -216,7 +216,7 @@ def suggest(m: Model, exclude=("GND",), fixed=(), crossing_weight: float = 2.0, 
                     continue
                 left, bottom, right, top_edge = bx
                 if not _edge_clear([(left, bottom), (right, bottom), (right, top_edge), (left, top_edge)],
-                                   m.contour, 0):
+                                   m.contour, 0, m.cutouts):
                     continue
                 changed = []
                 candidate_lengths = lengths.copy()

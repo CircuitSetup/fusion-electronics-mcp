@@ -89,6 +89,41 @@ class RoutingFollowupTest(unittest.TestCase):
         part = cluster_place.read_parts(cluster_place.applied(root, cluster(root)))[0]["R1"]
         assert part.to_board(*part.pads["1"][:2])[0] < part.to_board(*part.pads["2"][:2])[0]
 
+    def test_placement_avoids_an_internal_cutout_even_when_the_box_contains_it(self):
+        root = ET.fromstring(test_offline.ClusterPlaceTest.BOARD)
+        points = [(15.3, 15.9), (15.5, 15.9), (15.5, 16.1), (15.3, 16.1)]
+        for a, b in zip(points, points[1:] + points[:1]):
+            ET.SubElement(root.find(".//plain"), "wire", layer="20", x1=str(a[0]), y1=str(a[1]),
+                          x2=str(b[0]), y2=str(b[1]), width="0")
+        plan = cluster(root)
+        self.assertIn("R1", plan.moves)
+        part = cluster_place.read_parts(cluster_place.applied(root, plan))[0]["R1"]
+        model = placement.load(root)
+        row, = placement.suggest(model, fixed=("U1",), radius=20, step=1)["suggestions"]
+        for left, bottom, right, top in (part.board_box(), model.parts["R1"].box(*row["to"])):
+            self.assertTrue(right < 15.3 or left > 15.5 or top < 15.9 or bottom > 16.1)
+
+    def test_both_placement_tools_refuse_unmodeled_milling(self):
+        root = ET.fromstring(test_offline.ClusterPlaceTest.BOARD)
+        ET.SubElement(root.find(".//plain"), "wire", layer="46", x1="15", y1="15", x2="15", y2="17", width="1")
+        with self.assertRaises(UnverifiedGeometry):
+            cluster(root)
+        model = placement.load(root)
+        self.assertGreater(placement.score(model)["ratsnest_mm"], 0)
+        with self.assertRaises(UnverifiedGeometry):
+            placement.suggest(model)
+
+    def test_disconnected_outlines_are_not_treated_as_a_board_with_cutouts(self):
+        root = ET.fromstring(test_offline.ClusterPlaceTest.BOARD)
+        points = [(42, 8), (48, 8), (48, 10), (42, 10)]
+        for a, b in zip(points, points[1:] + points[:1]):
+            ET.SubElement(root.find(".//plain"), "wire", layer="20", x1=str(a[0]), y1=str(a[1]),
+                          x2=str(b[0]), y2=str(b[1]), width="0")
+        with self.assertRaises(UnverifiedGeometry):
+            cluster(root)
+        with self.assertRaises(UnverifiedGeometry):
+            placement.suggest(placement.load(root))
+
 
     def test_suggest_does_not_rescore_unaffected_net_trees(self):
         root = ET.fromstring(test_offline.ClusterPlaceTest.BOARD)
@@ -131,6 +166,13 @@ class RoutingFollowupTest(unittest.TestCase):
         b = footprints.Courtyard("B", "top", [rect(-4, .5, 4, 1.5)])
         issues = footprints.courtyard_conflicts({"A": a, "B": b}, region=(-1, -2, 1, 2))
         assert len(issues) == 1 and issues[0]["status"] == "overlap"
+
+    def test_courtyard_region_skips_distant_polygons_before_axis_checks(self):
+        poly = [(10, 10), (20, 10), (20, 15), (10, 15)]
+        cys = {ref: footprints.Courtyard(ref, "top", [poly]) for ref in ("A", "B", "C")}
+        with patch.object(footprints, "separation", wraps=footprints.separation) as compare:
+            self.assertEqual(footprints.courtyard_conflicts(cys, region=(0, 0, 3, 4)), [])
+        compare.assert_not_called()
 
 
     def test_current_width_verdict_uses_unrounded_values(self):

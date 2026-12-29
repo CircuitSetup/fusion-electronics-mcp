@@ -146,14 +146,13 @@ def nearest_contact_tree(groups, centres, *, deadline=None):
     while remaining:
         for target in remaining:
             for start in groups[joined]:
-                _check_deadline(deadline)
-                candidate = min(
-                    (sum((a - b) ** 2 for a, b in zip(centres[start], centres[goal])),
-                     *sorted((start, goal)))
-                    for goal in groups[target]
-                )
-                if target not in best or candidate < best[target]:
-                    best[target] = candidate
+                for goal in groups[target]:
+                    if deadline is not None:
+                        _check_deadline(deadline)
+                    candidate = (sum((a - b) ** 2 for a, b in zip(centres[start], centres[goal])),
+                                 *sorted((start, goal)))
+                    if target not in best or candidate < best[target]:
+                        best[target] = candidate
         joined = min(remaining, key=lambda target: best[target])
         edges.append(best.pop(joined)[1:])
         remaining.remove(joined)
@@ -211,13 +210,15 @@ def _request(base, board, selected_nets, prior, *, router_version=None, deadline
         escapes = {}
         if net in signals and set(allowed).intersection(stack[1:-1]):
             for via in signals[net].findall("via"):
+                _check_deadline(deadline)
                 xy = tuple(float(via.attrib[axis]) for axis in ("x", "y"))
-                layers = tuple(layer for layer in via_layers(root, via) if layer in allowed)
+                layers = tuple(layer for layer in via_layers(root, via, stack=stack) if layer in allowed)
                 if layers:
                     escapes[xy] = layers
         launches = {}
         if escapes:
             for wire in signals[net].findall("wire"):
+                _check_deadline(deadline)
                 layer = int(wire.attrib["layer"])
                 a, b = (tuple(float(wire.attrib[f"{axis}{end}"]) for axis in ("x", "y")) for end in (1, 2))
                 for start, end in ((a, b), (b, a)):
@@ -240,6 +241,7 @@ def _request(base, board, selected_nets, prior, *, router_version=None, deadline
         else:
             edges = nearest_contact_tree(groups, centres, deadline=deadline)
         for start, goal in edges:
+            _check_deadline(deadline)
             source, source_layers = launch(pads[start], pads[goal][0][:2])
             target, target_layers = launch(pads[goal], source)
             conn = Conn(f"{net}:{canonical_digest([net, start, goal])}", net, source,

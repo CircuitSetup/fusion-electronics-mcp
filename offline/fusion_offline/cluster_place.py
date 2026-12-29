@@ -149,14 +149,13 @@ def solve(root: ET.Element, blocks: list[dict], rails: set, fixed: set | None = 
     taken = [parts[r].board_box() for r in parts if r not in movable]
     taken += _keepouts(root)
     outline = _outline(root)
-    from .part_placement import _edge_clear
-    from .compiler.validate import _outline as board_outline
-    contour = board_outline(root.find("./drawing/board")) if outline else ()
+    from .part_placement import _edge_clear, placement_outline
+    contour, cutouts = placement_outline(root.find("./drawing/board"))
     nets_of = lambda r: {p: pad_net.get((r, p)) for p in parts[r].pads}
 
     def fits(box):
         x0, y0, x1, y1 = box
-        if not _edge_clear([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], contour, .3):
+        if not _edge_clear([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], contour, .3, cutouts):
             return False
         return not any(_overlap(box, t) for t in taken)
 

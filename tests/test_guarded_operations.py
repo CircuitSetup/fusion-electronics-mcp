@@ -55,13 +55,25 @@ class GuardedOperationsTest(unittest.TestCase):
             session.snapshot()
 
     def test_verifier_exception_after_dispatch_preserves_uncertain_state(self):
-        for error in (KeyError("R1"), ET.ParseError("bad XML"), ValueError("invalid via")):
+        for error in (KeyError("R1"), ET.ParseError("bad XML"), ValueError("invalid via"),
+                      TypeError("missing XML"), AttributeError("missing signal")):
             fake = FakeFusion(parts_root())
             session = Session(fake)
             with self.subTest(error=error), self.assertRaisesRegex(WriteUncertain, "verify"):
                 session.verified_write("board", "MOVE 'R1' (6 5);", Mock(side_effect=error), schematic=False)
             self.assertTrue(any("MOVE" in c for c in fake.ran))
             self.assertFalse(any("UNDO" in c for c in fake.ran))
+
+    def test_lost_board_after_dispatch_is_uncertain_before_verification(self):
+        fake = FakeFusion(parts_root())
+        session = Session(fake)
+        before = Snapshot(board_xml=fake.xml)
+        verify = Mock(return_value=(True, "done"))
+        with (patch.object(session, "snapshot", side_effect=[before, Snapshot()]),
+              self.assertRaisesRegex(WriteUncertain, "MOVE.*board")):
+            session.verified_write("board", "MOVE 'R1' (6 5);", verify, schematic=False)
+        verify.assert_not_called()
+        self.assertEqual(len(fake.ran), 1)
 
     def test_with_grid_preserves_quoted_whitespace(self):
         value = "VALUE 'R1' '10  k';"

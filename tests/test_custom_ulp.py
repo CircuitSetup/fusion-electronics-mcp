@@ -160,6 +160,12 @@ class CustomUlpTest(unittest.TestCase):
             result = M.preview(session, 'example', [], 'session:one', self.root / 'registry', directory)
             applied = M.apply(session, result['plan_path'], result['sha256'], self.root / 'registry', directory)
             self.assertEqual(applied['status'], 'state_unknown', outcome)
+            if outcome == 'failed_batch':
+                report = json.loads(Path(applied['report_path']).read_text())
+                self.assertEqual(applied['batch']['failed']['command'], 'GRID LAST;')
+                self.assertEqual(report['batch']['failed']['messages'], ['invalid grid'])
+                self.assertEqual(report['messages'], ['partial change'])
+                self.assertEqual(report['after']['board'], session.xml.decode())
             self.assertEqual(len(session.writes), 1)
             with self.assertRaises(ValueError): M.apply(session, result['plan_path'], result['sha256'], self.root / 'registry', directory)
             self.assertEqual(len(session.writes), 1)
@@ -276,7 +282,9 @@ class FakeSession:
         if self.outcome == 'unrelated': root.find(".//element[@name='R2']").set('value', 'wrong')
         self.xml = ET.tostring(root)
         if self.outcome == 'failed_batch':
-            return {'batch': {'success': False}}
+            return {'batch': {'success': False, 'failed': {'index': 2, 'command': 'GRID LAST;',
+                                                           'messages': ['invalid grid']}},
+                    'messages': ['partial change']}
         return {'dialogs': [{'expected': False}]} if self.outcome == 'dialog' else {}
 
 

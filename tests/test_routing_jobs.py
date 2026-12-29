@@ -185,6 +185,13 @@ class RoutingJobsTest(unittest.TestCase):
               self.assertRaisesRegex(ValueError, "budget exhausted")):
             self.service.nearest_contact_tree([[key] for key in centres], centres, deadline=3)
 
+    def test_deadline_interrupts_a_single_large_target_group(self):
+        centres = {(str(i), "1"): (i, 0) for i in range(2000)}
+        source, *targets = centres
+        with (patch.object(self.service, "monotonic", side_effect=count()),
+              self.assertRaisesRegex(ValueError, "budget exhausted")):
+            self.service.nearest_contact_tree([[source], targets], centres, deadline=4)
+
     def test_same_request_in_two_directories_has_identical_bytes(self):
         base = self.compile()
         first = self.plan(base, ["VCC", "GND"])

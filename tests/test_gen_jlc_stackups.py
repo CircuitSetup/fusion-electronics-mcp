@@ -64,3 +64,11 @@ class JlcStackupGenerationTest(unittest.TestCase):
                 indexed = params["mtCopper"].split()
                 self.assertEqual([indexed[n - 1 if n < 9 else n - 49] for n in classic],
                                  [layer.find("material").get("thickness") for layer in native])
+                insulators = [layer for layer in root.findall(".//layerstackup/layerdef")
+                              if layer.get("type") in ("Core", "Prepreg")]
+                gaps = params["mtIsolate"].split()
+                self.assertEqual(len(gaps), 15)
+                self.assertEqual([gaps[n - 1 if n < 9 else n - 49] for n in classic[:-1]],
+                                 [layer.find("material").get("thickness") for layer in insulators])
+                self.assertEqual(re.findall(r"[+*]", params["layerSetup"]),
+                                 ["*" if layer.get("type") == "Core" else "+" for layer in insulators])

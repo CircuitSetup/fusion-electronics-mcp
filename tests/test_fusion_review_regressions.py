@@ -163,6 +163,24 @@ class FusionReviewRegressions(unittest.TestCase):
             addin._verify_import_links(design, schematic, board, docs, baseline)
             self.assertEqual({p.name for p in root.iterdir()}, {"schematic", "board"})
 
+    def test_failed_native_export_removes_its_partial_file(self):
+        addin = load_addin()
+        with TemporaryDirectory() as folder:
+            addin.WORK_DIR = folder
+            retained = Path(folder) / "export-kept.brd"
+            retained.write_bytes(b"prior export")
+            for raises in (False, True):
+                def execute(path):
+                    Path(path).write_bytes(b"partial")
+                    if raises:
+                        raise RuntimeError("export interrupted")
+                    return False
+
+                em = SimpleNamespace(createEagleBrdExportOptions=lambda path: path, execute=execute)
+                with self.subTest(raises=raises), self.assertRaises(RuntimeError if raises else addin.BridgeError):
+                    addin._export_product(SimpleNamespace(exportManager=em, name="PCB"), "board")
+                self.assertEqual(list(Path(folder).iterdir()), [retained])
+
     def test_live_basic_board_stops_before_writing_on_context_mismatch(self):
         fake = Mock()
         fake.get_context.return_value = {"active_document": {"name": "other", "document_id": "production"}}
