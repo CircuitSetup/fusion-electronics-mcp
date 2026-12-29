@@ -241,7 +241,9 @@ Select the staged schematic and board in Fusion, then call `finish_eagle_pair_im
 
 Use `search_fusion_libraries` to search Fusion's locally indexed libraries, including inactive entries. Download missing libraries and activate the selected library in Library Manager before placement. `search_library` searches the MCP's separate JSON component catalog.
 
-For custom parts, use a verified KiCad footprint with `create_library_part`, then insert it into an active Fusion library with `insert_library_part`. Save the library before attaching a STEP model where supported, and close it before placing its parts.
+The [offline footprint editor](docs/footprints.md) edits local EAGLE XML libraries and generates passives, SOIC, SOT, QFN, QFP and connector footprints. Inspect the dimensioned SVG and verify every terminal against reviewed manufacturer evidence before exporting a new `.lbr`.
+
+For KiCad conversion, use a verified footprint with `create_library_part`, then insert it into an active Fusion library with `insert_library_part`. Save the library before attaching a STEP model where supported, and close it before placing its parts.
 
 Custom definitions support grouped pins, multiple units, package variants, and datasheet references. Multi-unit parts require gate-qualified pins and explicit unit placement. Automatic block layout does not support them.
 

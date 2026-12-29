@@ -15,6 +15,8 @@ Use the exact orderable part's pinout and the manufacturer's applicable package 
 
 Report symbol, footprint and 3D status separately. Missing or unverified assets keep the library part incomplete; neither a downloaded asset nor a generated box establishes engineering approval. Do not substitute another package silently or fabricate a human pin-evidence review. Internet search and installation are performed by the host AI using its available tools; `get_datasheet_workflow` supplies instructions and queries, not an automatic downloader/installer.
 
+The [offline footprint editor](footprints.md) uses the reviewed pin table and drawing to check edits and generated packages before exporting a new EAGLE library. Use `new_part` to build complete symbols when the original device omits terminals.
+
 `create_library_part` accepts an existing KiCad footprint. Supply datasheet-derived `pin_names` and `directions` and the cited pages in `datasheet`. Include every electrical terminal, including exposed pads. Leave unused pins unwired and retain their datasheet directions. Set direction `nc` for NC/DNC terminals. Mechanical holes and mounting features stay in the footprint only.
 
 Each electrical pad gets its own symbol pin. For example, `pin_names={"2": "GND", "5": "GND"}` produces `GND@2` and `GND@5`. Use `GND` to address both in `directions`, `pin_groups`, `pin_units` or `pin_sides`, or use the full identifiers to address them separately. Pads omitted from `pin_names` keep their pad identifiers. When adding a variant to an older symbol that intentionally shares one pin across several pads, provide an explicit `pin_map`.

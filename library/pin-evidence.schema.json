@@ -126,6 +126,15 @@
       },
       "minItems": 1
     },
+    "land_pattern_profile": {
+      "type": "object",
+      "required": ["id", "package_source"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "package_source": {"type": "string", "minLength": 1}
+      },
+      "additionalProperties": false
+    },
     "land_pattern": {
       "type": "object",
       "description": "Part-specific manufacturer drawing geometry. Uses the pinout source unless a separate drawing is specified.",

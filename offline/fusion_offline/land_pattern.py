@@ -97,12 +97,13 @@ def _pad_dimensions(pad, anchor, turn):
         shape = pad.get('shape', 'round').lower()
         slot = shape == 'slot' or any(key.lower() == 'slotlength' for key in pad.attrib)
         dimensions.update(drill_mm=None if slot else _xml_number(pad, 'drill', positive=True),
-                          diameter_mm=_xml_number(pad, 'diameter', positive=True) if shape == 'round' and not slot else None,
+                          diameter_mm=_xml_number(pad, 'diameter', positive=True)
+                          if shape in ('round', 'square', 'octagon') and not slot else None,
                           shape=shape)
     return dimensions
 
 
-def compare(root, ref, evidence, actual_sha256, *, identity=None):
+def compare(root, ref, evidence, actual_sha256, *, identity=None, measure_draft=False):
     """Return individually sourced findings for a placed reference and its drawing."""
     identity = evidence if identity is None else identity
     binding = identity.get('land_pattern_profile') if 'land_pattern' not in evidence else None
@@ -136,7 +137,8 @@ def compare(root, ref, evidence, actual_sha256, *, identity=None):
         approval = review_status(evidence)
         if approval != 'approved':
             add('review', 'fail' if approval == 'rejected' else 'unknown', approval, 'approved')
-            return out
+            if not measure_draft or approval == 'rejected':
+                return out
         if (not source.get('source') or not source.get('revision') or not isinstance(pages, list)
                 or not pages or any(type(page) is not int or page < 1 for page in pages) or not actual_sha256):
             add('source', 'unknown', 'Drawing, revision, pages or local source bytes unavailable')
