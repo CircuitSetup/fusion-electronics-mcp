@@ -7,6 +7,7 @@ from ..design import parse_board_design
 from ..eagle import Pad, UnverifiedGeometry
 from ..footprints import packages, transform
 from ..placement_check import pads as placed_pads
+from ..si import arc_centre
 from ..stitch import _restrict_polygon, _restrict_shape
 
 _COLORS = ("#a73037", "#154aa6", "#966008", "#16704e", "#6547a8", "#137984")
@@ -72,8 +73,13 @@ class _Drawing:
         for x, y, curve in points[1:]:
             end = self.point(x, y)
             if curve and start != (x, y):
-                radius = math.dist(start, (x, y)) / (2 * abs(math.sin(math.radians(curve) / 2)))
-                self.point(*start, radius * 2)
+                cx, cy, radius = arc_centre(*start, x, y, curve)
+                first = math.atan2(start[1] - cy, start[0] - cx)
+                # Only cardinal points within the swept arc can expand the endpoint bounds.
+                for dx, dy in ((1, 0), (0, 1), (-1, 0), (0, -1)):
+                    sweep = (math.atan2(dy, dx) - first) * (1 if curve > 0 else -1)
+                    if sweep % math.tau <= math.radians(abs(curve)):
+                        self.point(cx + radius * dx, cy + radius * dy)
                 path.append(f"A {_number(radius)} {_number(radius)} 0 {int(abs(curve) > 180)} {int(curve < 0)} {end}")
             else:
                 path.append(f"L {end}")

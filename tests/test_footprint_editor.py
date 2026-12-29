@@ -125,6 +125,15 @@ class FootprintTest(unittest.TestCase):
         self.assertIn('Original pads unavailable', view['svg'])
         self.assertIn('Original pads unavailable', Path(self.export(result)['preview_path']).read_text(encoding='utf-8'))
 
+    def test_preview_fits_arc_sweep_instead_of_full_circle(self):
+        for angle, height in ((.001, 1.65), (-180, 2.65), (270, 1 + 2**.5)):
+            wire = dict(add='wire', layer=51, width=.05, x1=-1, y1=1, x2=1, y2=1, curve=angle)
+            view = server.preview_footprint(self.edit([*RESIZE, wire])['plan'])
+            group = ET.fromstring(view['svg']).find('{*}g')
+            scale = float(group.get('transform').split('scale(')[1].rstrip(')'))
+            with self.subTest(angle=angle):
+                self.assertAlmostEqual(scale, 430 / height)
+
     def test_zero_width_milling_lines_are_visible(self):
         change = dict(add='wire', layer=46, width=0, x1=-1, y1=2, x2=1, y2=2)
         view = server.preview_footprint(self.edit([*RESIZE, change])['plan'])
