@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from . import router as RT
 from .junctions import canonicalize_signal
 from .route_groups import grouped, trace_profiles
-from .routing_budget import BudgetStop, RoutingBudget, RoutingJob, SearchDiagnostics, SearchProgress
+from .routing_budget import RoutingBudget, RoutingJob, SearchDiagnostics, SearchProgress
 from .sch_plan import GROUND, SUPPLY
 
 
@@ -102,6 +102,11 @@ def _route_direction(root, connection, checkpoint=None):
     return c
 
 
+def _prepare_connection(root, connection, checkpoint):
+    c = _route_direction(root, connection, checkpoint)
+    return c.start, c.start_layers, c.goal, c.goal_layers, _not_joined(root, c, checkpoint)
+
+
 def route_all(root: ET.Element, conns: list[Conn], vias: bool = True, rounds: int = 3,
               rip_cost: float = 15.0, policies=None, priorities=None, *,
               budget: RoutingBudget | None = None, protected_nets=(), clock=None,
@@ -109,19 +114,28 @@ def route_all(root: ET.Element, conns: list[Conn], vias: bool = True, rounds: in
     kw["profiles"] = trace_profiles(root, policies)
     policies = {net: {k: v for k, v in settings.items() if k not in ("route_group", "sensitive")}
                 for net, settings in (policies or {}).items()}
+    work = copy.deepcopy(root)
+    ids = {c.id for c in conns}
+    if len(ids) != len(conns) or "" in ids:
+        raise ValueError("Routing connection IDs must be nonempty and unique")
+    # Existing copper can carry tags from a previous job with the same IDs.
+    old_tags = [(el, tag) for el in work.iter() if (tag := el.get("mcp_conn")) in ids]
+    for el, _ in old_tags:
+        el.set("mcp_conn", "")
+    protected = set(protected_nets)
     if budget is not None:
         job = RoutingJob(budget) if clock is None else RoutingJob(budget, clock)
-        result = _bounded_route_all(root, conns, vias, rip_cost, policies or {}, priorities or {},
-                                    job, set(protected_nets), kw)
+        result = _bounded_route_all(work, conns, vias, rip_cost, policies, priorities or {}, job, protected, kw)
     else:
-        result = _legacy_route_all(root, conns, vias, rounds, rip_cost, policies, priorities, **kw)
+        result = _legacy_route_all(work, conns, vias, rounds, rip_cost, policies, priorities, protected, **kw)
+    for el, tag in old_tags:
+        el.set("mcp_conn", tag)
     if canonicalize:
         canonicalize_routed_signals(result.root, (route.net for route in result.routes.values()))
     return result
 
 
-def _legacy_route_all(root, conns, vias, rounds, rip_cost, policies, priorities, **kw):
-    work = copy.deepcopy(root)
+def _legacy_route_all(work, conns, vias, rounds, rip_cost, policies, priorities, protected, **kw):
     res = Result(root=work)
     by_id = {c.id: c for c in conns}
     tries = Counter()
@@ -134,8 +148,12 @@ def _legacy_route_all(root, conns, vias, rounds, rip_cost, policies, priorities,
     base_options = kw.copy()
     while queue:
         original = queue.pop(0)
+        if original.net in protected:
+            res.failed[original.id] = f"Net {original.net} is protected from routing"
+            continue
         c = _route_direction(work, original)
         kw = {**base_options, **(policies or {}).get(c.net, {})}
+        kw.pop("cache", None)  # Route against this run's current copper.
         allow_vias = vias and kw.pop('vias', True)
         if c.id in res.routes:
             continue
@@ -180,17 +198,9 @@ def _legacy_route_all(root, conns, vias, rounds, rip_cost, policies, priorities,
     return res
 
 
-def _bounded_route_all(root, conns, vias, rip_cost, policies, priorities, job, protected, options):
-    work = copy.deepcopy(root)
+def _bounded_route_all(work, conns, vias, rip_cost, policies, priorities, job, protected, options):
     res = Result(root=work)
     by_id = {c.id: c for c in conns}
-    if len(by_id) != len(conns) or "" in by_id:
-        raise ValueError("Routing connection IDs must be nonempty and unique")
-
-    # Existing copper can carry tags from a previous job with the same IDs.
-    old_tags = [(el, tag) for el in work.iter() if (tag := el.get("mcp_conn")) in by_id]
-    for el, _ in old_tags:
-        el.set("mcp_conn", "")
 
     progress = {c.id: SearchProgress(job, job.budget.max_vias_per_connection) for c in conns}
     rip_rounds = Counter()
@@ -228,13 +238,9 @@ def _bounded_route_all(root, conns, vias, rip_cost, policies, priorities, job, p
         kw.pop("tap_exclude", None)
 
         def search(soft_tags=None):
-            try:
-                target = _route_direction(work, c, state.checkpoint)
-            except BudgetStop as error:
-                return RT.Route(c.net, problems=[str(error)], diagnostics=state.finish(error.termination))
-            return RT.route(work, c.net, target.start, target.start_layers, target.goal, target.goal_layers, width=c.width,
+            return RT.route(work, c.net, c.start, c.start_layers, c.goal, c.goal_layers, width=c.width,
                             vias=allow_vias, join_existing=True, soft_tags=soft_tags, rip_cost=rip_cost,
-                            _progress=state, _tap_exclude=lambda check: _not_joined(work, target, check), **kw)
+                            _progress=state, _prepare=lambda check: _prepare_connection(work, c, check), **kw)
 
         route = search()
         if route.diagnostics.termination in ("no_path", "max_vias"):
@@ -262,6 +268,4 @@ def _bounded_route_all(root, conns, vias, rip_cost, policies, priorities, job, p
         else:
             res.failed[c.id] = (route.problems or ["no route"])[0]
 
-    for el, tag in old_tags:
-        el.set("mcp_conn", tag)
     return res

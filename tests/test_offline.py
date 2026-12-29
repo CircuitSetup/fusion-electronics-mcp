@@ -4,6 +4,7 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from zipfile import ZipFile
 
 from fusion_offline import bompnp, design as D, eagle, review, si
@@ -294,6 +295,126 @@ class PairGeometryTest(unittest.TestCase):
 
 
 class GerberCheckTest(unittest.TestCase):
+    def test_copper_requires_real_artwork_where_the_board_has_copper(self):
+        from fusion_offline import gerbers as G
+        root = load("mini.brd")
+        with TemporaryDirectory() as tmp:
+            self._cam(root, tmp)
+            top = Path(tmp) / "copper_top_l1.gbr"
+            for body in ("", self._coord(5, 5, 2), "%LPC*%\n" + self._coord(5, 5, 3), "D01*", "D03*",
+                         "BOGUSD03*", "D99*\nX3Y4D03*", "G36*\nX0Y0D02*\nX1Y2D01*"):
+                with self.subTest(body=body):
+                    self._write_gerber(top, body)
+                    self.assertFalse(G.check(tmp, root, 2)["ok"])
+            self._write_gerber(top, self._region([(0, 0), (1, 0), (1, 1)]))
+            self.assertTrue(G.check(tmp, root, 2)["ok"])
+            root.find(".//param[@name='layerSetup']").set("value", "(1+2*15+16)")
+            root.find(".//via").set("extent", "1-2")
+            (Path(tmp) / "drill_1_16.xln").rename(Path(tmp) / "drill_1_2.xln")
+            for layer in (2, 15):
+                self._write_gerber(Path(tmp) / f"copper_inner_l{layer}.gbr", "")
+            self.assertFalse(G.check(tmp, root, 4)["ok"])
+            self._write_gerber(Path(tmp) / "copper_inner_l2.gbr", self._coord(11.3, 2.4, 3))
+            self.assertTrue(G.check(tmp, root, 4)["ok"])
+            ET.SubElement(root.find(".//signal"), "polygon", layer="15", pour="cutout")
+            self.assertTrue(G.check(tmp, root, 4)["ok"])
+            self._write_gerber(Path(tmp) / "copper_inner_l15.gbr", self._coord(1, 1, 3))
+            (Path(tmp) / "copper_inner_l15.gbr").rename(Path(tmp) / "other_copper_l2.gbr")
+            self.assertFalse(G.check(tmp, root, 4)["ok"])
+
+    def test_round_drill_plating_and_layer_span(self):
+        from fusion_offline import gerbers as G
+        root = load("mini.brd")
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self._cam(root, tmp)
+            drill = folder / "drill_1_16.xln"
+            body = drill.read_text()
+            for declaration in ("NPTH", "NON_PLATED", "PLATED"):
+                with self.subTest(declaration=declaration):
+                    drill.write_text(body.replace("M48", f"M48\n;TYPE={declaration}"))
+                    self.assertEqual(G.check(tmp, root, 2)["ok"], declaration == "PLATED")
+            drill.write_text(body)
+            for layer in (2, 15):
+                self._write_gerber(folder / f"copper_inner_l{layer}.gbr", self._coord(11.3, 2.4, 3))
+            root.find(".//param[@name='layerSetup']").set("value", "(1+2*15+16)")
+            for via, name, ok in (("1-16", "drill_1_64.xln", True), ("1-2", "drill_1_16.xln", False),
+                                  ("1-2", "drill.drl", False), ("1-2", "drill_1_2.xln", True),
+                                  ("2-15", "drill_2_303.xln", True), ("2-15", "drill_2_303-NPTH.xln", False)):
+                with self.subTest(via=via, name=name):
+                    root.find(".//via").set("extent", via)
+                    drill = drill.rename(folder / name)
+                    result = G.check(tmp, root, 4)
+                    self.assertEqual(result["ok"], ok, result)
+
+    def test_round_mechanical_holes_cannot_be_in_plated_file(self):
+        from fusion_offline import gerbers as G
+        root = load("mini.brd")
+        ET.SubElement(root.find(".//plain"), "hole", x="1", y="1", drill="1")
+        with TemporaryDirectory() as tmp:
+            self._cam(root, tmp)
+            (Path(tmp) / "drill_1_16.xln").rename(Path(tmp) / "PTH.drl")
+            self.assertFalse(G.check(tmp, root, 2)["ok"])
+
+    def test_shuffled_drills_use_local_candidates_and_match_once(self):
+        from fusion_offline.gerbers import DrillFile, match_drills
+        class Diameter(float):
+            comparisons = 0
+            def __sub__(self, other):
+                Diameter.comparisons += 1
+                return super().__sub__(other)
+
+        expected = [(.30, i + .049, .1) for i in range(500)]
+        made = [(Diameter(.305), i + .051, .1) for i in reversed(range(500))]
+        result = match_drills(DrillFile(holes=expected + expected[:1]), DrillFile(holes=made))
+        self.assertEqual(result["matched"], 500)
+        self.assertEqual(result["unmatched_golden"], expected[:1])
+        self.assertLess(Diameter.comparisons, 5000)
+
+    def test_cam_archives_validate_paths_and_limits_before_extraction(self):
+        from fusion_offline import gerbers as G
+        root = load("mini.brd")
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "fab"
+            folder.mkdir()
+            self._cam(root, folder)
+            archive = Path(tmp) / "fab.zip"
+            for name in ("DRILL_1_16.XLN", "./drill_1_16.xln", "../drill_1_16.xln"):
+                with self.subTest(name=name):
+                    with ZipFile(archive, "w") as z:
+                        for f in folder.iterdir():
+                            z.write(f, f.name)
+                        z.writestr(name, "M48\nM30\n")
+                    with self.assertRaises(ValueError):
+                        G.check(archive, root, 2)
+            with ZipFile(archive, "w") as z:
+                z.writestr("notes.bin", b"123456")
+                z.writestr("more.bin", b"123456")
+            for limit, value in (("MAX_CAM_MEMBER_BYTES", 5), ("MAX_CAM_BYTES", 10), ("MAX_CAM_MEMBERS", 1)):
+                with self.subTest(limit=limit), patch.object(G, limit, value, create=True):
+                    with self.assertRaisesRegex(ValueError, "limit"):
+                        G.check(archive, root, 2)
+
+    def test_profile_must_close_and_include_design_cutouts(self):
+        from fusion_offline import gerbers as G
+        root = load("mini.brd")
+        with TemporaryDirectory() as tmp:
+            self._cam(root, tmp)
+            path = Path(tmp) / "profile.gbr"
+            original = path.read_text()
+            self._write_gerber(path, self._coord(0, 0, 2) + self._coord(20, 10, 1))
+            self.assertFalse(G.check(tmp, root, 2)["ok"])
+            path.write_text(original)
+            points = [(7, 3), (13, 3), (13, 7), (7, 7), (7, 3)]
+            for a, b in zip(points, points[1:]):
+                ET.SubElement(root.find(".//plain"), "wire", layer="20", x1=str(a[0]), y1=str(a[1]),
+                              x2=str(b[0]), y2=str(b[1]))
+            self.assertFalse(G.check(tmp, root, 2)["ok"])
+            for dx in (0, 2):
+                draws = "".join(self._coord(x + dx, y, 1 if i else 2) for i, (x, y) in enumerate(points))
+                path.write_text(original.replace("M02*", draws + "M02*"))
+                self.assertEqual(G.check(tmp, root, 2)["ok"], dx == 0)
+
     def test_empty_profile_fails_for_a_circular_dimension_outline(self):
         from fusion_offline import gerbers as G
 
@@ -468,8 +589,11 @@ class GerberCheckTest(unittest.TestCase):
             valid = profile.read_text(encoding="ascii")
             moves = self._coord(0, 0, 2) + self._coord(20, 10, 2)
             flashes = self._coord(0, 0, 3) + self._coord(20, 10, 3)
-            tolerance = self._coord(0, 0, 2) + self._coord(20.3, 10, 1)
-            short = self._coord(0, 0, 2) + self._coord(19.5, 10, 1)
+            def rectangle(width):
+                return (self._coord(0, 0, 2) + self._coord(width, 0, 1) + self._coord(width, 10, 1)
+                        + self._coord(0, 10, 1) + self._coord(0, 0, 1))
+            tolerance = rectangle(20.3)
+            short = rectangle(19.5)
             curve = self._coord(0, 0, 2) + "G02X20000000Y10000000I10000000J5000000D01*\n"
             for name, body, size, status, message in (
                 ("header only", "", None, None, "profile"),
@@ -549,6 +673,12 @@ class GerberCheckTest(unittest.TestCase):
                     self._write_gerber(path, self._region([(4.9, y), (4.98, y),
                                                            (4.98, y + 0.05), (4.9, y + 0.05)]))
                     self.assertEqual(G.uncovered_pads(path, pads), expected)
+                    self._write_gerber(path, self._coord(4.94, y, 3))
+                    self.assertEqual(G.uncovered_pads(path, pads), expected)
+                    self._write_gerber(path, self._coord(4.90, y, 2) + self._coord(4.98, y, 1))
+                    self.assertEqual(G.uncovered_pads(path, pads), expected)
+            self._write_gerber(path, self._coord(0, 4.95, 2) + self._coord(18, 4.95, 1))
+            self.assertEqual(G.uncovered_pads(path, pads), [])
 
     def test_unsupported_paste_geometry_is_unverified(self):
         from fusion_mcp import server
@@ -951,13 +1081,14 @@ class ClusterPlaceTest(unittest.TestCase):
 
     def test_place_clusters_preserves_bottom_side_on_write(self):
         from unittest import mock
+        from isolated_profile import isolated_profile
         from fusion_mcp import server
         from fusion_mcp.session import Session
         from test_move_parts import FakeFusion
         root = ET.fromstring(self.BOARD)
         root.find(".//element[@name='R1']").set("rot", "MR0")
         fake = FakeFusion(root)
-        with mock.patch.object(server, "session", Session(fake)):
+        with TemporaryDirectory() as tmp, isolated_profile(tmp), mock.patch.object(server, "session", Session(fake)):
             result = server.place_clusters(dry_run=False)
         self.assertIn("R1", result["moves"])
         self.assertTrue(ET.fromstring(fake.xml).find(".//element[@name='R1']").get("rot").startswith("M"))

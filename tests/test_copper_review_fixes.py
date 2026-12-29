@@ -28,7 +28,7 @@ class CopperReviewTest(unittest.TestCase):
 
     def test_cam_checker_requires_drills_in_board_coordinates(self):
         root = ET.fromstring("""<eagle><drawing><board><plain>
-            <wire x1="0" y1="0" x2="20" y2="20" layer="20"/>
+            <rectangle x1="0" y1="0" x2="20" y2="20" layer="20"/>
             <hole x="2" y="3" drill="0.8"/>
             <hole x="5" y="7" drill="0.8"/>
         </plain></board></drawing></eagle>""")
@@ -37,7 +37,8 @@ class CopperReviewTest(unittest.TestCase):
             for name in ("copper_top", "copper_bottom", "mask_top",
                          "mask_bottom", "silk_top", "profile"):
                 (folder / f"{name}.gbr").write_text(
-                    "%FSLAX24Y24*%\nX0Y0D02*\nX200000Y200000D01*\n", encoding="utf-8"
+                    "%FSLAX24Y24*%\n%MOMM*%\nX0Y0D02*\nX200000Y0D01*\nX200000Y200000D01*\n"
+                    "X0Y200000D01*\nX0Y0D01*\nM02*\n", encoding="utf-8"
                 )
             for hits, aligned in (
                 ("X2.00Y3.00\nX5.00Y7.00", True),

@@ -284,7 +284,7 @@ class PickerTest(unittest.TestCase):
         with self.assertRaises(ValueError): self.select()
         self.assertEqual(self.native.posts, [])
 
-    def test_missing_or_duplicate_start_and_truncated_events(self):
+    def test_missing_or_duplicate_start_and_paginated_events(self):
         self.events.events.clear()
         self.events.sequence = 0
         with self.assertRaises(ValueError): self.select()
@@ -294,9 +294,26 @@ class PickerTest(unittest.TestCase):
         self.events.events.clear()
         self.events.sequence = 0
         self.events.append('commandStarting', command_id='ImportSCHAndBRDCmd')
-        for _ in range(200): self.events.append('commandStarting', command_id='Other')
-        with self.assertRaises(ValueError): self.select()
+        for _ in range(199): self.events.append('commandStarting', command_id='Other')
+        self.events.append('commandStarting', command_id='ImportSCHAndBRDCmd')
+        with self.assertRaisesRegex(ValueError, "exactly one still-active"):
+            self.select()
         self.assertTrue(all(args['limit'] <= 200 for op, args in self.calls if op == 'events'))
+
+    def test_termination_while_reading_next_page_blocks_post(self):
+        for _ in range(200):
+            self.events.append('documentOpened')
+        call = self.bridge.call
+
+        def terminate(op, args, **kwargs):
+            if op == 'events' and args['after_seq'] == 200:
+                self.events.append('commandTerminated', command_id='ImportSCHAndBRDCmd')
+            return call(op, args, **kwargs)
+
+        self.bridge.call = terminate
+        journal = dict(after_seq=0, binding=dict(session_id='session'))
+        with self.assertRaisesRegex(ValueError, 'still-active'):
+            picker._active_import(self.bridge, journal)
 
     def test_reset_and_dropped_event_history_rejected(self):
         self.events.session_id = 'new-session'

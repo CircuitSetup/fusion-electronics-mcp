@@ -2,6 +2,8 @@ import copy
 import hashlib
 import importlib
 import importlib.util
+from tempfile import TemporaryDirectory
+from isolated_profile import isolated_profile
 import unittest
 import xml.etree.ElementTree as ET
 from unittest import mock
@@ -180,7 +182,7 @@ class HeaderKeepoutExceptionTest(unittest.TestCase):
             return bridge_context(op, *args, **kwargs)
         bridge.call = call
         session = Session(bridge)
-        with mock.patch.object(server, 'session', session), \
+        with TemporaryDirectory() as tmp, isolated_profile(tmp), mock.patch.object(server, 'session', session), \
                 mock.patch.object(server, '_width_for', return_value=(.2, 'test')), \
                 mock.patch.object(server, '_route_layer', return_value=1):
             with self.assertRaisesRegex(Exception, 'planned board changed'):

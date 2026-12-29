@@ -14,6 +14,7 @@ from fusion_offline.routing_budget import ROUTING_BUDGET_DEFAULTS
 
 from . import design_store
 from .addin.FusionElectronicsMCP.eagle_import import signature
+from .bridge import BridgeOpError
 from .session import Snapshot
 
 XML = {"board": "design.brd", "schematic": "design.sch"}
@@ -155,7 +156,12 @@ def _export(session, active, docs):
 
 
 def _matches_binding(design, docs):
-    if design.row.get("fusion") == docs:
+    def saved_identity(pair):
+        return {kind: tuple(doc.get(field) for field in ("project_id", "data_file_id", "version"))
+                for kind, doc in (pair or {}).items()}
+
+    current = saved_identity(docs)
+    if saved_identity(design.row.get("fusion")) == current:
         return True
     if not design.candidate:
         return False
@@ -173,9 +179,8 @@ def _matches_binding(design, docs):
                 or any(destination.get(k) != identity[k] for k in ("folder", "name"))
                 or not _saved(ticket)):
             continue
-        saved = {doc["kind"]: {k: doc.get(k) for k in DOCUMENT_FIELDS}
-                 for doc in ticket["documents"] if doc["kind"] in XML}
-        if docs == saved:
+        saved = {doc["kind"]: doc for doc in ticket["documents"] if doc["kind"] in XML}
+        if saved_identity(saved) == current:
             return True
     return False
 
@@ -202,11 +207,15 @@ def fusion_read(design=None, *, checks=False):
                         active = kind
                     if _documents(session) != (active, docs):
                         raise ValueError("Linked documents changed before native check")
-                    session.run(command + ";", kind, expected_document_id=target)
-                    result = session.errors(kind, expected_document_id=target)
-                    if not isinstance(result.get("errors"), list) or _documents(session) != (active, docs):
+                    try:
+                        findings = session.native_errors(kind, expected_document_id=target)
+                    except BridgeOpError as error:
+                        if error.code != "native_check_unverified":
+                            raise
+                        continue
+                    if _documents(session) != (active, docs):
                         raise ValueError("Native check incomplete or linked documents changed")
-                    results["native_" + command.lower()] = result["errors"]
+                    results["native_" + command.lower()] = findings
             finally:
                 if active != first and _documents(session) == (active, docs):
                     session.activate(first, expected_document_id=docs[active]["document_id"],

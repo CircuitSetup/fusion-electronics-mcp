@@ -8,7 +8,7 @@ import numpy as np
 
 from . import router as RT
 from .junctions import canonicalize_signal
-from .route_all import _commit, _not_joined, _route_direction
+from .route_all import _commit, _prepare_connection
 from .routing_budget import BudgetStop, RoutingBudget, RoutingJob, SearchProgress
 
 
@@ -119,13 +119,9 @@ def route_edit_connection(root, conn, *, movable_nets, policy, budget=None, join
     def search(work, kind, disturbance=0, moved=None, vias=False):
         if not progress.can_attempt:
             return
-        try:
-            target = _route_direction(work, conn, progress.checkpoint) if join_existing else conn
-        except BudgetStop:
-            return
-        route = RT.route(work, conn.net, target.start, target.start_layers, target.goal, target.goal_layers,
+        route = RT.route(work, conn.net, conn.start, conn.start_layers, conn.goal, conn.goal_layers,
                          width=conn.width, vias=vias, join_existing=join_existing, _progress=progress,
-                         _tap_exclude=(lambda check: _not_joined(work, target, check)) if join_existing else None,
+                         _prepare=(lambda check: _prepare_connection(work, conn, check)) if join_existing else None,
                          profiles=profiles, **options)
         if route.problems or not route.legs:
             return

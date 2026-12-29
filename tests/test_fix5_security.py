@@ -1,11 +1,12 @@
 """Audit fixes: rule files only in allowed folders, AUTO SAVE / LOAD only in the temp folder."""
 import os
-import sys
 import tempfile
-import types
 import unittest
 
 from fusion_mcp import server as S
+
+from isolated_profile import isolated_profile
+from test_server import load_addin
 
 
 class RuleFileFolderTest(unittest.TestCase):
@@ -14,25 +15,16 @@ class RuleFileFolderTest(unittest.TestCase):
             S._save_rule_file("x", "<eagle/>", os.path.join(os.path.abspath(os.sep), "Windows", "x"))
 
     def test_writes_to_the_rules_folder(self):
-        p = S._save_rule_file("fix5 test", "<eagle/>", None)
-        try:
-            self.assertTrue(os.path.exists(p))
-        finally:
-            os.remove(p)
+        with tempfile.TemporaryDirectory() as fixture, isolated_profile(fixture):
+            p = S._save_rule_file("fix5 test", "<eagle/>", None)
+            self.assertEqual(os.path.dirname(p), os.path.realpath(os.path.join(fixture, "rules")))
+            self.assertTrue(os.path.isfile(p))
 
 
 class AutoFileTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        fake = types.ModuleType("adsk")
-        fake.core = types.ModuleType("adsk.core")
-        sys.modules.setdefault("adsk", fake)
-        sys.modules.setdefault("adsk.core", fake.core)
-        sys.modules.setdefault("adsk.electron", types.ModuleType("adsk.electron"))
-        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        sys.path.insert(0, os.path.join(here, "server", "fusion_mcp", "addin", "FusionElectronicsMCP"))
-        import FusionElectronicsMCP as A
-        cls.A = A
+        cls.A = load_addin()
 
     def test_temp_folder_allowed(self):
         p = os.path.join(tempfile.gettempdir(), "fusion-mcp-auto-x", "job.ctl").replace("\\", "/")

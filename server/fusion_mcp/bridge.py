@@ -121,6 +121,14 @@ class Bridge:
         except FusionBusy as ex:
             raise BridgeUnavailable(str(ex)) from None
 
+    def require_cam_idle(self, pid: int | None = None):
+        if pid is None:
+            if self.transport() != "addin":
+                raise BridgeOpError("needs_addin", "CAM export requires the Fusion Electronics add-in")
+            pid = int(self._info().get("pid") or 0)
+        if pid and any(w.title in ("CAM Processor", "CAM Export File List") for w in dialogs.windows(pid)):
+            raise BridgeOpError("fusion_busy", "Finish the open CAM dialog before exporting")
+
     def _call(self, op: str, args: dict | None = None, timeout: float = 60.0,
               answers: list[tuple[str, str]] | None = None, forms: list[dict] | None = None) -> dict:
         """Run one add-in op. `answers` lists (regex, button) pairs for message
@@ -207,15 +215,14 @@ class Bridge:
                                     "update the add-in")
         self.last_dialogs = []
         pid = int(info.get("pid") or 0)
-        if op == "export_gerbers" and pid and any(
-                w.title in ("CAM Processor", "CAM Export File List") for w in dialogs.windows(pid)):
-            raise BridgeOpError("fusion_busy", "Finish the open CAM dialog before exporting")
+        if op == "export_gerbers":
+            self.require_cam_idle(pid)
         unmanaged_ui = ((op == 'run_registered_ulp' and bool((args or {}).get('legacy_source_sha256')))
                         or op in MANAGEMENT_OPS or op in INSPECTION_OPS or op in PAIR_IMPORT_OPS
                         or op in ('native_board_command', 'ping'))
         watch = self.watch_dialogs and not unmanaged_ui and dialogs.supported() and pid
-        if watch and op == "run" and (args or {}).get("commands", "").strip().upper() == "DRC;":
-            # A visible notification may belong to the previous DRC, even on a
+        if watch and op == "run" and (args or {}).get("commands", "").strip().upper() in ("DRC;", "ERC;"):
+            # A visible notification may belong to the previous check, even on a
             # new bridge client. Only new or changed text is completion evidence.
             self._toasts = {w.hwnd: dialogs._text(dialogs.read(w)) for w in dialogs.windows(pid) if w.is_toast}
         deadline = time.monotonic() + timeout + 20

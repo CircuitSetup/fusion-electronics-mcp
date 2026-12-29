@@ -2246,8 +2246,19 @@ class _Handler(adsk.core.CustomEventHandler):
         except Exception as ex:
             job["result"] = {"ok": False, "error": {"code": "fusion_error", "message": str(ex)[:500],
                                                     "trace": traceback.format_exc()[-1500:]}}
-        job["state"] = "done"
-        job["done"].set()
+        with _jobs_lock:
+            job["state"] = "done"
+            job["done"].set()
+            abandoned = jid not in _jobs
+        if abandoned:
+            _discard_cam_result(job["op"], job["result"])
+
+
+def _discard_cam_result(op, res):
+    # A successful export transfers ownership to the server only on delivery.
+    if op == "export_gerbers" and res.get("ok"):
+        with contextlib.suppress(OSError):
+            os.remove(res["result"]["path"])
 
 
 def _reply(conn, obj):
@@ -2302,21 +2313,23 @@ def _serve_conn(conn):
         with _jobs_lock:
             _jobs[jid] = job
         _app.fireCustomEvent(EVENT_ID, jid)
-        if job["done"].wait(timeout):
+        job["done"].wait(timeout)
+        with _jobs_lock:
+            state = job["state"]
+            _jobs.pop(jid, None)
+        if state == "done":
             res = job["result"]
         else:
-            with _jobs_lock:
-                state = job["state"]
-                if state == "queued":
-                    job["state"] = "cancelled"
             res = {"ok": False, "error": {"code": "timeout", "message": (
                 f"timed out after {timeout}s before Fusion started it (not run)" if state == "queued" else
                 f"timed out after {timeout}s while running in Fusion; it may still complete, "
                 "check state before retrying (a modal dialog may be open)")}}
-        with _jobs_lock:
-            _jobs.pop(jid, None)
         res.update({"v": PROTOCOL, "id": rid})
-        _reply(conn, res)
+        try:
+            _reply(conn, res)
+        except OSError:
+            _discard_cam_result(op, res)
+            raise
         if res.get('ok'):
             if op == 'start_eagle_pair_import': _queue_eagle_pair_dispatch(req['args']['request_id'])
             elif op == 'ping' and (req.get('args') or {}).get('probe_import_dispatch') is True:

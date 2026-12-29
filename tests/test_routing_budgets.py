@@ -39,6 +39,102 @@ def route(root, budget, **options):
 
 
 class RoutingBudgetTests(unittest.TestCase):
+    def test_route_does_not_clip_square_pad_copper(self):
+        root = board()
+        foreign = root.find(".//signal[@name='X']")
+        foreign.remove(foreign.find("wire"))
+        ET.SubElement(foreign, "contactref", element="C", pad="1")
+        package = ET.SubElement(root.find(".//packages"), "package", name="SQ")
+        ET.SubElement(package, "pad", name="1", x="0", y="0", shape="square", drill=".8", diameter="2")
+        ET.SubElement(root.find(".//elements"), "element", name="C", library="L", package="SQ", x="10", y="10")
+        start, goal = (7, 14.96), (15, 6.96)
+        for name, (x, y) in zip(("A", "B"), (start, goal)):
+            root.find(f".//element[@name='{name}']").attrib.update(x=str(x), y=str(y))
+        grid = R.Grid(root, "S", .25, None, .254, start)
+        self.assertTrue(R.check_route(grid, R.Route("S", legs=[(1, [start, goal])])))
+        ET.SubElement(root.find(".//designrules"), "param", name="psTop", value="2")
+        with self.assertRaisesRegex(ValueError, "shape override"):
+            R.Grid(root, "S", .25, None, .254, start)
+
+    def test_routing_refuses_an_inward_curved_dimension(self):
+        root = board()
+        root.find(".//plain/wire[@x1='40'][@y1='0']").set("curve", "-180")
+        start, goal = (33, 1), (33, 19)
+        for name, (_, y) in zip(("A", "B"), (start, goal)):
+            root.find(f".//element[@name='{name}']").attrib.update(x="33", y=str(y))
+        result = R.route(root, "S", start, (1,), goal, (1,), vias=False, budget=RoutingBudget())
+        self.assertEqual(result.diagnostics.termination, "unsupported_geometry")
+        self.assertFalse(result.legs)
+
+    def test_route_does_not_clip_square_via_copper(self):
+        root = board()
+        foreign = root.find(".//signal[@name='X']")
+        foreign.remove(foreign.find("wire"))
+        ET.SubElement(foreign, "via", x="10", y="10", shape="square", drill=".8", diameter="2", extent="1-16")
+        start, goal = (7, 14.96), (15, 6.96)
+        grid = R.Grid(root, "S", .25, None, .254, start)
+        for layer in (1, 16):
+            with self.subTest(layer=layer):
+                self.assertTrue(R.check_route(grid, R.Route("S", legs=[(layer, [start, goal])])))
+
+    def test_legacy_ripup_does_not_delete_a_tagged_existing_trace(self):
+        root = board(wall=True)
+        existing = root.find(".//signal[@name='X']/wire")
+        existing.set("mcp_conn", "short")
+        result = RA.route_all(root, [short_conn(), conn()], vias=False, step=.254, priorities={"X": 1})
+        self.assertEqual(set(result.routes), {"short"})
+        self.assertIn(existing.attrib, [w.attrib for w in result.root.findall(".//signal[@name='X']/wire")])
+
+    def test_legacy_protected_net_is_not_routed(self):
+        root = board(wall=True)
+        result = RA.route_all(root, [short_conn(), conn()], vias=False, step=.254, protected_nets={"X"})
+        self.assertFalse(result.routes)
+        self.assertIn("protected", result.failed["short"])
+
+    def test_fragment_endpoint_work_stays_local_on_a_long_chain(self):
+        root = board()
+        net = root.find(".//signal[@name='X']")
+        net.remove(net.find("wire"))
+        for i in range(120):
+            ET.SubElement(net, "wire", x1=str(i / 10), y1="8", x2=str((i + 1) / 10), y2="8",
+                          width=".25", layer="1")
+        with patch.object(R, "_seg_dist", wraps=R._seg_dist) as distance:
+            wires, layers = R.fragment(root, "X", (0, 8), (1,))
+        self.assertEqual((len(wires), layers), (120, (1,)))
+        self.assertLess(distance.call_count, 120 * 8)
+
+    def test_batch_attempt_deadline_includes_route_direction(self):
+        elapsed_ns = 0
+        direction = RA._route_direction
+
+        def slow_direction(root, connection, checkpoint):
+            nonlocal elapsed_ns
+            elapsed_ns = 2_000_000_000
+            return direction(root, connection, checkpoint)
+
+        with patch.object(RA, "_route_direction", slow_direction):
+            result = RA.route_all(board(), [conn()], step=.254,
+                                  budget=RoutingBudget(max_seconds_per_attempt=1),
+                                  clock=lambda: elapsed_ns)
+        self.assertEqual(result.diagnostics["s"].termination, "time_limit")
+        self.assertEqual(result.diagnostics["s"].expanded_nodes, 0)
+
+    def test_edit_attempt_deadline_includes_route_direction(self):
+        from fusion_offline import edit_router as edit
+        budget = RoutingBudget(max_seconds_per_attempt=1, max_attempts_per_connection=1)
+        elapsed = 0
+        job = edit.RoutingJob(budget, lambda: elapsed)
+        fragment = R.fragment
+
+        def slow_fragment(*args, **kwargs):
+            nonlocal elapsed
+            elapsed = 2_000_000_000
+            return fragment(*args, **kwargs)
+
+        with patch.object(R, "fragment", slow_fragment), patch.object(edit, "RoutingJob", return_value=job):
+            with self.assertRaisesRegex(ValueError, "No safe route"):
+                edit.route_edit_connection(board(), conn(), movable_nets=set(), policy={}, budget=budget)
+
     def test_incremental_route_taps_shared_escape_at_the_effective_width(self):
         root = board()
         signal = root.find(".//signal[@name='S']")

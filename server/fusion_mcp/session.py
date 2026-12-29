@@ -185,22 +185,63 @@ class Session:
     def errors(self, kind: str, *, expected_document_id: str | None = None) -> dict:
         return self.bridge.call("errors", _document_args(kind, expected_document_id))
 
-    def drc_errors(self, restore_editor: bool = True, *, expected_document_id: str | None = None) -> list[dict]:
-        """Run Fusion's DRC on the board and return its errors (DRC is never grouped into an undo
-        step; its window is not a question, so dialogs are not treated as failures). DRC needs the
-        board editor: with restore_editor, the schematic editor is brought back if it was active.
-        The run and the read of its errors hold the shared lock together."""
+    def native_errors(self, kind: str, *, expected_document_id: str) -> list[dict]:
+        """Read errors only after Fusion confirms a fresh DRC or ERC."""
+        command, label = ("DRC", "Design Rule Check") if kind == "board" else ("ERC", "Electrical Rule Check")
+        result = self.run(command + ";", kind, check_dialogs=False, expected_document_id=expected_document_id)
+        if (not isinstance(result, dict) or not isinstance(result.get("raw"), str)
+                or not isinstance(result.get("messages", []), list)
+                or not all(isinstance(m, str) for m in result.get("messages", ()))
+                or not isinstance(result.get("dialogs", []), list)
+                or not all(isinstance(d, dict) and d.get("expected") is True for d in result.get("dialogs", ()))):
+            raise BridgeOpError("native_check_unverified", f"{command} completion receipt missing")
+        messages = [line.strip() for message in [result["raw"], *result.get("messages", ())]
+                    for line in message.splitlines() if line.strip()]
+        completion = re.compile(
+            rf"(?:(?:{label}(?: \({command}\))?|{command})\s*[:\-]?\s*)?"
+            rf"(?:(?:completed|finished)(?: successfully)?[.:,\s-]*)?"
+            rf"(no|\d+)\s+(?:{command}\s+)?error(?:s|\(s\))?(?:\s+(?:found|detected))?"
+            r"(?:[,;\s]+(?:and\s+)?(no|\d+)\s+warning(?:s|\(s\))?)?[.!]?", re.I)
+        counts = set()
+        for message in messages:
+            match = completion.fullmatch(message)
+            if not match:
+                break
+            counts.add(sum(int(count) for count in match.groups() if count and count.isdecimal()))
+        else:
+            if len(counts) == 1:
+                reply = self.errors(kind, expected_document_id=expected_document_id)
+                rows = reply.get("errors") if isinstance(reply, dict) else None
+                if (isinstance(rows, list) and reply.get("kind") == kind
+                        and type(reply.get("count")) is int and len(rows) == reply["count"] == next(iter(counts))):
+                    return rows
+        raise BridgeOpError("native_check_unverified", f"{command} completion or findings unverified: {messages}")
+
+    def drc_errors(self, restore_editor: bool = True, *, expected_document_id: str | None = None,
+                   expected_board_id: str | None = None) -> list[dict]:
+        return self.check_native("board", restore_editor=restore_editor, expected_document_id=expected_document_id,
+                                 expected_target_document_id=expected_board_id)
+
+    def check_native(self, kind: str, *, restore_editor: bool = False, expected_document_id: str | None = None,
+                     expected_target_document_id: str | None = None) -> list[dict]:
+        """Pin the source and target editors across command execution and findings readback."""
         lock = getattr(self.bridge, "lock", None)
-        with (lock.hold("drc") if lock else contextlib.nullcontext()):
-            prev = (self.context() or {}).get("active_editor") if restore_editor else None
-            self.run("DRC;", "board", check_dialogs=False, expected_document_id=expected_document_id)
-            errs = self.errors("board", expected_document_id=expected_document_id).get("errors", [])
-            if expected_document_id:
-                self.require_active(expected_document_id)
-            if prev == "schematic":
-                with contextlib.suppress(BridgeOpError):
-                    self.activate(prev)
-            return errs
+        with (lock.hold("native check") if lock else contextlib.nullcontext()):
+            source, target = self.edit_target(kind, expected_document_id)
+            source_id, target_id = source["document_id"], target["document_id"]
+            if expected_target_document_id and target_id != expected_target_document_id:
+                raise BridgeOpError("wrong_document", "The linked document changed before the native check")
+            switched = source_id != target_id
+            if switched:
+                self.activate(kind, expected_document_id=source_id, target_document_id=target_id)
+            try:
+                errors = self.native_errors(kind, expected_document_id=target_id)
+                self.require_active(target_id)
+                return errors
+            finally:
+                if switched and restore_editor:
+                    with contextlib.suppress(BridgeOpError, BridgeUnavailable):
+                        self.activate(source["kind"], expected_document_id=target_id, target_document_id=source_id)
 
     @staticmethod
     def with_grid(commands: str) -> str:
@@ -218,7 +259,8 @@ class Session:
     def run(self, commands: str, editor: str, answers: list[tuple[str, str]] | None = None,
             forms: list[dict] | None = None, timeout: float = 60.0, check_dialogs: bool = True,
             expected_document_id: str | None = None) -> dict:
-        commands = self.with_grid(commands)
+        command = commands.strip().upper()
+        commands = command if command in {"DRC;", "ERC;"} else self.with_grid(commands)
         if expected_document_id:
             self.require_active(expected_document_id)
         else:
@@ -386,6 +428,11 @@ class Session:
                            check_dialogs=False, expected_document_id=target_id) or {}
         except (BridgeUnavailable, BridgeOpError) as ex:
             if isinstance(ex, BridgeOpError) and ex.code in ("wrong_document", "wrong_editor", "bad_args", "needs_addin"):
+                if post:
+                    try:
+                        self.run(post, editor, timeout=30, expected_document_id=target_id)
+                    except (BridgeUnavailable, BridgeOpError, WriteFailed, OSError) as restore_error:
+                        raise WriteUncertain(f"Could not restore editor settings: {restore_error}. {uncertain}.") from ex
                 raise
             raise WriteUncertain(f"{ex}. {uncertain}.") from None
         try:

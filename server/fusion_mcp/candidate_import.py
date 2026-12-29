@@ -116,18 +116,8 @@ def _receipt(record):
 def _terminated(bridge, record):
     cursor = _low_level(record)["after_seq"]
     session_id = record["session"]["session_id"]
-    events = bridge.call("events", dict(session_id=session_id, after_seq=cursor, limit=200), timeout=10)
-    if (events.get("session_id") != session_id or events.get("reset")
-            or events.get("dropped") or events.get("truncated")
-            or type(events.get("latest_seq")) is not int or events["latest_seq"] < cursor
-            or events.get("next_after_seq") != events["latest_seq"]
-            or not {"commandStarting", "commandTerminated"} <= set(events.get("supported_events", ()))):
-        raise ValueError("Cannot establish complete native paired-import command history")
-    rows = [event for event in events["events"] if event.get("command_id") == _COMMAND]
-    sequences = [event["seq"] for event in rows]
-    if sequences != sorted(set(sequences)) or any(not cursor < seq <= events["latest_seq"] for seq in sequences):
-        raise ValueError("Native paired-import event cursor does not match the command history")
-    history = [event["event"] for event in rows]
+    rows = picker.import_history(bridge, session_id, cursor)
+    history = [event["event"] for event in rows if event.get("command_id") == _COMMAND]
     if history == ["commandStarting", "commandTerminated"]:
         return True
     if history in ([], ["commandStarting"]):
@@ -241,7 +231,7 @@ def _previous(bridge, path, rid, directory, binding):
     return _unknown(previous, "An earlier candidate import is unresolved in this add-in session")
 
 
-def _advance(bridge, path, record, binding):
+def _advance(bridge, path, record, binding, before_native_dispatch):
     args = record["pins"]["args"]
     rid = args["request_id"]
     if record["session"] != binding:
@@ -249,6 +239,8 @@ def _advance(bridge, path, record, binding):
     stage = record["stage"]
     if stage not in {"prepared", "start_attempted", "pending", "finish_attempted"}:
         raise ValueError("Unrecognized candidate import journal stage")
+    if before_native_dispatch is not None:
+        before_native_dispatch()
     if stage == "prepared":
         record["stage"] = "start_attempted"
         _write(path, record)
@@ -306,18 +298,35 @@ def _advance(bridge, path, record, binding):
     return _terminal(path, record, ticket)
 
 
-def inspect_terminal(bridge, manifest_path, expected_manifest_sha256, request_id, project_id, name, folder):
+def inspect_terminal(bridge, manifest_path, expected_manifest_sha256, request_id, project_id, name, folder,
+                     *, allow_missing=False):
     """Check a terminal result without starting, advancing, or finishing any native action."""
     rid = eagle_import.request_id(request_id)
     pins = _validate(manifest_path, expected_manifest_sha256,
                      dict(request_id=rid, project_id=project_id, name=name, folder=folder))
     path = Path(data_dir("candidate-imports")) / f"{rid}.json"
     with bridge.lock.hold("Inspect existing candidate import"):
-        if not path.exists():
-            return _unknown(rid, "No matching import journal on this machine")
-        record = _read(path)
-        if record.get("pins") != pins:
+        try:
+            record = _read(path)
+        except FileNotFoundError:
+            record = None
+        if record is not None and record.get("pins") != pins:
             raise ValueError("Import journal pins do not match the current revision and destination")
+        prepared = record is not None and record.get("stage") == "prepared" and "result" not in record
+        if prepared or (record is None and allow_missing):
+            # The native start requires both a candidate start-attempt marker and
+            # a low-level start journal. Preserve uncertainty if either low-level
+            # journal exists, even when it cannot be read.
+            for subdir in ("import-requests", "import-pickers"):
+                try:
+                    (Path(data_dir(subdir)) / f"{rid}.json").lstat()
+                except FileNotFoundError:
+                    continue
+                return _unknown(rid, "A low-level import journal exists without a matching candidate attempt")
+            return _terminal(path, record or {"pins": pins},
+                             dict(status="failed", native_status="not_started", request_id=rid))
+        if record is None:
+            return _unknown(rid, "No matching import journal on this machine")
         result = record.get("result", {})
         if result.get("request_id") == rid and result.get("status") == "failed":
             return result
@@ -337,7 +346,8 @@ def inspect_terminal(bridge, manifest_path, expected_manifest_sha256, request_id
         return _unknown(rid, "The existing native ticket has no verified terminal result")
 
 
-def import_candidate(bridge, manifest_path, expected_manifest_sha256, request_id, project_id, name, folder=""):
+def import_candidate(bridge, manifest_path, expected_manifest_sha256, request_id, project_id, name, folder="",
+                     *, before_native_dispatch=None):
     """Validate immutable inputs and submit at most one native action under the shared lock."""
     try:
         rid = eagle_import.request_id(request_id)
@@ -378,7 +388,7 @@ def import_candidate(bridge, manifest_path, expected_manifest_sha256, request_id
                         record = dict(pins=pins, session=binding, stage="prepared")
                         _write(path, record)
                     _write(active, {"request_id": rid})
-                return _advance(bridge, path, record, binding)
+                return _advance(bridge, path, record, binding, before_native_dispatch)
             except _OBSERVATION_ERRORS as error:
                 if record is None or record["stage"] == "prepared":
                     return dict(status="failed", request_id=rid, error=str(error))
