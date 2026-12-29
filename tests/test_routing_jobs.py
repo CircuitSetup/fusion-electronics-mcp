@@ -104,7 +104,7 @@ class RoutingJobsTest(unittest.TestCase):
     def test_older_geometry_jobs_remain_promotable_but_are_not_reused(self):
         base = self.compile()
         previous = []
-        for version in (11, 12):
+        for version in (11, 12, 13):
             with patch.object(self.service, "ROUTER_CONTRACT_VERSION", version):
                 previous.append(self.plan(base, ["VCC"]))
         current = self.plan(base, ["VCC"])

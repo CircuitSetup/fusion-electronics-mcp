@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.1 (2026-12-28)
+
+- Keep Fusion edits on the intended document and report failed command batches with their readback.
+- Remove incomplete native exports in add-in 0.15.2.
+- Check board cutouts, copper clearance, trace widths and via drills before accepting a layout.
+- Apply routing time limits during connection planning and keep saved `0.7.0` candidates readable.
+- Correct KiCad arc imports, Gerber copper checks, JLC placement reports and stackup presets.
+- Preserve library records and datasheet evidence across failed or concurrent updates.
+
 ## 0.7.0 (2026-12-23)
 
 - Inspect Fusion CAM job layers, drills, offsets and output formats with `inspect_cam_job`.
