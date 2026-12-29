@@ -132,8 +132,14 @@ def _routing_record(document, change=None):
     if session_id and session_id != key and os.path.isfile(path(session_id)):
         previous = load(session_id)
         owner = previous.get("routing_document", {})
-        if owner.get("document_id") == session_id and not owner.get("data_file_id"):
+        if ((owner.get("document_id") == session_id and not owner.get("data_file_id"))
+                or (not owner and "datasheet_requirements" in previous)):
             source = previous
+    if "datasheet_requirements" in source:
+        binding = source["datasheet_requirements"]
+        if data.get("datasheet_requirements", binding) != binding:
+            raise StoreError("First-save requirements conflict with the saved board. Both bindings were preserved.")
+        data["datasheet_requirements"] = binding
     if source and data.get("routing_migrated_from") != session_id:
         for field, entries in _routing_fields(source).items():
             fields[field] = {**entries, **fields.get(field, {})}
@@ -157,10 +163,22 @@ def _routing_record(document, change=None):
     if source:
         # Commit the destination first. Its migration marker prevents a retry after
         # interrupted cleanup from restoring an entry the user has since deleted.
-        for field in (*_ROUTING_FIELDS, "routing_document", "routing_previous_names"):
+        for field in (*_ROUTING_FIELDS, "routing_document", "routing_previous_names", "datasheet_requirements"):
             source.pop(field, None)
         save(session_id, source)
     return fields, path(key)
+
+
+def requirements_binding(document: dict):
+    """Finish a first save made through Fusion itself before checking a write."""
+    session_id = document.get("document_id")
+    key = document.get("data_file_id") or session_id
+    if not key:
+        return None
+    with locked():
+        if session_id and session_id != key and os.path.isfile(path(session_id)):
+            _routing_record(document)
+        return load(key).get("datasheet_requirements")
 
 
 def routing_settings(document: dict) -> dict:

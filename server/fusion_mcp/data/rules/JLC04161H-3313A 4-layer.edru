@@ -82,8 +82,8 @@ may have different requirements, so please make the
 necessary adjustments and save your customized
 design rules under a new name.</description>
 <param name="layerSetup" value="(1+2*63+64)"/>
-<param name="mtCopper" value="0.035mm 0.035mm 0.035mm 0.035mm 0.035mm 0.035mm 0.035mm 0.035mm 0.035mm 0.035mm 0.035mm 0.035mm 0.035mm 0.035mm 0.035mm 0.035mm"/>
-<param name="mtIsolate" value="1.5mm 0.15mm 0.2mm 0.15mm 0.2mm 0.15mm 0.2mm 0.15mm 0.2mm 0.15mm 0.2mm 0.15mm 0.2mm 0.15mm 0.2mm"/>
+<param name="mtCopper" value="0.035mm 0.0152mm 0.035mm 0.035mm 0.035mm 0.035mm 0.035mm 0.035mm 0.035mm 0.035mm 0.035mm 0.035mm 0.035mm 0.035mm 0.0152mm 0.035mm"/>
+<param name="mtIsolate" value="0.2064mm 1.065mm 0.2mm 0.2mm 0.2mm 0.2mm 0.2mm 0.2mm 0.2mm 0.2mm 0.2mm 0.2mm 0.2mm 0.2mm 0.2064mm"/>
 <param name="mdViaViaSameLayer" value="0.1mm"/>
 <param name="mnLayersViaInSmd" value="2"/>
 <param name="mdSmdStop" value="0mil"/>

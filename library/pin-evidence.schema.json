@@ -126,6 +126,43 @@
       },
       "minItems": 1
     },
+    "land_pattern": {
+      "type": "object",
+      "description": "Part-specific manufacturer drawing geometry. Uses the pinout source unless a separate drawing is specified.",
+      "required": ["pages", "anchor_pad", "pads"],
+      "dependentRequired": {"source": ["revision", "sha256"]},
+      "properties": {
+        "source": {"type": "string", "minLength": 1},
+        "revision": {"type": "string", "minLength": 1},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "pages": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1},
+        "anchor_pad": {"type": "string", "minLength": 1},
+        "axis_pad": {"type": "string", "minLength": 1},
+        "pads": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "object",
+            "required": ["kind"],
+            "properties": {
+              "kind": {"enum": ["smd", "pad"]},
+              "x_mm": {"$ref": "#/$defs/measurement"},
+              "y_mm": {"$ref": "#/$defs/measurement"},
+              "width_mm": {"$ref": "#/$defs/measurement"},
+              "height_mm": {"$ref": "#/$defs/measurement"},
+              "corner_radius_mm": {"$ref": "#/$defs/measurement"},
+              "roundness_pct": {"$ref": "#/$defs/measurement"},
+              "rotation_deg": {"$ref": "#/$defs/measurement"},
+              "layer": {"$ref": "#/$defs/measurement"},
+              "drill_mm": {"$ref": "#/$defs/measurement"},
+              "diameter_mm": {"$ref": "#/$defs/measurement"},
+              "shape": {"type": "string", "minLength": 1}
+            },
+            "additionalProperties": false
+          }
+        }
+      }
+    },
     "reviews": {
       "type": "array",
       "items": {
@@ -170,5 +207,13 @@
     "pins",
     "reviews"
   ],
-  "additionalProperties": false
+  "additionalProperties": false,
+  "$defs": {
+    "measurement": {
+      "oneOf": [
+        {"type": "number"},
+        {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}
+      ]
+    }
+  }
 }

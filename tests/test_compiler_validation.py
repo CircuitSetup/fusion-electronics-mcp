@@ -75,6 +75,40 @@ class CompilerValidationTest(unittest.TestCase):
         self.assertEqual(candidate.data["status"], "fail")
         self.assertIn("R1.NC", str(candidate.data["findings"]))
 
+    def test_via_on_other_side_of_trace_cannot_short_a_foreign_pad(self):
+        from fusion_offline.compiler.validate import revalidate_candidate
+
+        self.data["nets"][0].update(
+            wires=[dict(x1=4, y1=10, x2=15.95, y2=21, layer=16, width=0.3)],
+            vias=[dict(x=15.95, y=21, extent="1-16", drill=0.3, diameter=0.8)],
+        )
+        candidate = self.compile()
+        for report in (candidate.data, revalidate_candidate(candidate)[0]):
+            self.assertEqual(report["status"], "fail")
+            self.assertIn("R1.2", str(report["findings"]))
+
+    def test_trace_width_and_via_and_drill_radii_must_clear_outline(self):
+        candidate = self.compile()
+        for kind in ("trace", "via", "hole"):
+            def edit(root):
+                signal = root.find(".//signal[@name='VCC']")
+                if kind == "trace":
+                    ET.SubElement(signal, "wire", x1="0.05", y1="5", x2="0.05",
+                                  y2="10", layer="16", width="0.4")
+                elif kind == "via":
+                    ET.SubElement(signal, "wire", x1="4", y1="10", x2="0.25",
+                                  y2="10", layer="16", width="0.3")
+                    ET.SubElement(signal, "via", x="0.25", y="10", extent="1-16",
+                                  drill="0.3", diameter="0.8")
+                else:
+                    ET.SubElement(root.find(".//board/plain"), "hole", x="0.1", y="5", drill="0.3")
+            with self.subTest(kind=kind):
+                report = self.report(candidate, edit)
+                finding = next(row for row in report["findings"]
+                               if row["check"] == ("outline" if kind == "hole" else "routing_geometry"))
+                expected = {"trace": "trace copper crosses", "via": "via copper or drill crosses", "hole": "drill crosses"}
+                self.assertIn(expected[kind], finding["detail"])
+
     def add_preroute(self):
         self.data["nets"][0].update(wires=[
             {"x1": 4, "y1": 10, "x2": 8, "y2": 16, "layer": 16, "width": 0.4},

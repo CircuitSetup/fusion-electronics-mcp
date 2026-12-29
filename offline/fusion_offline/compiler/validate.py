@@ -19,7 +19,7 @@ from ..pairs import _seg_dist
 from ..placement_check import pads as placed_pads
 from ..part_placement import verify_names
 from ..router import route_minimums
-from ..stitch import _inside_poly, _restrict_polygon, board_obstacles, outline_vertices, segments_intersect
+from ..stitch import _inside_poly, _restrict_polygon, board_obstacles, outline_contours, segments_intersect
 from .board import route_geometry, route_owners
 from .canonical import canonical_digest, canonical_json_bytes
 from .manifest import finding_status
@@ -98,22 +98,30 @@ def _point(node, x="x", y="y"):
 
 
 def _outline(board):
+    contours = _board_contours(board)
+    if len(contours) != 1:
+        raise UnverifiedGeometry("outline has more than one closed contour")
+    return contours[0]
+
+
+def _board_contours(board):
     contour = board.findall("./plain/*[@layer='20']")
     if any(edge.tag != "wire" or float(edge.get("curve", "0")) != 0 for edge in contour):
-        raise UnverifiedGeometry("outline requires a straight, single closed wire contour")
+        raise UnverifiedGeometry("outline requires straight closed wire contours")
     if len(contour) < 3:
         raise ValueError("outline must have at least three segments")
-    vertices = outline_vertices(
+    contours = outline_contours(
         (*_point(edge, "x1", "y1"), *_point(edge, "x2", "y2")) for edge in contour
     )
-    polygon = ET.Element("polygon", layer="41")
-    for x, y in vertices:
-        ET.SubElement(polygon, "vertex", x=str(x), y=str(y))
-    try:
-        _restrict_polygon(polygon, (1, 16), "outline")
-    except UnverifiedGeometry as exc:
-        raise ValueError(str(exc)) from exc
-    return vertices
+    for vertices in contours:
+        polygon = ET.Element("polygon", layer="41")
+        for x, y in vertices:
+            ET.SubElement(polygon, "vertex", x=str(x), y=str(y))
+        try:
+            _restrict_polygon(polygon, (1, 16), "outline")
+        except UnverifiedGeometry as exc:
+            raise ValueError(str(exc)) from exc
+    return contours
 
 
 def _inside_outline(outline, point):
@@ -144,6 +152,12 @@ def _trace_inside(outline, a, b):
         if not _inside_outline(outline, (a[0] + t * dx, a[1] + t * dy)):
             return False
     return True
+
+
+def _edge_clear(outline, a, b, radius):
+    inside = _inside_outline(outline, a) if a == b else _trace_inside(outline, a, b)
+    return inside and all(_seg_dist(a, b, c, d) >= radius - 1e-6
+                          for c, d in pairwise((*outline, outline[0])))
 
 
 def _placements(board, outline, exemptions):
@@ -238,6 +252,7 @@ def _route_components(signal, pads, stack, allowed, via_limit, via_owners, outli
     components = _Components()
     errors, unknown = [], []
     minimum_width, minimum_drill = minimums
+    edge_gap = rule_mm(rules.get("mdCopperDimension")) or 0
     anchors = set()
     footprints = {}
     for contact in signal.contacts:
@@ -270,8 +285,9 @@ def _route_components(signal, pads, stack, allowed, via_limit, via_owners, outli
             components.join((a, b))
             degree.update((a, b))
             wires.append((a, b))
-            if outline and not _trace_inside(outline, a[:2], b[:2]):
-                errors.append("trace leaves the board outline")
+            if outline and not _edge_clear(outline, a[:2], b[:2], wire.width / 2 + edge_gap):
+                errors.append("trace copper crosses the outline or its required edge clearance"
+                              if _trace_inside(outline, a[:2], b[:2]) else "trace leaves the board outline")
             if wire.width < minimum_width - 1e-6:
                 errors.append(f"trace at {a[:2]} on layer {wire.layer} is {wire.width:g} mm wide, below {minimum_width:g} mm")
 
@@ -309,14 +325,16 @@ def _route_components(signal, pads, stack, allowed, via_limit, via_owners, outli
             via_nodes.update(nodes)
             components.join(nodes)
             vias.append((owner, nodes[0]))
+            diameters = annular_copper(rules, "Via", via.drill, via.diameter, inner=len(stack) > 2)
             if fills:
-                diameters = annular_copper(rules, "Via", via.drill, via.diameter, inner=len(stack) > 2)
                 for x, y, layer in nodes:
                     side = "outer" if layer in (stack[0], stack[-1]) else "inner"
                     points = _ring_samples(x, y, via.drill, diameters[side])
                     footprints[x, y, layer] = [*footprints.get((x, y, layer), ()), *points]
-            if outline and not _inside_outline(outline, point):
-                errors.append("via centre is outside the board outline")
+            radius = max(via.drill / 2, max(diameters.values()) / 2 + edge_gap)
+            if outline and not _edge_clear(outline, point, point, radius):
+                errors.append("via copper or drill crosses the outline or its required edge clearance"
+                              if _inside_outline(outline, point) else "via centre is outside the board outline")
     endpoints = anchors | via_nodes
     # Count routed vias before adding any plane connections to the trace graph.
     counts = Counter(tag if tag else components.root(node) for tag, node in vias)
@@ -668,8 +686,11 @@ def validate_candidate(schematic_xml: bytes, board_xml: bytes, routing_intent: d
     def verify_outline():
         nonlocal outline
         outline = _outline(board)
-        if any(not _inside_outline(outline, _point(hole)) for hole in board.findall("./plain/hole")):
-            raise ValueError("drill centre is outside the board outline")
+        for hole in board.findall("./plain/hole"):
+            point = _point(hole)
+            if not _edge_clear(outline, point, point, float(hole.attrib["drill"]) / 2):
+                raise ValueError("drill crosses the board outline" if _inside_outline(outline, point)
+                                 else "drill centre is outside the board outline")
 
     findings.append(_check("outline", verify_outline))
     findings.append(_check("placements", lambda: _placements(board, outline, routing_intent["allow_outside"])))

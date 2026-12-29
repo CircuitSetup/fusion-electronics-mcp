@@ -102,7 +102,7 @@ def _sections(node, rules, stack, mirrored):
             raise UnverifiedGeometry(f"Unsupported {kind} shape {shape}")
 
 
-def _objects(board, design, stack, *, include_vias=True):
+def _objects(board, design, stack):
     owners = {contact: net for net, signal in design.signals.items() for contact in signal.contacts}
     footprints = packages(board)
     for element in board.findall("./elements/element"):
@@ -119,8 +119,6 @@ def _objects(board, design, stack, *, include_vias=True):
                 points = [xf(*local(x, y)) for x, y in core]
                 yield layer, _Copper(owners.get(part_pad), ".".join(part_pad), points, radius, center,
                                      float(node.get("drill", 0)), outer)
-    if not include_vias:
-        return
     for signal in board.findall("./signals/signal"):
         vias = [(via, [via]) for via in signal.findall("via")]
         vias.extend((stitch.find("template/via"), stitch.findall("vias/pos")) for stitch in signal.findall("viastitch"))
@@ -133,8 +131,8 @@ def _objects(board, design, stack, *, include_vias=True):
                                          float(via.attrib["drill"]), outer, is_via=True)
 
 
-def _pad_contacts(pads, layer):
-    ordered = sorted(pads, key=lambda pad: pad.bounds[0])
+def _copper_contacts(items, layer):
+    ordered = sorted(items, key=lambda item: item.bounds[0])
     uncertain = None
     for index, pad in enumerate(ordered):
         _, bottom, right, top = pad.bounds
@@ -143,7 +141,9 @@ def _pad_contacts(pads, layer):
             left, other_bottom, _, other_top = other.bounds
             if left > right + 1e-9:
                 break
-            if pad.net == other.net or other_bottom > top + 1e-9 or bottom > other_top + 1e-9:
+            # Via-to-via overlap has its own finding in the validation report.
+            if ((pad.is_via and other.is_via) or pad.net == other.net
+                    or other_bottom > top + 1e-9 or bottom > other_top + 1e-9):
                 continue
             if any(max(math.dist(point, bore.center) for point in shape.core) + shape.outer_radius
                    < bore.drill / 2 - 1e-9 for bore, shape in ((pad, other), (other, pad))):
@@ -154,8 +154,8 @@ def _pad_contacts(pads, layer):
                 _seg_dist(a, b, c, d) for a, b in pairwise([*pad.core, pad.core[0]])
                 for c, d in pairwise([*other.core, other.core[0]])
             )
-            detail = (f"{pad.net or 'unassigned'} pad {pad.label} and {other.net or 'unassigned'} "
-                      f"pad {other.label} on layer {layer}")
+            detail = (f"{pad.net or 'unassigned'} {pad.label} and {other.net or 'unassigned'} "
+                      f"{other.label} on layer {layer}")
             if distance <= pad.radius + other.radius + 1e-9:
                 raise ValueError(f"Copper contact between {detail}")
             if distance <= pad.outer_radius + other.outer_radius + 1e-9:
@@ -165,14 +165,11 @@ def _pad_contacts(pads, layer):
 
 def check_copper_contacts(board, design, stack, traces_by_layer):
     objects = defaultdict(list)
-    pads = defaultdict(list)
-    for layer, copper in _objects(board, design, stack, include_vias=bool(traces_by_layer)):
+    for layer, copper in _objects(board, design, stack):
         objects[layer].append(copper)
-        if not copper.is_via:
-            pads[layer].append(copper)
     uncertain = None
-    for layer, items in pads.items():
-        uncertain = _pad_contacts(items, layer) or uncertain
+    for layer, items in objects.items():
+        uncertain = _copper_contacts(items, layer) or uncertain
     for layer, traces in traces_by_layer.items():
         ordered = sorted(objects[layer], key=lambda item: item.bounds[0])
         lefts = [item.bounds[0] for item in ordered]

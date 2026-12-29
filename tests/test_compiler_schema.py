@@ -129,6 +129,21 @@ class CompilerSchemaTest(unittest.TestCase):
                 with self.subTest(path=path, value=value):
                     self.reject_change((*path, "sha256"), value, "sha256")
 
+    def test_public_asset_schema_and_model_reject_unc_paths(self):
+        from jsonschema import Draft202012Validator
+
+        schema = Path(__file__).resolve().parents[1] / "server/fusion_mcp/data/offline-design.schema.json"
+        validator = Draft202012Validator(json.loads(schema.read_bytes()))
+        self.assertTrue(validator.is_valid(self.data))
+        for path in (("templates", "board"), ("libraries", 0)):
+            for asset_path in (r"\\host\share\project.xml", "//host/share/project.xml"):
+                data = copy.deepcopy(self.data)
+                data[path[0]][path[1]]["path"] = asset_path
+                with self.subTest(path=path, asset_path=asset_path):
+                    self.assertFalse(validator.is_valid(data))
+                    with self.assertRaisesRegex(ValueError, "local"):
+                        self.parse(data)
+
     def test_identifiers_reject_blank_or_unsupported_characters(self):
         fields = [
             ("libraries", 0, "name"),

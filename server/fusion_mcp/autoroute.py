@@ -71,6 +71,13 @@ class AutorouteStateUnknown(RuntimeError):
     """The AUTO call may have changed Fusion; inspect it before retrying."""
 
 
+def require_idle(bridge: Bridge) -> int:
+    pid = int(bridge._info().get("pid") or 0)
+    if any(not window.is_toast for window in dg.windows(pid)):
+        raise AutorouteStateUnknown("A Fusion dialog was already open. Inspect it before starting another routing job.")
+    return pid
+
+
 def run(bridge: Bridge, commands: str = "AUTO;", timeout_s: float = 600.0, poll_s: float = 1.0,
         answers: list[tuple[str, str]] | None = None, stall_s: float = 45.0, *,
         expected_document_id: str, dialog_grace_s: float = 5.0) -> dict:
@@ -82,9 +89,7 @@ def run(bridge: Bridge, commands: str = "AUTO;", timeout_s: float = 600.0, poll_
     which may open after Fusion acknowledges AUTO."""
     if not dg.supported():
         raise RuntimeError("the Fusion autorouter flow needs Windows UI Automation (not available on this OS)")
-    pid = int(bridge._info().get("pid") or 0)
-    if any(not window.is_toast for window in dg.windows(pid)):
-        raise AutorouteStateUnknown("A Fusion dialog was already open. Inspect it before starting another routing job.")
+    pid = require_idle(bridge)
     quiet = Bridge(bridge.info_path, watch_dialogs=False)
     quiet.lock = bridge.lock
     stop = threading.Event()

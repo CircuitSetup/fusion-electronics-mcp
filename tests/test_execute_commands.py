@@ -2,7 +2,6 @@
 and autoroute runs its AUTO call inside the job's own lock hold."""
 
 import os
-import sys
 import time
 import types
 import unittest
@@ -71,7 +70,7 @@ class AddinBatchTest(unittest.TestCase):
         self.text = []
         self.board = _Board()
         for k in ("Board", "Schematic", "Library"):
-            setattr(sys.modules["adsk.electron"], k, types.SimpleNamespace(cast=lambda p: p))
+            setattr(self.a.adsk.electron, k, types.SimpleNamespace(cast=lambda p: p))
         self.a._document_id = lambda document: document
         self.a._app = types.SimpleNamespace(activeDocument="document", activeProduct=self.board,
                                             executeTextCommand=lambda line: self.text.append(line) or "")

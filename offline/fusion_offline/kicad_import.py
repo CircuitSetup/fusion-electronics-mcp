@@ -62,6 +62,12 @@ def _oval_drill(drill) -> tuple[float, float] | None:
     return None
 
 
+def _check_apertures(node):
+    for field in ("solder_mask_margin", "solder_paste_margin", "solder_paste_margin_ratio"):
+        if (entry := _one(node, field)) and float(entry[1]) != 0:
+            raise ValueError(f"Unsupported KiCad paste or mask aperture override: {field}")
+
+
 def validate_pad_names(package: dict) -> None:
     """Fusion needs one unique identifier per physical copper pad, including reused packages."""
     seen = set()
@@ -82,6 +88,7 @@ def footprint_to_part(text: str, *, part_id: str, deviceset: str, prefix: str, d
     maps source pad names to symbol pin names, defaulting to the pad identifier.
     Repeated labels use NAME@PAD so each terminal can be wired independently."""
     fp = sexp(text)
+    _check_apertures(fp)
     if _find(fp, "zone") or _find(fp, "rule_area"):
         raise ValueError("Unsupported KiCad zone/keepout or rule area; conversion would omit its copper restrictions")
     name = re.sub(r"[^A-Za-z0-9_.-]", "_", str(fp[1]).split(":")[-1])
@@ -94,6 +101,7 @@ def footprint_to_part(text: str, *, part_id: str, deviceset: str, prefix: str, d
     numeric = [int(p[1]) for p in raw if str(p[1]).isdigit()]
     nxt = (max(numeric) if numeric else 0) + 1
     for p in raw:
+        _check_apertures(p)
         num, kind, shape = str(p[1]), p[2], p[3]
         if kind not in ("smd", "thru_hole", "np_thru_hole"):
             raise ValueError(f"Unsupported KiCad pad type {kind!r} on pad {num}")
@@ -109,6 +117,10 @@ def footprint_to_part(text: str, *, part_id: str, deviceset: str, prefix: str, d
                                     or shape == "rect" and abs(w - h) > .001):
             raise ValueError(f"Unsupported KiCad plated pad shape {shape!r} on pad {num}")
         drill = _one(p, "drill")
+        if drill:
+            if any(float(value) != 0 for offset in _find(drill, "offset") for value in offset[1:]):
+                raise ValueError(f"Unsupported KiCad drill offset on pad {num}")
+            drill = [item for item in drill if not isinstance(item, list)]
         dval = float(drill[-1]) if drill and len(drill) > 1 else None
         oval = _oval_drill(drill)
         if oval:

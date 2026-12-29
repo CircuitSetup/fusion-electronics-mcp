@@ -13,19 +13,20 @@ class NoteTest(unittest.TestCase):
         ST._cache.update(at=-1e9, note=None)
 
     def test_fresh_code_has_no_note(self):
-        with mock.patch.object(ST, "newest", lambda: (ST.STARTED, "x.py")):
+        with mock.patch.object(ST, "newest", lambda **_: (ST.STARTED, "x.py")):
             self.assertIsNone(ST.note(clock=lambda: 100.0))
 
     def test_newer_file_on_disk(self):
-        with mock.patch.object(ST, "newest", lambda: (ST.STARTED + 60, "/x/server.py")):
+        with mock.patch.object(ST, "newest", lambda **flags:
+                              (ST.STARTED, "") if flags.get("addin_only") else (ST.STARTED + 60, "/x/server.py")):
             msg = ST.note(clock=lambda: 100.0)
         self.assertIn("running older code than is on disk (server.py changed", msg)
         self.assertIn("toggle fusion-electronics off and on in Connectors", msg)
 
     def test_checked_at_most_every_ten_seconds(self):
-        with mock.patch.object(ST, "newest", lambda: (ST.STARTED, "x.py")):
+        with mock.patch.object(ST, "newest", lambda **_: (ST.STARTED, "x.py")):
             self.assertIsNone(ST.note(clock=lambda: 100.0))
-        with mock.patch.object(ST, "newest", lambda: (ST.STARTED + 60, "x.py")):
+        with mock.patch.object(ST, "newest", lambda **_: (ST.STARTED + 60, "x.py")):
             self.assertIsNone(ST.note(clock=lambda: 105.0))          # cached
             self.assertIsNotNone(ST.note(clock=lambda: 111.0))       # checked again
 

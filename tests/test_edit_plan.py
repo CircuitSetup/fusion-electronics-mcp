@@ -1,6 +1,8 @@
 import copy
+import json
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from fusion_offline import edit_plan as P
 from fusion_mcp import edit_plan as Live
@@ -74,25 +76,36 @@ class PlanTest(unittest.TestCase):
 
     def test_success_and_failed_readback(self):
         import xml.etree.ElementTree as ET
-        for mode in ('success','export_failure','mismatch','unexpected_dialog'):
+        for mode in ('success','export_failure','mismatch','unexpected_dialog','failed_batch'):
             session=FakeSession()
             def run(op,args,**kw):
                 session.calls.append((op,args))
                 if mode=='export_failure':
                     session.snapshot=lambda: (_ for _ in ()).throw(OSError('export unavailable'))
-                elif mode in ('success','unexpected_dialog'):
+                elif mode in ('success','unexpected_dialog','failed_batch'):
                     root=ET.fromstring(XML); nets=root.find('./drawing/schematic/sheets/sheet/nets')
                     net=ET.SubElement(nets,'net',name='INPUT',**{'class':'0'}); seg=ET.SubElement(net,'segment')
                     ET.SubElement(seg,'pinref',part='U1',gate='G$1',pin='VIN')
                     ET.SubElement(seg,'wire',x1='47.62',y1='0',x2='50.16',y2='0',width='0',layer='91')
                     ET.SubElement(seg,'label',x='50.16',y='0',size='1.27',layer='95')
                     session.xml=ET.tostring(root,encoding='unicode')
+                if mode == 'failed_batch':
+                    return {'batch': {'success': False, 'failed': {'index': 1, 'command': 'LABEL;',
+                                                                   'messages': ['bad anchor']}},
+                            'messages': ['partial change']}
                 return {'dialogs':[{'expected':False,'title':'Unexpected'}]} if mode=='unexpected_dialog' else {}
             session.call=run
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
                 preview=Live.preview(session,OPS,'session:one',Path(d))
                 result=Live.apply(session,preview['plan_path'],preview['sha256'],Path(d))
                 self.assertEqual(result['status'],'applied' if mode=='success' else 'state_unknown')
+                if mode == 'failed_batch':
+                    report = json.loads(Path(result['report_path']).read_text())
+                    self.assertEqual(result['batch']['failed']['command'], 'LABEL;')
+                    self.assertEqual(report['batch']['failed']['messages'], ['bad anchor'])
+                    self.assertEqual(report['messages'], ['partial change'])
+                    self.assertEqual(report['after']['sch_xml'], session.xml)
+                    self.assertNotIn('sources', report['after'])
                 self.assertEqual(session.calls[0][1]['expected_document_id'],'session:one')
                 self.assertEqual(len(session.calls),1)
 
@@ -119,6 +132,24 @@ class PlanTest(unittest.TestCase):
         current=copy.deepcopy(s); current['sch_xml']=XML.replace('value="10k"','value="20k"')
         self.assertTrue(P.validate_plan(p,current))
 
+
+    def test_geometry_hash_distinguishes_polygons_with_the_same_vertex_set(self):
+        def geometry(coords):
+            polygon = ET.Element("polygon")
+            for x, y in coords:
+                ET.SubElement(polygon, "vertex", x=str(x), y=str(y))
+            return P.geometry_hash(polygon)
+        self.assertNotEqual(geometry([(0, 0), (4, 0), (4, 4), (0, 4), (1, 2)]),
+                            geometry([(0, 0), (1, 2), (4, 0), (4, 4), (0, 4)]))
+
+    def test_edit_readback_preserves_whitespace_in_library_text(self):
+        old = '<package name="P"><text layer="21">ABC</text></package>'
+        changed = old.replace("ABC", " ABC ")
+        formatted = old.replace("><", ">\n    <")
+        for digest in (P.xml_hash, lambda xml: P.geometry_hash(ET.fromstring(xml))):
+            with self.subTest(digest=digest):
+                self.assertEqual(digest(old), digest(formatted))
+                self.assertNotEqual(digest(old), digest(changed))
 
     def test_readback_detects_same_named_symbol_and_package_geometry_changes(self):
         import xml.etree.ElementTree as ET

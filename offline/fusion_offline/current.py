@@ -202,7 +202,8 @@ def check(board_root: ET.Element, currents: dict[str, dict], copper: dict[int, d
             out.append({"net": net, "ok": False, "problems": ["not on the board"]})
             continue
         amps, dt = float(spec["a"]), float(spec.get("delta_t_c", 10.0))
-        need = required(amps, dt, copper)
+        raw_need = {layer: ipc2221_width(amps, dt, row["copper_mm"], row["outer"]) for layer, row in copper.items()}
+        need = {layer: round(width, 3) for layer, width in raw_need.items()}
         poured = {int(pg.get("layer")) for sg in board_root.iter("signal") if sg.get("name") == net
                   for pg in sg.iter("polygon")}
         vias = list(s.physical_vias(b.copper_layers))
@@ -216,12 +217,17 @@ def check(board_root: ET.Element, currents: dict[str, dict], copper: dict[int, d
             if w.layer == 19 or w.layer not in need:
                 continue
             if w.layer not in narrowest or w.width < narrowest[w.layer]["width_mm"]:
-                narrowest[w.layer] = {"width_mm": round(w.width, 3), "at": [round(w.x1, 3), round(w.y1, 3)]}
+                narrowest[w.layer] = {"width_mm": w.width, "at": [round(w.x1, 3), round(w.y1, 3)]}
         for lay, nw in sorted(narrowest.items()):
-            if nw["width_mm"] < need[lay] - 1e-4:
-                n_bad = sum(1 for w in s.wires if w.layer == lay and w.width < need[lay] - 1e-4)
-                problems.append(f"{n_bad} segment(s) on {copper[lay]['name']} narrower than {need[lay]} mm "
-                                f"(narrowest {nw['width_mm']} mm at {nw['at']})")
+            minimum = raw_need[lay] - 1e-4
+            if nw["width_mm"] < minimum:
+                n_bad = sum(1 for w in s.wires if w.layer == lay and w.width < minimum)
+                actual, requested = round(nw["width_mm"], 3), need[lay]
+                if actual == requested:
+                    actual, requested = nw["width_mm"], raw_need[lay]
+                problems.append(f"{n_bad} segment(s) on {copper[lay]['name']} narrower than {requested:.6g} mm "
+                                f"(narrowest {actual:.6g} mm at {nw['at']})")
+            nw["width_mm"] = round(nw["width_mm"], 3)
         layers_used = {w.layer for w in s.wires if w.layer in need}
         vias_needed = math.ceil(amps / via_current_a - 1e-9)
         transitions, connected = _via_topology(vias, s.wires, b.copper_layers, poured) if vias else ([], True)

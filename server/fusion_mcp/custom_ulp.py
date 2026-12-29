@@ -225,18 +225,22 @@ def apply(session, plan_path, expected_sha256, directory=None, plans=None):
         expected, _ = expected_snapshot(before, [{k:v for k,v in c.items() if k != 'before'} for c in plan['changes']])
         if fingerprint(expected) != fingerprint(plan['expected']): raise ValueError('Invalid expected result')
         with attempt.open('x', encoding='utf-8') as f: json.dump({'status': 'started'}, f)
-        after = None
+        after = result = None
         try:
             result = session.bridge.call('run', {'commands': plan['commands'], 'editor': before['document']['kind'],
                 'expected_document_id': before['document']['document_id']}, timeout=120)
             if any(not d.get('expected') for d in (result or {}).get('dialogs', [])): raise ValueError('Unexpected Fusion dialog')
             after = snapshot(session)
+            if ((result or {}).get('batch') or {}).get('success') is False:
+                raise ValueError('Fusion reported a failed command batch')
             if fingerprint(after) != fingerprint(expected): raise ValueError('Read-back differs from the reviewed changes')
             outcome = {'status': 'applied', 'sha256': expected_sha256, 'saved': False}
         except Exception as ex:
             # Never undo/retry a timeout or an unproven multi-command undo boundary.
             outcome = {'status': 'state_unknown', 'sha256': expected_sha256, 'error': str(ex),
                        'recovery': 'Stop editing; inspect/re-export the target design before recovery. This plan cannot be retried.'}
+            if ((result or {}).get('batch') or {}).get('success') is False:
+                outcome.update(batch=result['batch'], messages=result.get('messages', []), raw=result.get('raw', ''))
         U.atomic_json(attempt, {**outcome, 'after': after})
         outcome['report_path'] = str(attempt)
     return outcome
@@ -247,7 +251,7 @@ def xml_diff(before, after):
         result = {}
         if xml is None: return result
         def walk(node, path):
-            result[path] = (node.attrib, (node.text or '').strip())
+            result[path] = (node.attrib, P.xml_text(node))
             counts = {}
             for child in node:
                 counts[child.tag] = counts.get(child.tag, 0) + 1

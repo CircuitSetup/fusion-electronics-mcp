@@ -37,7 +37,10 @@ class InspectionBridge:
 
     def call(self, op, args=None, **kwargs):
         if op == "context":
-            return dict(active_document=dict(kind=self.editor, document_id=self.active))
+            active = dict(kind=self.editor, document_id=self.active)
+            kind = (args or {}).get("target_editor")
+            target = active if kind == self.editor else dict(kind=kind, document_id=f"{kind}-1")
+            return dict(active_document=active, target_document=target if kind else None)
         if op != "export":
             raise AssertionError(op)
         kind = args["kind"]
@@ -45,6 +48,8 @@ class InspectionBridge:
         self.exports.append((kind, expected, self.held))
         if expected and expected != self.active:
             raise BridgeOpError("wrong_document", "Switched during read")
+        if args.get("target_document_id") != (self.active if kind == self.editor else f"{kind}-1"):
+            raise AssertionError(f"Unpinned {kind} export")
         if self.switch_after == kind:
             self.active = "different"
         if kind not in self.files:

@@ -77,8 +77,8 @@ def copper_layers(root):
     return tuple(parse_board_design(root).copper_layers)
 
 
-def via_layers(root, via):
-    layers = copper_layers(root)
+def via_layers(root, via, *, stack=None):
+    layers = copper_layers(root) if stack is None else stack
     ends = tuple(int(n) for n in via.get('extent', f'{layers[0]}-{layers[-1]}').split('-'))
     if len(ends) != 2 or any(n not in layers for n in ends):
         raise ValueError('Via extent is not in the configured copper stack')
@@ -153,6 +153,8 @@ class Grid:
                  via_radii=None, via_drill=None, wire_clearances=None, net_clearance=None, profiles=None,
                  guide_layers=None):
         checkpoint = self.checkpoint = progress.checkpoint if progress else None
+        if not math.isfinite(step) or step <= 0:
+            raise ValueError("Routing grid step must be finite and positive")
         dimension = root.iterfind("./drawing/board/plain/*[@layer='20']")
         if any(edge.tag != "wire" or float(edge.get("curve", "0")) for edge in dimension):
             raise UnverifiedGeometry("Routing requires a straight wire Dimension outline")
@@ -193,8 +195,10 @@ class Grid:
         self.ny = int((max(ys) - self.y0) / step) + 1
         if checkpoint:
             checkpoint()
-            if self.nx * self.ny * len(layers) * 8 * via_states > MAX_SEARCH_STATES:
-                raise ValueError(f"Routing search state space exceeds {MAX_SEARCH_STATES:,} states")
+        if self.nx <= 0 or self.ny <= 0:
+            raise ValueError("Routing window does not contain a grid cell")
+        if self.nx * self.ny * len(layers) * 8 * via_states > MAX_SEARCH_STATES:
+            raise ValueError(f"Routing search state space exceeds {MAX_SEARCH_STATES:,} states")
         bx0, by0, bx1, by1 = min(xs), min(ys), max(xs), max(ys)
         self.outside = lambda x, y: x < bx0 - 1e-6 or x > bx1 + 1e-6 or y < by0 - 1e-6 or y > by1 + 1e-6
         self.layers = layers
@@ -215,7 +219,7 @@ class Grid:
         # board edge: copper keeps the edge-clearance rule from the outline
         self.outline_polygon = []
         if outline:
-            poly = (outline_vertices(outline, checkpoint=checkpoint) if checkpoint and len(outline) >= 3
+            poly = (outline_vertices(outline, checkpoint=checkpoint) if len(outline) >= 3
                     else [(s[0], s[1]) for s in outline])
             self.outline_polygon = poly
             inside = _in_poly(poly, XX, YY, checkpoint) if len(poly) >= 3 else np.ones(XX.shape, bool)
@@ -626,10 +630,10 @@ def _route(root: ET.Element, net: str, start: tuple[float, float], start_layers:
     checkpoint = progress.checkpoint if progress else None
     if checkpoint:
         checkpoint()
-        if (not math.isfinite(step) or step <= 0 or
-                not all(math.isfinite(v) for v in (*start, *goal)) or
-                (margin_mm is not None and (not math.isfinite(margin_mm) or margin_mm < 0))):
-            raise ValueError("Invalid routing coordinates, grid step, or window margin")
+    if (not math.isfinite(step) or step <= 0 or
+            not all(math.isfinite(v) for v in (*start, *goal)) or
+            (margin_mm is not None and (not math.isfinite(margin_mm) or margin_mm < 0))):
+        raise ValueError("Invalid routing coordinates, grid step, or window margin")
     stack = copper_layers(root)
     if via_spans is not None and vias:
         if not via_spans:
@@ -1423,35 +1427,41 @@ def check_route(G: Grid, r: Route) -> list[str]:
     return []
 
 
-def pad_target(root: ET.Element, ref: str, pad: str) -> tuple[float, float, tuple, str | None]:
-    """(x, y, copper layers, net) of a part's pad: through-hole pads span the configured stack,
-    an SMD on its side (a mirrored part's SMDs are on the bottom)."""
-    from .eagle import parse_rot
-    from .stitch import _f, _xf
+def pad_locator(root: ET.Element, stack=None):
+    """Index a fixed board once for contact lookups during routing."""
+    from .footprints import packages, transform
+    from .stitch import _f
     board = root.find("./drawing/board")
-    pkgs = {(lib.get("name"), pk.get("name")): pk for lib in board.iterfind("./libraries/library")
-            for pk in lib.iterfind("./packages/package")}
+    elements = {el.get("name"): el for el in board.iterfind("./elements/element")}
+    pads = {key: {p.get("name"): p for p in pk if p.tag in ("pad", "smd")}
+            for key, pk in packages(board).items()}
+    stack = copper_layers(root) if stack is None else stack
+
+    def locate(ref, pad):
+        if ref not in elements:
+            raise KeyError(f"no part {ref!r} on the board")
+        el = elements[ref]
+        p = pads.get((el.get("library"), el.get("package")), {}).get(pad)
+        if p is None:
+            raise KeyError(f"{ref} has no pad {pad!r}")
+        xf, _, mirrored = transform(el)
+        x, y = xf(_f(p, "x"), _f(p, "y"))
+        if p.tag == "pad":
+            return x, y, stack
+        side = stack[-1] if (int(p.get("layer")) == stack[0]) == mirrored else stack[0]
+        return x, y, (side,)
+
+    return locate
+
+
+def pad_target(root: ET.Element, ref: str, pad: str) -> tuple[float, float, tuple, str | None]:
+    """(x, y, copper layers, net) of a part's pad."""
+    x, y, layers = pad_locator(root)(ref, pad)
     net = None
-    for s in board.iterfind("./signals/signal"):
+    for s in root.iterfind("./drawing/board/signals/signal"):
         if any(c.get("element") == ref and c.get("pad") == pad for c in s.iterfind("contactref")):
             net = s.get("name")
-    for el in board.iterfind("./elements/element"):
-        if el.get("name") != ref:
-            continue
-        pk = pkgs.get((el.get("library"), el.get("package")))
-        ang, mir = parse_rot(el.get("rot"))
-        for p in pk.iterfind("pad"):
-            if p.get("name") == pad:
-                x, y = _xf(_f(p, "x"), _f(p, "y"), _f(el, "x"), _f(el, "y"), ang, mir)
-                return x, y, copper_layers(root), net
-        for p in pk.iterfind("smd"):
-            if p.get("name") == pad:
-                x, y = _xf(_f(p, "x"), _f(p, "y"), _f(el, "x"), _f(el, "y"), ang, mir)
-                stack = copper_layers(root)
-                side = stack[-1] if (int(p.get("layer")) == stack[0]) == mir else stack[0]
-                return x, y, (side,), net
-        raise KeyError(f"{ref} has no pad {pad!r}")
-    raise KeyError(f"no part {ref!r} on the board")
+    return x, y, layers, net
 
 
 def fragment(root: ET.Element, net: str, start: tuple[float, float], start_layers=None,
@@ -1477,11 +1487,12 @@ def fragment(root: ET.Element, net: str, start: tuple[float, float], start_layer
     for v in sig.iterfind('via'):
         if checkpoint:
             checkpoint()
-        vias.setdefault(key(v.get('x'), v.get('y')), set()).update(via_layers(root, v))
+        vias.setdefault(key(v.get('x'), v.get('y')), set()).update(via_layers(root, v, stack=stack))
+    locate = pad_locator(root, stack)
     for c in sig.iterfind('contactref'):
         if checkpoint:
             checkpoint()
-        x, y, ls, _ = pad_target(root, c.get('element'), c.get('pad'))
+        x, y, ls = locate(c.get('element'), c.get('pad'))
         if len(ls) > 1: vias.setdefault(key(x, y), set()).update(ls)
     s0 = key(*start)
     for layer in points:

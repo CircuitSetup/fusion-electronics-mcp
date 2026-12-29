@@ -103,8 +103,8 @@ def _overlap(a, b, m=MARGIN):
 ROTS = (0, 90, 180, 270)
 
 
-def _dir(rot, vx, vy):
-    x, y = transform(vx, vy, 0, 0, rot, False)
+def _dir(rot, vx, vy, mirror):
+    x, y = transform(vx, vy, 0, 0, rot, mirror)
     return (round(x, 6), round(y, 6))
 
 
@@ -116,7 +116,7 @@ def orient(part: Part, near: str, far: str | None, toward: tuple[float, float]) 
     v = (n[0] - f[0], n[1] - f[1])
     best, score = 0, -9
     for r in ROTS:
-        d = _dir(r, *v)
+        d = _dir(r, *v, part.mirror)
         L = math.hypot(*d) or 1
         s = (d[0] * toward[0] + d[1] * toward[1]) / L
         if s > score + 1e-9:
@@ -149,11 +149,13 @@ def solve(root: ET.Element, blocks: list[dict], rails: set, fixed: set | None = 
     taken = [parts[r].board_box() for r in parts if r not in movable]
     taken += _keepouts(root)
     outline = _outline(root)
+    from .part_placement import _edge_clear, placement_outline
+    contour, cutouts = placement_outline(root.find("./drawing/board"))
     nets_of = lambda r: {p: pad_net.get((r, p)) for p in parts[r].pads}
 
     def fits(box):
-        if outline and (box[0] < outline[0] + 0.3 or box[1] < outline[1] + 0.3 or
-                        box[2] > outline[2] - 0.3 or box[3] > outline[3] - 0.3):
+        x0, y0, x1, y1 = box
+        if not _edge_clear([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], contour, .3, cutouts):
             return False
         return not any(_overlap(box, t) for t in taken)
 
@@ -187,7 +189,7 @@ def solve(root: ET.Element, blocks: list[dict], rails: set, fixed: set | None = 
             hw, hh = max((a.box[2] - a.box[0]) / 2, 1e-6), max((a.box[3] - a.box[1]) / 2, 1e-6)
             dx, dy = (px - acx) / hw, (py - acy) / hh
             loc = ((1 if dx > 0 else -1), 0) if abs(dx) >= abs(dy) else (0, (1 if dy > 0 else -1))
-            d = _dir(a.rot, *loc)
+            d = _dir(a.rot, *loc, a.mirror)
             d = (round(d[0]), round(d[1]))
             if outline:
                 bx, by = a.to_board(px, py)
@@ -288,7 +290,7 @@ def solve(root: ET.Element, blocks: list[dict], rails: set, fixed: set | None = 
                        (ca[1] + cb[1]) / 2 + d[1] * (COL_GAP + k + (ea[1] - ca[1]) * d[1]))
                 pc = [(parts[m].pads[p][0], parts[m].pads[p][1]) for p in (near, far)]
                 cx, cy = (pc[0][0] + pc[1][0]) / 2, (pc[0][1] + pc[1][1]) / 2
-                ox, oy = transform(cx, cy, 0, 0, rot, False)
+                ox, oy = transform(cx, cy, 0, 0, rot, parts[m].mirror)
                 if put(m, round(mid[0] - ox, 4), round(mid[1] - oy, 4), rot, f"P4 {a.name}.{pin_a}-{pin_b}"):
                     ok = True
                     break
@@ -378,7 +380,7 @@ def _face(part: Part, pad: str, toward):
     px, py = part.pads[pad][0] - cx, part.pads[pad][1] - cy
     best, score = 0, -9
     for r in ROTS:
-        d = _dir(r, px, py)
+        d = _dir(r, px, py, part.mirror)
         L = math.hypot(*d) or 1
         s = (d[0] * toward[0] + d[1] * toward[1]) / L
         if s > score + 1e-9:

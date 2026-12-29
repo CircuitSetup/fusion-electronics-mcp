@@ -14,6 +14,7 @@ Frame mapping, verified against a real board built both ways:
 
 from __future__ import annotations
 
+import math
 import re
 
 from .kicad_import import _find, _one, sexp
@@ -51,21 +52,60 @@ def fusion_net_names(names) -> dict[str, str]:
     return mapping
 
 
+def _point(node, key):
+    return tuple(map(float, _one(node, key)[1:3]))
+
+
+def _arc(geometry):
+    start, mid, end = (_point(geometry, key) for key in ("start", "mid", "end"))
+    mx, my = (m - s for s, m in zip(start, mid))
+    ex, ey = (e - s for s, e in zip(start, end))
+    determinant = 2 * (mx * ey - my * ex)
+    if determinant == 0:
+        raise ValueError("KiCad arc needs three distinct non-collinear points")
+    m2, e2 = mx * mx + my * my, ex * ex + ey * ey
+    ux = (m2 * ey - e2 * my) / determinant
+    uy = (mx * e2 - ex * m2) / determinant
+    angle = math.atan2(-uy, -ux)
+    end_angle = math.atan2(ey - uy, ex - ux)
+    sweep = ((end_angle - angle) % math.tau if determinant > 0
+             else -((angle - end_angle) % math.tau))
+    return start, end, (start[0] + ux, start[1] + uy), math.hypot(ux, uy), angle, sweep
+
+
+def _outline_bounds(root):
+    points = []
+    for shape in root:
+        if not isinstance(shape, list) or not (layer := _one(shape, "layer")) or layer[1] != "Edge.Cuts":
+            continue
+        kind = shape[0]
+        if kind in ("gr_rect", "gr_line"):
+            points.extend(_point(shape, key) for key in ("start", "end"))
+        elif kind == "gr_arc":
+            start, end, (cx, cy), radius, angle, sweep = _arc(shape)
+            points.extend((start, end))
+            for cardinal, (x, y) in enumerate(((cx + radius, cy), (cx, cy + radius),
+                                                (cx - radius, cy), (cx, cy - radius))):
+                travel = (cardinal * math.pi / 2 - angle) * (1 if sweep > 0 else -1)
+                if travel % math.tau <= abs(sweep):
+                    points.append((x, y))
+        elif kind == "gr_circle":
+            cx, cy = center = _point(shape, "center")
+            radius = math.dist(center, _point(shape, "end"))
+            points.extend(((cx - radius, cy - radius), (cx + radius, cy + radius)))
+        elif kind == "gr_poly":
+            points.extend(tuple(map(float, point[1:3])) for point in _find(_one(shape, "pts"), "xy"))
+        else:
+            raise ValueError(f"Unsupported KiCad Edge.Cuts geometry: {kind}")
+    if not points:
+        raise ValueError("the KiCad board has no Edge.Cuts outline")
+    xs, ys = zip(*points)
+    return min(xs), min(ys), max(xs), max(ys)
+
+
 def read_placement(text: str) -> dict:
     root = sexp(text)
-    xs, ys = [], []
-    for g in _find(root, "gr_rect") + _find(root, "gr_line") + _find(root, "gr_arc"):
-        layer = _one(g, "layer")
-        if layer and layer[1] == "Edge.Cuts":
-            for k in ("start", "end", "mid"):
-                v = _one(g, k)
-                if v:
-                    xs.append(float(v[1]))
-                    ys.append(float(v[2]))
-    if not xs:
-        raise ValueError("the KiCad board has no Edge.Cuts outline")
-    x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
-    height = y1 - y0
+    x0, y0, x1, y1 = _outline_bounds(root)
     parts = {}
     for fp in _find(root, "footprint"):
         ref = _footprint_text(fp, "Reference")
@@ -74,10 +114,10 @@ def read_placement(text: str) -> dict:
         at = _one(fp, "at")
         rot = float(at[3]) if len(at) > 3 else 0.0
         bottom = _one(fp, "layer")[1] == "B.Cu"
-        parts[ref] = {"x_mm": round(float(at[1]) - x0, 4), "y_mm": round(height - (float(at[2]) - y0), 4),
+        parts[ref] = {"x_mm": round(float(at[1]) - x0, 4), "y_mm": round(y1 - float(at[2]), 4),
                       "angle": round(((180 - rot) if bottom else rot) % 360, 4), "bottom": bottom,
                       "footprint": str(fp[1]), "kicad_angle": rot}
-    return {"board_mm": [round(x1 - x0, 4), round(height, 4)], "parts": parts}
+    return {"board_mm": [round(x1 - x0, 4), round(y1 - y0, 4)], "parts": parts}
 
 
 def read_netlist(text: str) -> dict:
@@ -113,19 +153,8 @@ def read_netlist(text: str) -> dict:
 
 
 def _frame(root):
-    xs, ys = [], []
-    for g in _find(root, "gr_rect") + _find(root, "gr_line") + _find(root, "gr_arc"):
-        layer = _one(g, "layer")
-        if layer and layer[1] == "Edge.Cuts":
-            for k in ("start", "end", "mid"):
-                v = _one(g, k)
-                if v:
-                    xs.append(float(v[1]))
-                    ys.append(float(v[2]))
-    if not xs:
-        raise ValueError("the KiCad board has no Edge.Cuts outline")
-    x0, y0, y1 = min(xs), min(ys), max(ys)
-    return lambda x, y: (round(float(x) - x0, 4), round((y1 - y0) - (float(y) - y0), 4))
+    x0, _, _, y1 = _outline_bounds(root)
+    return lambda x, y: (round(float(x) - x0, 4), round(y1 - float(y), 4))
 
 
 def read_routing(text: str) -> dict:
@@ -134,7 +163,6 @@ def read_routing(text: str) -> dict:
      'arcs': [(net, layer, width, start, end, angle_deg)],
      'vias': [(net, x, y, drill, size, layers, kind)], 'net_names': [net, ...]}.
     Arc angles are + for counter-clockwise as seen from the top in Fusion's frame."""
-    import math
     root = sexp(text)
     T = _frame(root)
     names = _declared_nets(root)
@@ -151,17 +179,9 @@ def read_routing(text: str) -> dict:
         segs.append((_net_of(s, names), layer(s), float(_one(s, "width")[1]),
                      T(*_one(s, "start")[1:3]), T(*_one(s, "end")[1:3])))
     for a in _find(root, "arc"):
-        p1, pm, p2 = T(*_one(a, "start")[1:3]), T(*_one(a, "mid")[1:3]), T(*_one(a, "end")[1:3])
-        # signed sweep from start through mid to end
-        d = 2 * (p1[0] * (pm[1] - p2[1]) + pm[0] * (p2[1] - p1[1]) + p2[0] * (p1[1] - pm[1]))
-        ux = ((p1[0] ** 2 + p1[1] ** 2) * (pm[1] - p2[1]) + (pm[0] ** 2 + pm[1] ** 2) * (p2[1] - p1[1]) + (p2[0] ** 2 + p2[1] ** 2) * (p1[1] - pm[1])) / d
-        uy = ((p1[0] ** 2 + p1[1] ** 2) * (p2[0] - pm[0]) + (pm[0] ** 2 + pm[1] ** 2) * (p1[0] - p2[0]) + (p2[0] ** 2 + p2[1] ** 2) * (pm[0] - p1[0])) / d
-        a1 = math.atan2(p1[1] - uy, p1[0] - ux)
-        am = math.atan2(pm[1] - uy, pm[0] - ux)
-        a2 = math.atan2(p2[1] - uy, p2[0] - ux)
-        ccw = (am - a1) % (2 * math.pi) < (a2 - a1) % (2 * math.pi)
-        sweep = (a2 - a1) % (2 * math.pi) if ccw else -((a1 - a2) % (2 * math.pi))
-        arcs.append((_net_of(a, names), layer(a), float(_one(a, "width")[1]), p1, p2, round(math.degrees(sweep), 3)))
+        start, end, _, _, _, sweep = _arc(a)
+        arcs.append((_net_of(a, names), layer(a), float(_one(a, "width")[1]),
+                     T(*start), T(*end), round(-math.degrees(sweep), 3)))
     for v in _find(root, "via"):
         x, y = T(*_one(v, "at")[1:3])
         span = tuple((_one(v, "layers") or [])[1:])

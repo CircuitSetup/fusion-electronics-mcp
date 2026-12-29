@@ -295,6 +295,21 @@ class PairGeometryTest(unittest.TestCase):
 
 
 class GerberCheckTest(unittest.TestCase):
+    def test_copper_ending_in_clear_is_unverified_until_new_dark_artwork(self):
+        from fusion_offline import gerbers as G
+        root = load("mini.brd")
+        with TemporaryDirectory() as tmp:
+            self._cam(root, tmp)
+            top = Path(tmp) / "copper_top_l1.gbr"
+            flash = self._coord(5, 5, 3)
+            body = flash + "%LPC*%\n" + flash
+            self._write_gerber(top, body)
+            report = G.check(tmp, root, 2)
+            self.assertFalse(report["ok"])
+            self.assertEqual(report.get("status"), "unverified")
+            self._write_gerber(top, body + "%LPD*%\n" + flash)
+            self.assertTrue(G.check(tmp, root, 2)["ok"])
+
     def test_copper_requires_real_artwork_where_the_board_has_copper(self):
         from fusion_offline import gerbers as G
         root = load("mini.brd")

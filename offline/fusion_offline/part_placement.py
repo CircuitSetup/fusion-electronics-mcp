@@ -62,11 +62,32 @@ def verify_names(root, exemptions=()):
             raise ValueError(f"{ref}: {reason}")
 
 
-def _edge_clear(poly, outline, gap):
-    return not outline or (all(_inside_poly(outline, *p) for p in poly) and all(
-        _seg_dist(a, b, c, d) >= max(gap, 1e-6)
-        for a, b in zip(poly, poly[1:] + poly[:1])
-        for c, d in zip(outline, outline[1:] + outline[:1])))
+def _edge_clear(poly, outline, gap, cutouts=()):
+    if not outline:
+        return True
+    if not all(_inside_poly(outline, *p) for p in poly):
+        return False
+    # Edge crossings alone miss a footprint completely covering a small cutout.
+    if any(_inside_poly(hole, *poly[0]) or _inside_poly(poly, *hole[0]) for hole in cutouts):
+        return False
+    return all(_seg_dist(a, b, c, d) >= max(gap, 1e-6)
+               for boundary in (outline, *cutouts)
+               for a, b in zip(poly, poly[1:] + poly[:1])
+               for c, d in zip(boundary, boundary[1:] + boundary[:1]))
+
+
+def placement_outline(board):
+    from .compiler.validate import _board_contours
+    if board.find("./plain/*[@layer='46']") is not None:
+        raise UnverifiedGeometry("Unsupported board geometry on the Milling layer")
+    if board.find("./plain/*[@layer='20']") is None:
+        return (), ()
+    # The contour walker starts at the leftmost vertex, on the outer boundary.
+    outer, *cutouts = _board_contours(board)
+    for i, hole in enumerate(cutouts):
+        if not _edge_clear(hole, outer, 0, cutouts[:i]):
+            raise UnverifiedGeometry("Board cutouts must be separate and inside the outline")
+    return outer, tuple(cutouts)
 
 
 def _outline(edges):

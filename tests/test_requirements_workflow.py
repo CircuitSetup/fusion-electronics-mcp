@@ -123,7 +123,7 @@ class WorkflowTest(unittest.TestCase):
 
     def test_native_autorouter_refuses_bound_constraints_before_commands(self):
         self.bind()
-        with self.assertRaisesRegex(Exception, 'constrained'):
+        with patch("fusion_mcp.autoroute.require_idle"), self.assertRaisesRegex(Exception, 'constrained'):
             S.autoroute()
         self.assertFalse(self.fake.ran)
 

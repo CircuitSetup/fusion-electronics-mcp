@@ -653,6 +653,7 @@ def check(path: str, root: ET.Element, copper_layers: int, tol_mm: float = 0.05)
                 if s == "inner":
                     expected = {inner[p]} if p in inner else unidentified
                 if expected & required:
+                    info["status"] = "unverified"
                     problems.append(f"{os.path.basename(p)} has no verifiable copper artwork on a populated layer")
             if st.size and outline and (st.size[0] > outline[0] + 0.3 or st.size[1] > outline[1] + 0.3):
                 problems.append(f"{os.path.basename(p)} is {st.size} mm, larger than the board {outline} mm")
@@ -759,7 +760,7 @@ def _gerber_ops(text, path, *, pad_strokes=None, artwork_only=False):
     region, contour = None, []
     interpolation = 1
     aperture, apertures = None, {}
-    dark = True
+    dark, visible_artwork = True, False
     for token in _COMMAND_RE.finditer(text):
         command = token.group().strip()
         if command.startswith("%"):
@@ -794,8 +795,8 @@ def _gerber_ops(text, path, *, pad_strokes=None, artwork_only=False):
             if region is None or not contour:
                 unsupported("empty or unpaired region")
             finish_contour(contour, region)
-            if artwork_only and dark:
-                return True
+            if artwork_only:
+                visible_artwork = dark
             regions.append(region)
             region = None
             continue
@@ -820,8 +821,9 @@ def _gerber_ops(text, path, *, pad_strokes=None, artwork_only=False):
             if None in position or (operation == 1 and None in previous):
                 unsupported("incomplete artwork coordinates")
             if region is None:
-                if dark and aperture and (operation == 3 or operation == 1 and (previous != position or i or j)):
-                    return True
+                if aperture and (operation == 3 or operation == 1 and (previous != position or i or j)):
+                    # A clear feature may erase all preceding copper.
+                    visible_artwork = dark
                 continue
         if operation == 1 and (interpolation != 1 or i is not None or j is not None):
             unsupported("curved draw or region contour")
@@ -842,7 +844,7 @@ def _gerber_ops(text, path, *, pad_strokes=None, artwork_only=False):
     if region is not None:
         unsupported("unterminated region")
     if artwork_only:
-        return False
+        return visible_artwork
     return flashes, draws, regions
 
 

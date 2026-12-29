@@ -1,16 +1,20 @@
 import hashlib
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 
 from fusion_mcp import datasheets as DS
+from isolated_profile import isolated_profile
 
 
 class EvidenceTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        self.enterContext(isolated_profile(self.tmp.name))
         import pymupdf
         doc = pymupdf.open()
         page = doc.new_page()
@@ -41,6 +45,25 @@ class EvidenceTest(unittest.TestCase):
         Path(result['pdf_path']).write_bytes(self.pdf + b'changed')
         with self.assertRaisesRegex(ValueError, 'hash'):
             DS.load(result['manifest_path'])
+
+    def test_concurrent_inspections_merge_distinct_pages(self):
+        path = Path(self.acquire()['manifest_path'])
+        barrier = Barrier(2, timeout=5)
+        folders = []
+
+        def extract(pdf, folder, pages):
+            folders.append(Path(folder))
+            barrier.wait()
+            number, = pages
+            image = Path(folder) / f'page-{number}.png'
+            image.write_bytes(f'image {number}'.encode())
+            return {'page_count': 2, 'pages': [{'page': number, 'text': f'page {number}', 'image_path': str(image)}]}
+
+        with patch.object(DS, '_extract', side_effect=extract), ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda number: DS.inspect(path, [number]), (1, 2)))
+        self.assertEqual(set(DS.load(path)['inspected_pages']), {'1', '2'})
+        self.assertEqual(len(set(folders)), 2)
+        self.assertTrue(all(Path(result['pages'][0]['image_path']).is_file() for result in results))
 
     def test_malformed_and_oversize_are_refused(self):
         for raw in [b'<html>login required</html>', b'%PDF-' + b'x' * DS.MAX_BYTES]:

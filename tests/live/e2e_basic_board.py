@@ -1,12 +1,13 @@
 """Live end-to-end check of the MCP tools against an open, DISPOSABLE design.
 
-    python tests/live/e2e_basic_board.py "Basic Board"
+    python tests/live/e2e_basic_board.py --document-id SESSION_ID
 
 Requires Fusion with the FusionElectronicsMCP add-in running and the named
 design open. Makes changes and does NOT save them; close the design without
 saving afterwards. Each step prints PASS/FAIL with the tool's own detail.
 """
 
+import argparse
 import json
 import sys
 import traceback
@@ -18,8 +19,11 @@ import os
 PASSIVES = os.environ.get("FUSION_MCP_TEST_PASSIVES", "GPLIB_PASSIVE")
 
 from fusion_mcp import server as S
+from fusion_mcp.session import Session
 
-DESIGN = sys.argv[1] if len(sys.argv) > 1 else "Basic Board"
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--document-id", required=True, help="Exact active disposable board ID")
+document_id = parser.parse_args().document_id
 results = []
 
 
@@ -49,8 +53,24 @@ def expect_error(name, fn, needle):
         print(("PASS " if ok else "FAIL ") + f"{name}: refused: {str(ex)[:200]}")
 
 
-S.session.bridge.call("activate", {"kind": "board", "name": DESIGN})
-step("context", S.get_context, lambda r: r["active_document"]["name"] == DESIGN)
+context = S.get_context()
+if (context.get("active_editor") != "board" or
+        (context.get("active_document") or {}).get("document_id") != document_id):
+    raise RuntimeError("Activate the exact disposable board before running the live test")
+_, schematic = S.session.edit_target("schematic", expected_document_id=document_id)
+owned = {"board": document_id, "schematic": schematic["document_id"]}
+
+
+class DisposableSession(Session):
+    def edit_target(self, editor, expected_document_id=None):
+        source, target = super().edit_target(editor, expected_document_id)
+        if source["document_id"] not in owned.values() or target["document_id"] != owned.get(editor):
+            raise RuntimeError("The active document is outside the disposable family")
+        return source, target
+
+
+S.session = DisposableSession(S.session.bridge)
+step("context", S.get_context, lambda r: r["active_document"]["document_id"] == document_id)
 summary = step("board summary", S.get_board_summary, lambda r: r["parts"] >= 3)
 parts = step("list parts", S.list_parts, lambda r: any(p["ref"] == "R1" for p in r))
 r1 = next(p for p in parts if p["ref"] == "R1")

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import glob
 import os
+from pathlib import Path
 import time
 
 ADDIN_DIR = os.path.join(os.path.dirname(__file__), "addin", "FusionElectronicsMCP")
@@ -20,21 +21,25 @@ CHECK_EVERY_S = 10.0
 
 
 def _is_addin(path: str) -> bool:
-    return os.path.normcase(os.path.abspath(os.path.dirname(path))) == os.path.normcase(os.path.abspath(ADDIN_DIR))
+    return Path(os.path.abspath(path)).is_relative_to(Path(os.path.abspath(ADDIN_DIR)).parent)
 
 
-def newest(server_only: bool = False) -> tuple[float, str]:
+def newest(server_only: bool = False, *, addin_only: bool = False) -> tuple[float, str]:
     """(mtime, path) of the newest source file of this package, the add-in and fusion_offline
     (server_only: without the add-in)."""
     best = (0.0, "")
-    dirs = [d for d in _DIRS if not (server_only and d == ADDIN_DIR)]
-    try:
-        import fusion_offline
-        dirs.append(os.path.dirname(fusion_offline.__file__))
-    except ImportError:
-        pass
+    dirs = [os.path.dirname(ADDIN_DIR)] if addin_only else [d for d in _DIRS if d != ADDIN_DIR]
+    if not addin_only:
+        try:
+            import fusion_offline
+            dirs.append(os.path.dirname(fusion_offline.__file__))
+        except ImportError:
+            pass
     for d in dict.fromkeys(dirs):
-        for p in glob.glob(os.path.join(d, "*.py")):
+        for p in glob.iglob(os.path.join(d, "**", "*"), recursive=True):
+            if (not p.endswith((".py", ".ulp", ".manifest"))
+                    or (server_only and _is_addin(p))):
+                continue
             try:
                 best = max(best, (os.path.getmtime(p), p))
             except OSError:
@@ -53,24 +58,21 @@ def note(clock=time.monotonic) -> str | None:
     if now - _cache["at"] < CHECK_EVERY_S:
         return _cache["note"]
     _cache["at"] = now
-    t, path = newest()
+    t, path = newest(addin_only=True)
+    ts, ps = newest(server_only=True)
     when = lambda t: time.strftime('%Y-%m-%d %H:%M', time.localtime(t))
     server_msg = ("this fusion-electronics server is running older code than is on disk ({} changed {}): toggle "
                   "fusion-electronics off and on in Connectors (or restart Claude) to load it")
-    if t <= STARTED + 1:
-        _cache["note"] = None
-    elif _is_addin(path):
+    msgs = []
+    if t > STARTED + 1:
         # restarting the connector does not reload the add-in: Fusion runs its own copy
-        msgs = [f"the Fusion add-in changed on disk ({os.path.basename(path)} changed {when(t)}). The built-in "
+        msgs.append(f"the Fusion add-in changed on disk ({os.path.basename(path)} changed {when(t)}). The built-in "
                 "transport picks it up by itself; for the add-in transport reinstall it "
                 "(fusion-electronics-mcp install-addin --force, unless it was installed with --link) and then "
-                "stop and run FusionElectronicsMCP again in Fusion (Utilities > Scripts and Add-Ins > Add-Ins)"]
-        ts, ps = newest(server_only=True)
-        if ts > STARTED + 1:
-            msgs.append(server_msg.format(os.path.basename(ps), when(ts)))
-        _cache["note"] = "; also ".join(msgs)
-    else:
-        _cache["note"] = server_msg.format(os.path.basename(path), when(t))
+                "stop and run FusionElectronicsMCP again in Fusion (Utilities > Scripts and Add-Ins > Add-Ins)")
+    if ts > STARTED + 1:
+        msgs.append(server_msg.format(os.path.basename(ps), when(ts)))
+    _cache["note"] = "; also ".join(msgs) or None
     return _cache["note"]
 
 

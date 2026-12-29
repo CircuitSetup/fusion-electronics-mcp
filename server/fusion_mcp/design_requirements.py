@@ -33,11 +33,10 @@ def bound(session, *, document=None):
     doc = document if document is not None else (context.get('active_document') or {})
     if doc.get('kind') != 'board':
         for candidate in context.get('documents', []):
-            if candidate.get('kind') == 'board' and identity(candidate) and design_store.load(identity(candidate)).get('datasheet_requirements'):
+            if candidate.get('kind') == 'board' and design_store.requirements_binding(candidate):
                 raise ValueError('Activate the exact constrained PCB before planning/writing; no name-based document inference')
         return None
-    key = identity(doc)
-    binding = design_store.load(key).get('datasheet_requirements') if key else None
+    binding = design_store.requirements_binding(doc)
     return _load(binding) if binding else None
 
 
@@ -68,6 +67,8 @@ def report(session, root, loaded=None, phase='all', *, document=None, expected_d
     pin_refs = {r['device'] for r in spec['requirements']} | {ref for ref, device in spec['devices'].items()
                                                              if device.get('pin_evidence_path')}
     profile_refs = {ref for ref, device in spec['devices'].items() if 'land_pattern_profile' in device}
+    schematic_loaded = False
+    schematic = None
     for ref in sorted(pin_refs | profile_refs):
         device = spec['devices'][ref]
         row = {'id': 'pin_evidence:' + ref, 'device': ref, 'status': 'unverified',
@@ -83,10 +84,13 @@ def report(session, root, loaded=None, phase='all', *, document=None, expected_d
             if not project_evidence:
                 part = json.loads((directory / device['part_path']).read_text(encoding='utf-8-sig'))
             checks = PE.validate_pin_evidence(part, ev, actual)
-            guard = {"expected_document_id": expected_document_id} if expected_document_id else {}
-            schematic = schematic_xml if project_evidence else session.snapshot(board=False, **guard).sch_xml
-            if schematic:
-                checks += PE.compare_pin_evidence(D.parse_schematic_design(D.read_xml(schematic)),
+            if not schematic_loaded:
+                guard = {"expected_document_id": expected_document_id} if expected_document_id else {}
+                xml = schematic_xml if project_evidence else session.snapshot(board=False, **guard).sch_xml
+                schematic = D.parse_schematic_design(D.read_xml(xml)) if xml else None
+                schematic_loaded = True
+            if schematic is not None:
+                checks += PE.compare_pin_evidence(schematic,
                     {part['id']: part}, {part['id']: ev}, {part['id']: [ref]})
             else:
                 checks.append(PE.finding('active_pin_mapping', 'unknown', refs=[ref]))

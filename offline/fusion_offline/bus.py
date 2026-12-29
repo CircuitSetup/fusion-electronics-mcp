@@ -13,7 +13,7 @@ import math
 import re
 import xml.etree.ElementTree as ET
 
-from .pairs import edge_conflict, offset_path
+from .pairs import _seg_dist, edge_conflict, offset_path
 from .stitch import board_obstacles, _inside_poly, _mm
 
 
@@ -117,16 +117,7 @@ def plan_bus(root: ET.Element, nets: list[str], path, pitch: float, width: float
         for j in range(i + 1, len(lanes)):
             for a, b in zip(lanes[i]["points"], lanes[i]["points"][1:]):
                 for c, d in zip(lanes[j]["points"], lanes[j]["points"][1:]):
-                    if _seg_seg(a, b, c, d) < width + clr - 0.005:
+                    if _seg_dist(a, b, c, d) < width + clr - 0.005:
                         problems.append(f"{lanes[i]['net']} and {lanes[j]['net']} lanes are too close (pitch)")
                         break
     return {"lanes": lanes, "problems": problems}
-
-
-def _seg_seg(a, b, c, d) -> float:
-    def pd(p, q, r):
-        vx, vy = r[0] - q[0], r[1] - q[1]
-        L2 = vx * vx + vy * vy
-        t = 0.0 if L2 == 0 else max(0.0, min(1.0, ((p[0] - q[0]) * vx + (p[1] - q[1]) * vy) / L2))
-        return math.hypot(q[0] + t * vx - p[0], q[1] + t * vy - p[1])
-    return min(pd(a, c, d), pd(b, c, d), pd(c, a, b), pd(d, a, b))

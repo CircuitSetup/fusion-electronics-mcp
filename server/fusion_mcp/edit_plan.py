@@ -2,8 +2,10 @@
 from pathlib import Path
 import hashlib
 import json
+import uuid
 from fusion_offline import edit_plan as P
 from . import data_dir, commands as C
+from .addin.FusionElectronicsMCP.ulp_support import atomic_json
 
 
 def plan_dir(): return Path(data_dir('edit-plans'))
@@ -90,6 +92,7 @@ def apply(session,plan_path,expected_sha256,directory=None):
         for index,op in enumerate(plan['operations']):
             commands=compile_operation(xml,op)
             expected=P.simulate(xml,[op],snap['sources'])
+            result = after = None
             try:
                 current=snapshot(session,plan['operations'],plan['evidence'])
                 if P.fingerprint(current)!=P.fingerprint(last): raise ValueError('Design or sources changed between operations')
@@ -98,6 +101,8 @@ def apply(session,plan_path,expected_sha256,directory=None):
                          'editor':'schematic','expected_document_id':snap['document_id']},timeout=120)
                     if any(not d.get('expected') for d in (result or {}).get('dialogs',[])): raise ValueError('Unexpected Fusion dialog; inspect the design')
                 after=snapshot(session,plan['operations'],plan['evidence'])
+                if ((result or {}).get('batch') or {}).get('success') is False:
+                    raise ValueError('Fusion reported a failed command batch')
                 if P.identity(after)!=P.identity(snap) or P.electrical(after['sch_xml'])!=P.electrical(expected): raise ValueError('Read-back did not match the reviewed operation')
                 if after['sources']!=snap['sources']: raise ValueError('Source changed during apply')
                 verify_board(last,after,expected)
@@ -119,8 +124,18 @@ def apply(session,plan_path,expected_sha256,directory=None):
                 xml=after['sch_xml']; last=after; completed.append(index)
             except Exception as ex:
                 # No blind undo: multi-sheet commands and timeouts do not have a proven single undo boundary.
-                return {'status':'state_unknown','completed_operations':completed,'uncertain_operation':index,'error':str(ex),
-                        'recovery':'Stop editing. Inspect the target design and re-export before manual recovery; do not retry this plan.'}
+                outcome = {'status':'state_unknown','completed_operations':completed,'uncertain_operation':index,'error':str(ex),
+                           'recovery':'Stop editing. Inspect the target design and re-export before manual recovery; do not retry this plan.'}
+                if ((result or {}).get('batch') or {}).get('success') is False:
+                    outcome.update(batch=result['batch'], messages=result.get('messages', []), raw=result.get('raw', ''))
+                    if after and P.identity(after) == P.identity(snap):
+                        report = directory / f"{expected_sha256}.{uuid.uuid4().hex}.attempt.json"
+                        try:
+                            atomic_json(report, {**outcome, 'after': {k:v for k,v in after.items() if k != 'sources'}})
+                            outcome['report_path'] = str(report)
+                        except OSError as error:
+                            outcome['report_error'] = str(error)
+                return outcome
     return {'status':'applied','completed_operations':completed,'sha256':expected_sha256,'saved':False}
 
 

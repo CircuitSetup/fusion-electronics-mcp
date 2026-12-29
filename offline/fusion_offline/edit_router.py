@@ -136,8 +136,9 @@ def route_edit_connection(root, conn, *, movable_nets, policy, budget=None, join
             if node not in previous:
                 node.attrib.pop("mcp_conn", None)
         anchors = []
+        locate = RT.pad_locator(output)
         for contact in signal.findall("contactref"):
-            x, y, layers, _ = RT.pad_target(output, contact.attrib["element"], contact.attrib["pad"])
+            x, y, layers = locate(contact.attrib["element"], contact.attrib["pad"])
             anchors.extend((x, y, layer) for layer in layers)
         canonicalize_signal(signal, anchors, via_tolerance=0)
         decision = {"strategy": kind, "vias": len(route.vias), "length_mm": round(route.length_mm, 4),

@@ -305,13 +305,17 @@ def courtyard_conflicts(cys: dict[str, Courtyard], refs=None, region=None, near_
     keys = sorted(k for k in cys if cys[k].ref not in skip)
     want = set(refs) if refs else None
 
-    def in_region(cy):
-        if not region:
-            return True
+    if region:
         x0, y0, x1, y1 = region
-        return any(x0 <= x <= x1 and y0 <= y <= y1 for p in cy.polygons for x, y in p) or \
-            any(min(x for x, _ in p) <= x0 <= max(x for x, _ in p) and min(y for _, y in p) <= y0 <= max(y for _, y in p)
-                for p in cy.polygons)
+        bounds = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+
+        def intersects(poly):
+            xs, ys = zip(*poly)
+            if max(xs) < x0 - tol or min(xs) > x1 + tol or max(ys) < y0 - tol or min(ys) > y1 + tol:
+                return False
+            return separation(poly, bounds) <= tol
+
+        in_region = {key for key in keys if any(intersects(poly) for poly in cys[key].polygons)}
     out = []
     for i, ka in enumerate(keys):
         A = cys[ka]
@@ -321,7 +325,7 @@ def courtyard_conflicts(cys: dict[str, Courtyard], refs=None, region=None, near_
                 continue
             if want and A.ref not in want and B.ref not in want:
                 continue
-            if not (in_region(A) or in_region(B)):
+            if region and ka not in in_region and kb not in in_region:
                 continue
             worst, inter = math.inf, []
             for pa in A.polygons:

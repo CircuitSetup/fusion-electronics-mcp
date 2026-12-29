@@ -213,7 +213,7 @@ def select_file(bridge, request_id, kind, expected_session_id, schematic_sha256,
         _active_import(bridge, journal)
         record[kind] = dict(identity=identity, path=path, status='submission_attempted')
         persist()
-        native.post(identity)
+        native.post(identity, path)
         record[kind]['status'] = 'posted'
         persist()
         return dict(status='submitted', request_id=request_id, kind=kind,
@@ -320,6 +320,8 @@ class WindowsPicker:
         if self.text(identity[1]) != path:
             raise ValueError('Picker filename readback differs')
 
-    def post(self, identity):
+    def post(self, identity, expected_path):
+        if self.text(identity[1]) != expected_path:
+            raise ValueError('Picker filename changed before submission')
         if not self.u.PostMessageW(identity[2], 0xF5, 0, 0):
             raise OSError('Picker submission failed; attempt remains consumed')

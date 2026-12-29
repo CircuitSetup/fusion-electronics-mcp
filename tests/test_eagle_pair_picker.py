@@ -23,7 +23,7 @@ class Native:
             raise ValueError('Foreign window')
         return self.identity
     def set_path(self, identity, path): self.path = path
-    def post(self, identity):
+    def post(self, identity, expected_path):
         self.posts.append(identity[:])
         if self.fail_post: raise OSError('uncertain post')
 
@@ -91,6 +91,16 @@ class PickerTest(unittest.TestCase):
         self.native.identity = [20, 21, 22]
         self.assertEqual(self.select('board')['status'], 'submitted')
         self.assertEqual(len(self.native.posts), 2)
+
+    def test_final_native_post_rechecks_filename(self):
+        from unittest.mock import Mock
+        native = picker.WindowsPicker.__new__(picker.WindowsPicker)
+        native.u = Mock()
+        native.text = lambda handle: 'Changed.sch'
+        self.native.post = native.post
+        with self.assertRaisesRegex(ValueError, 'filename'):
+            self.select()
+        native.u.PostMessageW.assert_not_called()
 
     def test_closed_previous_picker_allows_reused_identity(self):
         self.select()

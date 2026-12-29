@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import re
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 
 from . import si, stackup
@@ -113,8 +114,26 @@ def solve(section, target_ohm, pair, *, min_width_mm, min_gap_mm, max_width_mm=3
     for index in (gaps if pair else (None,)):
         gap = round(index * grid_mm, 9) if pair else None
         left, right = lo, hi
+        candidates = set()
         while left <= right:
             mid = (left + right) // 2
+            candidates.add(mid)
+            if section.ohms(round(mid * grid_mm, 9), gap) > target_ohm:
+                left = mid + 1
+            else:
+                right = mid - 1
+        if pair:
+            choices = range(lo, hi + 1)
+
+            def negative_impedance(grid_index):
+                return -section.ohms(round(grid_index * grid_mm, 9), gap)
+
+            first = lo + bisect_left(choices, -target_ohm - band, key=negative_impedance)
+            last = lo + bisect_right(choices, -target_ohm + band, key=negative_impedance) - 1
+            if first <= last:
+                ideal = ((pad_pitch_mm or 0) - gap) / grid_mm
+                candidates.update(min(last, max(first, i)) for i in (math.floor(ideal), math.ceil(ideal)))
+        for mid in candidates:
             width = round(mid * grid_mm, 9)
             z = section.ohms(width, gap)
             if z > 0 and math.isfinite(z):
@@ -123,10 +142,6 @@ def solve(section, target_ohm, pair, *, min_width_mm, min_gap_mm, max_width_mm=3
                 key = (max(0, error-band), round(fanout, 9), error, gap, width, z)
                 if best is None or key < best:
                     best = key
-            if z > target_ohm:
-                left = mid + 1
-            else:
-                right = mid - 1
     result = dict(target_ohm=target_ohm, tolerance_pct=tolerance_pct, differential=pair,
                   method="IPC-2141 estimate", grid_mm=grid_mm, min_width_mm=min_width_mm,
                   min_gap_mm=min_gap_mm, max_width_mm=max_width_mm, max_gap_mm=max_gap_mm)

@@ -268,6 +268,8 @@ def handle(w: Window, answers: list[tuple[str, str]] | None = None,
 
     if kind == "toast" or kind == "unknown":
         return seen
+    if "Routing Variants" in w.title or "Routing Variants" in seen.title:
+        return seen
     if w.title in ("CAM Processor", "CAM Export File List") or seen.title in ("CAM Processor", "CAM Export File List"):
         # A pre-existing window belongs to the user. Never apply generic OK/Cancel to it.
         if FORM_CAM_EXPORT not in (forms or []) or seen.title != "CAM Export File List":

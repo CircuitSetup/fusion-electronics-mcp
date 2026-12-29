@@ -16,8 +16,9 @@ from __future__ import annotations
 import math
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from itertools import combinations
 
-from .eagle import parse_rot
+from .eagle import UnverifiedGeometry, parse_rot
 
 
 def _f(el, k, d=0.0):
@@ -61,6 +62,8 @@ class Model:
     nets: dict            # net -> [(part, pad)]
     outline: tuple        # x0, y0, x1, y1
     keepouts: list = field(default_factory=list)   # (x, y, r): holes and restrict circles
+    contour: tuple | None = ()
+    cutouts: tuple = ()
 
 
 def load(root: ET.Element) -> Model:
@@ -100,7 +103,12 @@ def load(root: ET.Element) -> Model:
     keep = [(_f(h, "x"), _f(h, "y"), _f(h, "drill") / 2) for h in board.iterfind("./plain/hole")]
     keep += [(_f(c, "x"), _f(c, "y"), _f(c, "radius")) for c in board.iterfind("./plain/circle")
              if c.get("layer") in ("39", "40", "41", "42") and _f(c, "width") == 0]
-    return Model(parts, nets, (min(xs), min(ys), max(xs), max(ys)) if xs else (0, 0, 0, 0), keep)
+    from .part_placement import placement_outline
+    try:
+        contour, cutouts = placement_outline(board)
+    except ValueError:
+        contour, cutouts = None, ()
+    return Model(parts, nets, (min(xs), min(ys), max(xs), max(ys)) if xs else (0, 0, 0, 0), keep, contour, cutouts)
 
 
 def _mst(points):
@@ -132,30 +140,29 @@ def _cross(a, b):
     return (o(p1, p2, p3) * o(p1, p2, p4) < 0) and (o(p3, p4, p1) * o(p3, p4, p2) < 0)
 
 
+def _crossings(edges, other_edges):
+    return sum(_cross(a, b) for a in edges for b in other_edges)
+
+
+def _length(edges):
+    return round(sum(math.hypot(a[0] - b[0], a[1] - b[1]) for a, b in edges), 3)
+
+
+def _result(lengths, crossings, crossing_weight):
+    total = round(sum(lengths.values()), 3)
+    return {"ratsnest_mm": total, "crossings": crossings,
+            "score": round(total + crossing_weight * crossings, 3),
+            "worst_nets": sorted(lengths.items(), key=lambda kv: -kv[1])[:8]}
+
+
 def score(m: Model, exclude=("GND",), crossing_weight: float = 2.0, override: dict | None = None) -> dict:
     """override: {part: (x, y)} to evaluate a hypothetical move."""
     override = override or {}
-    edges, per_net = [], {}
-    for net, refs in m.nets.items():
-        if net in exclude:
-            continue
-        pts = []
-        for part, pad in refs:
-            p = m.parts[part]
-            ox, oy = override.get(part, (p.x, p.y))
-            pts.append(p.pad_xy(pad, ox, oy))
-        e = _mst(pts)
-        per_net[net] = round(sum(math.hypot(a[0] - b[0], a[1] - b[1]) for a, b in e), 3)
-        edges += [(net, ed) for ed in e]
-    crossings = 0
-    for i in range(len(edges)):
-        for j in range(i + 1, len(edges)):
-            if edges[i][0] != edges[j][0] and _cross(edges[i][1], edges[j][1]):
-                crossings += 1
-    total = round(sum(per_net.values()), 3)
-    return {"ratsnest_mm": total, "crossings": crossings,
-            "score": round(total + crossing_weight * crossings, 3),
-            "worst_nets": sorted(per_net.items(), key=lambda kv: -kv[1])[:8]}
+    trees = {name: _mst([m.parts[part].pad_xy(pad, *override.get(part, (None, None))) for part, pad in refs])
+             for name, refs in m.nets.items() if name not in exclude}
+    lengths = {name: _length(tree) for name, tree in trees.items()}
+    crossings = sum(_crossings(a, b) for a, b in combinations(trees.values(), 2))
+    return _result(lengths, crossings, crossing_weight)
 
 
 def _overlaps(m: Model, name, x, y, margin=0.2):
@@ -175,17 +182,28 @@ def _overlaps(m: Model, name, x, y, margin=0.2):
 
 def suggest(m: Model, exclude=("GND",), fixed=(), crossing_weight: float = 2.0, top: int = 8,
             step: float = 0.5, radius: float = 6.0) -> dict:
-    base = score(m, exclude, crossing_weight)
+    from .part_placement import _edge_clear
+    if m.contour is None:
+        raise UnverifiedGeometry("Placement suggestions require a supported board outline")
+    points = {net: [m.parts[part].pad_xy(pad) for part, pad in refs]
+              for net, refs in m.nets.items() if net not in exclude}
+    trees = {net: _mst(pads) for net, pads in points.items()}
+    lengths = {net: _length(tree) for net, tree in trees.items()}
+    pair_crossings = {(a, b): count for a, b in combinations(trees, 2) if (count := _crossings(trees[a], trees[b]))}
+    base = _result(lengths, sum(pair_crossings.values()), crossing_weight)
     out = []
     x0, y0, x1, y1 = m.outline
     for name, p in m.parts.items():
         if name in fixed or not p.local_pads:
             continue
-        mine = [(net, refs) for net, refs in m.nets.items() if net not in exclude and any(r[0] == name for r in refs)]
-        others = [m.parts[r[0]].pad_xy(r[1]) for _, refs in mine for r in refs if r[0] != name]
+        mine = {net: [(i, pad) for i, (ref, pad) in enumerate(m.nets[net]) if ref == name] for net in points}
+        mine = {net: pads for net, pads in mine.items() if pads}
+        others = [point for net in mine for (ref, _), point in zip(m.nets[net], points[net]) if ref != name]
         if not others:
             continue
         cx, cy = sum(o[0] for o in others) / len(others), sum(o[1] for o in others) / len(others)
+        stationary_edges = [edge for net, tree in trees.items() if net not in mine for edge in tree]
+        stationary_crossings = sum(count for (a, b), count in pair_crossings.items() if a not in mine and b not in mine)
         best = None
         n = int(radius / step)
         for i in range(-n, n + 1):
@@ -196,12 +214,29 @@ def suggest(m: Model, exclude=("GND",), fixed=(), crossing_weight: float = 2.0, 
                 bx = p.box(x, y)
                 if bx[0] < x0 or bx[1] < y0 or bx[2] > x1 or bx[3] > y1 or _overlaps(m, name, x, y):
                     continue
-                s = score(m, exclude, crossing_weight, {name: (x, y)})
-                if best is None or s["score"] < best[0]["score"]:
-                    best = (s, x, y)
-        if best and best[0]["score"] < base["score"] - 1e-3:
-            out.append({"ref": name, "from": [p.x, p.y], "to": [best[1], best[2]],
-                        "score_gain": round(base["score"] - best[0]["score"], 3),
-                        "ratsnest_after": best[0]["ratsnest_mm"], "crossings_after": best[0]["crossings"]})
+                left, bottom, right, top_edge = bx
+                if not _edge_clear([(left, bottom), (right, bottom), (right, top_edge), (left, top_edge)],
+                                   m.contour, 0, m.cutouts):
+                    continue
+                changed = []
+                candidate_lengths = lengths.copy()
+                for net, pads in mine.items():
+                    moved = points[net].copy()
+                    for index, pad in pads:
+                        moved[index] = p.pad_xy(pad, x, y)
+                    tree = _mst(moved)
+                    changed.append(tree)
+                    candidate_lengths[net] = _length(tree)
+                crossings = stationary_crossings + sum(_crossings(tree, stationary_edges) for tree in changed)
+                crossings += sum(_crossings(a, b) for a, b in combinations(changed, 2))
+                total = round(sum(candidate_lengths.values()), 3)
+                candidate_score = round(total + crossing_weight * crossings, 3)
+                if best is None or candidate_score < best[0]:
+                    best = (candidate_score, x, y, total, crossings)
+        if best and best[0] < base["score"] - 1e-3:
+            candidate_score, x, y, total, crossings = best
+            out.append({"ref": name, "from": [p.x, p.y], "to": [x, y],
+                        "score_gain": round(base["score"] - candidate_score, 3),
+                        "ratsnest_after": total, "crossings_after": crossings})
     out.sort(key=lambda d: -d["score_gain"])
     return {"current": base, "suggestions": out[:top]}

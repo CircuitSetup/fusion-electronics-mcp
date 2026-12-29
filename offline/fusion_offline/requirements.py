@@ -133,8 +133,9 @@ def path_length(root, pads, net):
     layers = tuple(design.copper_layers)
     nodes = {(*p, layer) for layer, a, b in wires for p in (a, b)}
     joins = []
+    locate = RT.pad_locator(root, layers)
     for c in sig.findall('contactref'):
-        x, y, ls, _ = RT.pad_target(root, c.get('element'), c.get('pad'))
+        x, y, ls = locate(c.get('element'), c.get('pad'))
         group = [(round(x, 4), round(y, 4), l) for l in ls]
         nodes.update(group)
         joins.append(group)

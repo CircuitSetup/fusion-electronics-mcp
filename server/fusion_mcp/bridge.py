@@ -151,6 +151,12 @@ class Bridge:
                                 "are cancelled). Install it with `fusion-electronics-mcp install-addin` and run it "
                                 "from Utilities > Add-Ins.")
         info = self._info()
+        needs_binding = (op in {"close_design", "close_library"}
+                         or (op in {"pours", "update_libraries", "elements3d", "create_package3d", "lib_device3d"}
+                             and (args or {}).get("expected_document_id"))
+                         or (op in {"export", "layers", "design_rules"} and (args or {}).get("target_document_id")))
+        if mode == "addin" and needs_binding and info.get("document_binding") != 1:
+            raise BridgeOpError("needs_addin", "Install and reload the add-in with exact document binding")
         guarded = ((op == "context" and (args or {}).get("target_editor"))
                    or (op in {"activate", "export", "errors", "layers", "violation_mode", "design_rules", "save", "run", "run_script"}
                        and (args or {}).get("expected_document_id")))

@@ -38,7 +38,7 @@ import uuid
 import adsk.core  # type: ignore
 import adsk.electron  # type: ignore
 
-ADDIN_VERSION = "0.15.1"
+ADDIN_VERSION = "0.15.2"
 PROTOCOL = 1
 EVENT_ID = "fusion_electronics_mcp_bridge"
 DEFAULT_TIMEOUT = 60.0
@@ -431,6 +431,7 @@ def _check_export_target(active, kind, args):
         target = _editor_document(active, kind)
         if target is None or _document_id(target) != target_id:
             raise BridgeError("wrong_document", f"The linked {kind} document changed")
+        return target
 
 
 def op_activate(args):
@@ -498,18 +499,22 @@ def _linked(kind):
 def op_export(args):
     active = _check_active_document(args)
     kind = args.get("kind")
-    _check_export_target(active, kind, args)
-    if kind == "board":
-        prod, fn, ext = _linked("board"), "createEagleBrdExportOptions", ".brd"
-    elif kind == "schematic":
-        prod, fn, ext = _linked("schematic"), "createEagleSchExportOptions", ".sch"
+    target = _check_export_target(active, kind, args)
+    if kind in ("board", "schematic"):
+        prod = _document_product(target, kind) if target is not None else _linked(kind)
     elif kind == "library":
-        prod, fn, ext = _active_product("library"), "createEagleLbrExportOptions", ".lbr"
+        prod = _active_product("library")
     else:
         raise BridgeError("bad_args", "kind must be board, schematic or library")
     if prod is None:
         raise BridgeError("not_linked", f"no {kind} is linked to the active document")
     return _export_product(prod, kind)
+
+
+def _discard_export(path):
+    if os.path.dirname(path) == WORK_DIR and os.path.basename(path).startswith("export-"):
+        with contextlib.suppress(OSError):
+            os.remove(path)
 
 
 def _export_product(prod, kind):
@@ -520,10 +525,14 @@ def _export_product(prod, kind):
     path = os.path.join(WORK_DIR, f"export-{uuid.uuid4().hex}{ext}")
     t0 = time.perf_counter()
     em = prod.exportManager
-    if not em.execute(getattr(em, fn)(path)) or not os.path.exists(path):
-        raise BridgeError("export_failed", f"Fusion did not write the {kind} export")
-    return {"path": path, "bytes": os.path.getsize(path), "ms": round((time.perf_counter() - t0) * 1000, 1),
-            "name": prod.name}
+    try:
+        if not em.execute(getattr(em, fn)(path)) or not os.path.exists(path):
+            raise BridgeError("export_failed", f"Fusion did not write the {kind} export")
+        return {"path": path, "bytes": os.path.getsize(path), "ms": round((time.perf_counter() - t0) * 1000, 1),
+                "name": prod.name}
+    except Exception:
+        _discard_export(path)
+        raise
 
 
 def op_export_gerbers(args):
@@ -968,8 +977,8 @@ def op_design_rules(args):
     The working copy may lag unsaved in-session edits; stackups rarely change
     mid-session, and the path and timestamp are returned so callers can tell."""
     active = _check_active_document(args)
-    _check_export_target(active, "board", args)
-    board = _linked("board")
+    target = _check_export_target(active, "board", args)
+    board = _document_product(target, "board") if target is not None else _linked("board")
     base = os.path.join(tempfile.gettempdir(), "Neutron", "ElectronFileOutput", str(os.getpid()))
     cands = []
     if os.path.isdir(base):
@@ -997,7 +1006,9 @@ def op_design_rules(args):
 def op_pours(args):
     """Live pour settings from the API (the cloud working copy lags behind
     edits, so it is not used here)."""
-    board = _linked("board")
+    active = _check_active_document(args)
+    target = _check_export_target(active, "board", args)
+    board = _document_product(target, "board") if target is not None else _linked("board")
     out = []
     for i in range(board.signals.count):
         sig = board.signals.item(i)
@@ -1019,8 +1030,8 @@ def op_layers(args):
     """Board layers with visibility, so pick-based edits can show only the
     layer they target and restore the user's exact view afterwards."""
     active = _check_active_document(args)
-    _check_export_target(active, "board", args)
-    board = _linked("board")
+    target = _check_export_target(active, "board", args)
+    board = _document_product(target, "board") if target is not None else _linked("board")
     return {"layers": [{"number": l.number, "name": l.name, "visible": l.visible, "used": l.used}
                        for l in (board.layers.item(i) for i in range(board.layers.count))]}
 
@@ -1103,10 +1114,16 @@ def op_close(args):
     cand = [d for d in _docs() if _kind_of(d) == "library" and d.name == name]
     if not cand:
         raise BridgeError("not_open", f"no open library named {name!r}")
+    if len(cand) != 1:
+        raise BridgeError("ambiguous", f"more than one open library is named {name!r}")
     if cand[0].isModified and not args.get("discard"):
         raise BridgeError("unsaved", f"library {name!r} has unsaved changes; save first")
-    cand[0].close(False)
+    library_id = _document_id(cand[0])
+    if not cand[0].close(False):
+        raise BridgeError("close_failed", f"Fusion could not close library {name!r}")
     _settle(10)
+    if any(_document_id(d) == library_id for d in _docs()):
+        raise BridgeError("close_failed", f"library {name!r} is still open")
     return op_context({})
 
 
@@ -1421,9 +1438,13 @@ def _verify_import_links(doc, sch_doc, brd_doc, created, exports):
     for kind, product in (('schematic',sch),('board',brd),
                           ('board',sch.linkedBoard),('schematic',brd.linkedSchematic)):
         linked = _export_product(product,kind)
-        with open(linked['path'],'rb') as actual, open(exports[kind]['path'],'rb') as expected:
-            if actual.read() != expected.read():
-                raise ValueError('Native document or reciprocal linked export differs from the imported family')
+        try:
+            with open(linked['path'],'rb') as actual, open(exports[kind]['path'],'rb') as expected:
+                if actual.read() != expected.read():
+                    raise ValueError('Native document or reciprocal linked export differs from the imported family')
+        finally:
+            if linked['path'] != exports[kind]['path']:
+                _discard_export(linked['path'])
 
 
 def _pending_import_first_save(record, family):
@@ -1471,6 +1492,15 @@ def op_finish_eagle_pair_import(args):
     if status['status'] in ('saved_linked','not_started','cancelled_native_rejection'): return status
     record = _pair_import_records[rid]
     if status['status'] == 'queued': return status
+    transient = set()
+
+    def export_children(kinds):
+        exports = {}
+        for kind in ('schematic', 'board'):
+            exports[kind] = _export_product(_document_product(kinds[kind][0], kind), kind)
+            transient.add(exports[kind]['path'])
+        return exports
+
     try:
         _import_update(record, status='verifying')
         _import_source(record)
@@ -1495,7 +1525,7 @@ def op_finish_eagle_pair_import(args):
         if not doc.isSaved:
             if record.get('save_requested'):
                 raise ValueError('A save was already requested; reconcile its native/cloud identity before continuing. SaveAs will not be submitted twice.')
-            exports = {kind:_export_product(_document_product(kinds[kind][0],kind),kind) for kind in ('schematic','board')}
+            exports = export_children(kinds)
             if _pair_support().readback(*(exports[k]['path'] for k in ('schematic','board'))) != record['expected']:
                 raise ValueError('Native part/sheet/contact read-back differs from the pinned source pair')
             try: _verify_import_links(doc,sch_doc,brd_doc,created,exports)
@@ -1519,7 +1549,7 @@ def op_finish_eagle_pair_import(args):
             raise ValueError('Saved family project identity differs')
         if doc.dataFile.parentFolder.id != record['folder'].id or doc.dataFile.name != record['args']['name']:
             raise ValueError('Saved Electronics Design destination/name differs')
-        exports = {kind:_export_product(_document_product(kinds[kind][0],kind),kind) for kind in ('schematic','board')}
+        exports = export_children(kinds)
         _verify_import_links(doc,sch_doc,brd_doc,created,exports)
         if _pair_support().readback(*(exports[k]['path'] for k in ('schematic','board'))) != record['expected']:
             raise ValueError('Saved native part/sheet/contact read-back differs from the pinned source pair')
@@ -1528,8 +1558,12 @@ def op_finish_eagle_pair_import(args):
         _import_update(record, status='saved_linked', error=None, link_verification='verified_after_save', documents=[_doc_info(d) for d in family],
                        exports=exports, verification='Reciprocal native family links, part names/counts, sheets and complete physical net/contact mapping. Footprint geometry and manufacturing acceptance require independent review.',
                        next_action='Independently inspect the exports and reopen the exact saved family IDs before product acceptance.')
+        transient.difference_update(item['path'] for item in exports.values())
     except Exception as ex:
         _import_update(record, status='state_unknown', error=str(ex), next_action='Inspect native dialogs and documents; do not start a second import. Retry finish only for this same request after resolving its state.')
+    finally:
+        for path in transient:
+            _discard_export(path)
     return op_eagle_pair_import_status({'request_id':rid})
 
 
@@ -1876,9 +1910,12 @@ def op_close_design(args):
     if any(d.isModified for d in docs) and not args.get("discard_changes"):
         raise BridgeError("unsaved", f"{name!r} has unsaved changes; save first or pass discard_changes")
     order = ("board", "schematic", "design")
-    for doc in sorted(docs, key=lambda d: order.index(_kind_of(d))):
+    targets = [(d, _document_id(d)) for d in sorted(docs, key=lambda d: order.index(_kind_of(d)))]
+    for doc, doc_id in targets:
         current = next((d for d in _docs() if _same_document(d, doc)), None)
         if current is not None:
+            if _document_id(current) != doc_id:
+                raise BridgeError("wrong_document", "The family changed during close")
             if current.isModified and not args.get("discard_changes"):
                 raise BridgeError("unsaved", f"{current.name!r} has unsaved changes. The family close stopped "
                                   "and earlier tabs may already be closed.")
@@ -1914,6 +1951,7 @@ def op_create_package3d(args):
     import adsk.fusion  # type: ignore
     pkg_name = args["package"]
     step = args["step_path"]
+    lib_doc = _check_active_document(args)
     if not os.path.exists(step):
         raise BridgeError("not_found", f"STEP file not found: {step}")
     lib = _active_product("library")
@@ -1927,16 +1965,23 @@ def op_create_package3d(args):
         raise BridgeError("not_found", f"package {pkg_name!r} is not in the open library")
     fx = os.path.join(WORK_DIR, f"fp-{uuid.uuid4().hex}.xml")
     ET.ElementTree(pk).write(fx, encoding="utf-8", xml_declaration=True)
-    lib_doc = _app.activeDocument
+    _check_active_document(args)
+    before_docs = _docs()
     _app.executeTextCommand(f"Electron.Create3DPackage {fx}")
     _settle(30)
-    design = adsk.fusion.Design.cast(_app.activeProduct)
-    if design is None:
-        raise BridgeError("package3d_failed", "Fusion did not open a 3D package document")
     doc3d = _app.activeDocument
+    created = [doc for doc in _docs() if not any(_same_document(doc, existing) for existing in before_docs)]
+    finish = _ui.commandDefinitions.itemById("Package3DStop")
+    design = adsk.fusion.Design.cast(_app.activeProduct)
+    if (design is None or len(created) != 1 or not _same_document(doc3d, created[0])
+            or finish is None or not finish.controlDefinition.isEnabled):
+        raise BridgeError("package3d_failed", "Fusion did not activate the new 3D package document")
+    package_id = _document_id(doc3d)
+    package_args = {"expected_document_id": package_id}
     rc = design.rootComponent
     im = _app.importManager
     n_before = rc.occurrences.count
+    _check_active_document(package_args)
     if not im.importToTarget(im.createSTEPImportOptions(step), rc) or rc.occurrences.count <= n_before:
         raise BridgeError("import_failed", f"STEP import failed: {step}")
     occ = rc.occurrences.item(rc.occurrences.count - 1)
@@ -1975,6 +2020,7 @@ def op_create_package3d(args):
     folder = _data_folder(args.get("folder") or "3D Packages")
     # a new name when replacing a model: a design matches 3D packages by name, so a corrected
     # model saved under the old name never reaches boards that already use that name
+    _check_active_document(package_args)
     doc3d.saveAs(args.get("doc_name") or pkg_name, folder, "3D package created by fusion-electronics-mcp", "")
     for _ in range(120):
         adsk.doEvents()
@@ -1982,11 +2028,17 @@ def op_create_package3d(args):
         with contextlib.suppress(Exception):
             if doc3d.isSaved and not doc3d.isModified:
                 break
-    _ui.commandDefinitions.itemById("Package3DStop").execute()
+    else:
+        raise BridgeError("package3d_failed", "Could not verify the saved 3D package before finishing")
+    _check_active_document(package_args)
+    if not finish.execute():
+        raise BridgeError("package3d_failed", "Fusion did not finish the 3D package")
     _settle(40)
     with contextlib.suppress(Exception):
         lib_doc.activate()
         _settle(10)
+    if _app.activeDocument is None or _document_id(_app.activeDocument) != _document_id(lib_doc):
+        raise BridgeError("wrong_document", "The original library is no longer active")
     lib = _active_product("library")
     linked = []
     for i in range(lib.deviceSets.count):
@@ -2007,7 +2059,9 @@ def op_create_package3d(args):
 def op_elements3d(args):
     """Read-only: the 3D package each board element uses (None = no 3D model), optionally
     only `names`. locally_modified 3D packages are skipped by Fusion's library update."""
-    board = _linked("board")
+    active = _check_active_document(args)
+    target = _check_export_target(active, "board", args)
+    board = _document_product(target, "board") if target is not None else _linked("board")
     names = set(args.get("names") or [])
     out = []
     els = board.elements
@@ -2027,6 +2081,7 @@ def op_elements3d(args):
 def op_lib_device3d(args):
     """Read-only: in the open library, the 3D packages each device links (devices whose package
     name contains `match`, or all)."""
+    _check_active_document(args)
     lib = _active_product("library")
     match = (args.get("match") or "").upper()
     out = []
@@ -2034,10 +2089,9 @@ def op_lib_device3d(args):
         ds = lib.deviceSets.item(i)
         for j in range(ds.devices.count):
             d = ds.devices.item(j)
-            with contextlib.suppress(Exception):
-                if d.package and (not match or match in d.package.name.upper()):
-                    out.append({"device": ds.name + d.name, "package": d.package.name,
-                                "packages3d": [d.packages3d.item(k).name for k in range(d.packages3d.count)]})
+            if d.package and (not match or match in d.package.name.upper()):
+                out.append({"device": ds.name + d.name, "package": d.package.name,
+                            "packages3d": [d.packages3d.item(k).name for k in range(d.packages3d.count)]})
     return {"devices": out}
 
 
@@ -2175,6 +2229,7 @@ def op_update_libraries(args):
     """Update the active design from all its libraries (Fusion's 'Update all',
     command Electron::UpdateDesignFromAllLibraries; no dialogs seen on
     2705.1.15). Brings library changes such as attributes and 3D packages in."""
+    _check_active_document(args)
     if _product_kind() not in ("board", "schematic", "design"):
         raise BridgeError("wrong_editor", f"the active editor is {_product_kind()}; activate the board or schematic")
     cd = _app.userInterface.commandDefinitions.itemById("Electron::UpdateDesignFromAllLibraries")
@@ -2182,6 +2237,7 @@ def op_update_libraries(args):
         raise BridgeError("unsupported", "this Fusion build has no Electron::UpdateDesignFromAllLibraries command")
     cd.execute()
     _settle(int(args.get("settle", 60)))
+    _check_active_document(args)
     return op_context({})
 
 
@@ -2395,6 +2451,7 @@ def run(context):
         os.makedirs(INFO_DIR, exist_ok=True)
         info = {"port": _server.getsockname()[1], "token": _token, "pid": os.getpid(),
                        "protocol": PROTOCOL, "addin_version": ADDIN_VERSION,
+                        "document_binding": 1,
                        "event_session_id": _events.session_id,
                        "reload_request_id": reload_ticket['request_id'] if reload_ticket else None,
                        "started": time.strftime("%Y-%m-%dT%H:%M:%S")}
