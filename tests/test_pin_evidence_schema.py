@@ -27,6 +27,8 @@ class PinEvidenceSchemaTest(unittest.TestCase):
             },
         }
         validator = Draft202012Validator(json.loads(schema.read_bytes()))
+        bundled = schema.parents[1] / 'server/fusion_mcp/data/pin-evidence.schema.json'
+        self.assertEqual(json.loads(bundled.read_bytes()), validator.schema)
         self.assertEqual(list(validator.iter_errors(record)), [])
         record["land_pattern"]["pads"]["1"]["width_mm"] = [0.55]
         self.assertFalse(validator.is_valid(record))

@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fusion-electronics-mcp"
-version = "0.7.1"
+version = "0.8.0"
 description = "MCP server that lets AI agents read and edit Autodesk Fusion Electronics designs"
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Ground Plane Studio, LLC" }]
 requires-python = ">=3.12"
-dependencies = ["mcp==2.2.0", "numpy>=1.26"]
+dependencies = ["mcp==2.2.0", "numpy>=1.26", "jsonschema>=4.20"]
 
 [project.optional-dependencies]
 render = ["matplotlib>=3.8"]

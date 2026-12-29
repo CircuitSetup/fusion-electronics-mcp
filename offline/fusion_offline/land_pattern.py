@@ -67,7 +67,7 @@ def _turn(pattern, pads, anchor):
     return round(math.atan2(y, x) / (math.pi / 2)) % 4 if x is not None and y is not None else None
 
 
-def _pad_dimensions(pad, anchor, turn):
+def _pad_dimensions(pad, anchor, turn, *, explicit_rotation=False):
     x, y = (_offset(pad, anchor, axis) for axis in ('x', 'y'))
     if turn is None:
         x = y = None
@@ -87,7 +87,8 @@ def _pad_dimensions(pad, anchor, turn):
         width, height = None, None
         if rotation is not None and math.isclose(rotation, 90, rel_tol=0, abs_tol=EXPORT_EPSILON):
             width, height = dy, dx
-        elif rotation is not None and min(rotation, 180 - rotation) <= EXPORT_EPSILON:
+        elif rotation is not None and (explicit_rotation or min(rotation, 180 - rotation) <= EXPORT_EPSILON):
+            # Oblique pads use local dimensions only when the drawing also checks their angle.
             width, height = dx, dy
         roundness = _xml_number(pad, 'roundness', 0)
         radius = round(min(dx, dy) * roundness / 200, 9) if dx and dy and roundness is not None and 0 <= roundness <= 100 else None
@@ -97,12 +98,13 @@ def _pad_dimensions(pad, anchor, turn):
         shape = pad.get('shape', 'round').lower()
         slot = shape == 'slot' or any(key.lower() == 'slotlength' for key in pad.attrib)
         dimensions.update(drill_mm=None if slot else _xml_number(pad, 'drill', positive=True),
-                          diameter_mm=_xml_number(pad, 'diameter', positive=True) if shape == 'round' and not slot else None,
+                          diameter_mm=_xml_number(pad, 'diameter', positive=True)
+                          if shape in ('round', 'square', 'octagon') and not slot else None,
                           shape=shape)
     return dimensions
 
 
-def compare(root, ref, evidence, actual_sha256, *, identity=None):
+def compare(root, ref, evidence, actual_sha256, *, identity=None, measure_draft=False):
     """Return individually sourced findings for a placed reference and its drawing."""
     identity = evidence if identity is None else identity
     binding = identity.get('land_pattern_profile') if 'land_pattern' not in evidence else None
@@ -136,7 +138,8 @@ def compare(root, ref, evidence, actual_sha256, *, identity=None):
         approval = review_status(evidence)
         if approval != 'approved':
             add('review', 'fail' if approval == 'rejected' else 'unknown', approval, 'approved')
-            return out
+            if not measure_draft or approval == 'rejected':
+                return out
         if (not source.get('source') or not source.get('revision') or not isinstance(pages, list)
                 or not pages or any(type(page) is not int or page < 1 for page in pages) or not actual_sha256):
             add('source', 'unknown', 'Drawing, revision, pages or local source bytes unavailable')
@@ -191,7 +194,7 @@ def compare(root, ref, evidence, actual_sha256, *, identity=None):
             limits = {'layer': 1, **limits}
         add('kind', 'unknown' if kind not in ('pad', 'smd') else 'pass' if kind == pad.tag else 'fail',
             pad.tag, kind, pad_name)
-        dimensions = measured[name] = _pad_dimensions(pad, anchor, turn)
+        dimensions = measured[name] = _pad_dimensions(pad, anchor, turn, explicit_rotation='rotation_deg' in limits)
         fields = dimensions.keys() | limits.keys()
         for field in sorted(fields - {'kind'}):
             if field in ('roundness_pct', 'rotation_deg', 'corner_radius_mm', 'layer') and field not in limits:
@@ -210,10 +213,19 @@ def compare(root, ref, evidence, actual_sha256, *, identity=None):
                 status, expected = _measurement(observed, expected, minimum=minimum, resolution=resolution)
             add(field, status, observed, expected, pad_name)
 
-    if standard is not None and 'gap_mm' in pattern:
-        first, second = measured.get('1', {}), measured.get('2', {})
-        pitch, first_width, second_width = second.get('x_mm'), first.get('width_mm'), second.get('width_mm')
-        gap = round(pitch - (first_width + second_width) / 2, 9) if None not in (pitch, first_width, second_width) else None
+    if 'gap_mm' in pattern:
+        gap = None
+        if len(measured) == len(pads) == 2 and all(
+                p.get('rotation_deg') in (0, 90) and None not in (p['x_mm'], p['y_mm'], p['width_mm'], p['height_mm'])
+                for p in measured.values()):
+            a, b = measured.values()
+            if a['layer'] == b['layer']:
+                if a['y_mm'] == b['y_mm']:
+                    gap = abs(a['x_mm'] - b['x_mm']) - (a['width_mm'] + b['width_mm']) / 2
+                elif a['x_mm'] == b['x_mm']:
+                    gap = abs(a['y_mm'] - b['y_mm']) - (a['height_mm'] + b['height_mm']) / 2
+        if gap is not None:
+            gap = round(gap, 9)
         status, expected = _measurement(gap, pattern['gap_mm'], minimum=0)
         add('gap_mm', status, gap, expected)
     if any(pad.tag == 'smd' for pad in pads):

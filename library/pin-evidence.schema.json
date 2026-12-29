@@ -126,11 +126,20 @@
       },
       "minItems": 1
     },
+    "land_pattern_profile": {
+      "type": "object",
+      "required": ["id", "package_source"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "package_source": {"type": "string", "minLength": 1}
+      },
+      "additionalProperties": false
+    },
     "land_pattern": {
       "type": "object",
       "description": "Part-specific manufacturer drawing geometry. Uses the pinout source unless a separate drawing is specified.",
       "required": ["pages", "anchor_pad", "pads"],
-      "dependentRequired": {"source": ["revision", "sha256"]},
+      "dependentRequired": {"source": ["revision", "sha256"], "revision": ["source"], "sha256": ["source"]},
       "properties": {
         "source": {"type": "string", "minLength": 1},
         "revision": {"type": "string", "minLength": 1},
@@ -138,6 +147,7 @@
         "pages": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1},
         "anchor_pad": {"type": "string", "minLength": 1},
         "axis_pad": {"type": "string", "minLength": 1},
+        "gap_mm": {"$ref": "#/$defs/measurement"},
         "pads": {
           "type": "object",
           "minProperties": 1,

@@ -6,7 +6,7 @@ silkscreen on pads, series parts lined up with their pads, and tidiness.
   derived one (pads, silkscreen and body outline plus a margin) on request.
 - pad gaps: copper of pads on DIFFERENT parts and different nets against the
   design rules (mdSmdSmd, mdSmdPad, mdPadPad), with true pad shapes
-  (SMD rectangles and stadiums, through-hole pads sized by the restring rule).
+  (including rounded SMDs, through-hole pads sized by the restring rule).
 - silkscreen on pads: package and board silkscreen (21/22: lines, arcs,
   circles, rects, polygons, part names) over pad copper on the same side.
   Text extents use an estimated character width, so text hits are approximate.
@@ -96,13 +96,11 @@ def pads(root: ET.Element) -> list[Pad]:
         for s in pk.iterfind("smd"):
             lx, ly, dx, dy = _f(s, "x"), _f(s, "y"), _f(s, "dx"), _f(s, "dy")
             prot = FP.parse_rot(s.get("rot"))[0]
-            if _f(s, "roundness") >= 100 and abs(dx - dy) > 1e-6:
-                a = math.radians(prot + (0 if dx >= dy else 90))
-                h = (max(dx, dy) - min(dx, dy)) / 2
-                local = _stadium(lx - h * math.cos(a), ly - h * math.sin(a), lx + h * math.cos(a),
-                                 ly + h * math.sin(a), min(dx, dy) / 2)
-            elif _f(s, "roundness") >= 100:
-                local = _circle(lx, ly, dx / 2)
+            radius = min(dx, dy) * min(_f(s, "roundness"), 100) / 200
+            if radius > 0:
+                # The rounded rectangle is the hull of the four corner discs.
+                corners = _box(lx, ly, dx / 2 - radius, dy / 2 - radius, prot)
+                local = [pt for x, y in set(corners) for pt in _circle(x, y, radius)]
             else:
                 local = _box(lx, ly, dx / 2, dy / 2, prot)
             poly = FP.convex_hull([xf(x, y) for x, y in local])
