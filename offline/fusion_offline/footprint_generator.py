@@ -16,7 +16,7 @@ _LAYERS = {1: 'Top', 16: 'Bottom', 17: 'Pads', 21: 'tPlace', 22: 'bPlace', 25: '
 
 def _positive(values, *fields):
     for field in fields:
-        value = values[field]
+        value = values.get(field)
         count = field in ('pins', 'pins_x', 'pins_y', 'columns', 'rows')
         _number(value, field, integer=count)
         if not 0 < value <= (512 if count else 10000):
@@ -172,7 +172,8 @@ def create(family, dimensions, evidence, deviceset, prefix, changes):
         if 'paste' in ep:
             fixed = [i for i, node in enumerate(package) if node.get('name') == ep['name'] or node.get('layer') == '31']
             for change in changes:
-                if isinstance(change, dict) and (change.get('index') in fixed or change.get('pad') == ep['name']):
+                if isinstance(change, dict) and (change.get('index') in fixed or change.get('pad') == ep['name']
+                                                 or change.get('layer') == 31):
                     raise ValueError('Adjust the exposed pad and its paste windows through dimensions')
     apply_changes(package, changes)
     add_device(lib, evidence, deviceset, prefix)

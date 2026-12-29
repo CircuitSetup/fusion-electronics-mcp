@@ -58,14 +58,14 @@ def _evidence(path):
     return data, source_hash, digest(drawing) if 'source' in drawing else source_hash
 
 
-def _build(plan):
+def _build(plan, *, initial=False):
     generating = isinstance(plan, dict) and 'family' in plan
     fields = 'family dimensions deviceset prefix' if generating else 'source_lbr_path source_sha256 package variant new_part'
     _object(plan, 'footprint plan', fields + ' changes evidence_path', 'evidence_sha256')
     evidence, source_hash, drawing_hash = _evidence(plan['evidence_path'])
     if evidence:
         pin = content_hash(evidence)
-        if 'evidence_sha256' in plan and plan['evidence_sha256'] != pin:
+        if not initial and plan.get('evidence_sha256') != pin:
             raise ValueError('Pin or drawing evidence changed. Prepare a new proposal.')
         plan = dict(plan, evidence_sha256=pin)
     if generating:
@@ -108,7 +108,7 @@ def edit_footprint(source_lbr_path: str, source_sha256: str, package: str, chang
     for validation. All terminals including unused/NC/DNC/exposed pads require distinct pins.
     Pass the returned plan to preview_footprint, validate_footprint and export_footprint."""
     return _build(dict(source_lbr_path=source_lbr_path, source_sha256=source_sha256, package=package,
-                       changes=changes, variant=variant, new_part=new_part, evidence_path=evidence_path))[0]
+                       changes=changes, variant=variant, new_part=new_part, evidence_path=evidence_path), initial=True)[0]
 
 
 @_input_errors
@@ -125,7 +125,7 @@ def create_footprint(family: str, dimensions: dict, evidence_path: str, devicese
     {name,dx,dy,paste:{columns,rows,dx,dy,gap}}. Extra geometry uses edit_footprint changes.
     Preview the returned plan before export_footprint."""
     return _build(dict(family=family, dimensions=dimensions, evidence_path=evidence_path, deviceset=deviceset,
-                       prefix=prefix, changes=[] if changes is None else changes))[0]
+                       prefix=prefix, changes=[] if changes is None else changes), initial=True)[0]
 
 
 @_input_errors

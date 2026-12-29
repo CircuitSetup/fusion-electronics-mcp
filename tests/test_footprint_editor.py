@@ -113,6 +113,50 @@ class FootprintTest(unittest.TestCase):
             self.export(result)
         self.assertFalse(self.workspace.exists())
 
+    def test_repaired_geometry_can_be_previewed_and_exported(self):
+        raw = self.raw.replace(b'dx="0.9"', b'dx="0"', 1)
+        self.source.write_bytes(raw)
+        self.pin = sha256(raw).hexdigest()
+        with self.assertRaises(ToolError):
+            self.edit([])
+        result = self.edit()
+        self.assertTrue(result['exportable'])
+        view = server.preview_footprint(result['plan'])
+        self.assertIn('Original pads unavailable', view['svg'])
+        self.assertIn('Original pads unavailable', Path(self.export(result)['preview_path']).read_text(encoding='utf-8'))
+
+    def test_zero_width_milling_lines_are_visible(self):
+        change = dict(add='wire', layer=46, width=0, x1=-1, y1=2, x2=1, y2=2)
+        view = server.preview_footprint(self.edit([*RESIZE, change])['plan'])
+        wire = ET.fromstring(view['svg']).find('.//*[@data-layer="46"]')
+        self.assertGreater(float(wire.get('stroke-width')), 0)
+        self.assertIn('land_pattern.mounting_holes', view['manual_checks'])
+
+    def test_explicit_rotation_checks_local_oblique_sizes_and_preserves_orthogonal_axes(self):
+        pad = self.evidence['land_pattern']['pads']['1']
+        changes = [dict(RESIZE[0], rot=45), RESIZE[1]]
+        self.assertFalse(self.edit(changes)['exportable'])
+        pad['rotation_deg'] = 45
+        self.save()
+        self.assertTrue(self.edit(changes)['exportable'])
+        changes[0]['rot'] = 90
+        self.assertFalse(self.edit(changes)['exportable'])
+        pad.update(rotation_deg=90, width_mm=.55, height_mm=.45)
+        self.save()
+        self.assertTrue(self.edit(changes)['exportable'])
+
+    def test_rounded_corners_distinguish_a_diagonal_gap_from_overlap(self):
+        changes = [dict(pad='1', x=0, y=0, dx=1, dy=1, roundness=80),
+                   dict(pad='2', x=.9, y=.9, dx=1, dy=1, roundness=80)]
+        self.evidence['land_pattern']['pads'] = {
+            '1': self.smd(0, 0, 1, 1), '2': self.smd(.9, .9, 1, 1)}
+        self.save()
+        result = self.edit(changes)
+        self.assertTrue(result['exportable'])
+        self.assertAlmostEqual(result['dimensions']['gap_mm'], .189949, places=5)
+        changes[1].update(x=.75, y=.75)
+        self.assertIn('pad_overlap', {f['rule_id'] for f in self.edit(changes)['findings']})
+
     def test_variant_keeps_source_identity_and_never_clones_managed_links(self):
         self.evidence['package'] = 'R_SMALL'
         self.save()
@@ -174,6 +218,7 @@ class FootprintTest(unittest.TestCase):
         result = self.edit([{'pad': '1', 'x': .95}])
         self.assertIn('pad_overlap', {f['rule_id'] for f in result['findings'] if f['status'] == 'fail'})
         for change in ({'pad': '1', 'dx': 0}, {'pad': '2', 'dy': float('nan')},
+                       {'pad': '1', 'roundness': 12.5}, {'add': 'hole', 'x': 1, 'y': 2},
                        {'pad': '1', 'name': '2'}, {'pad': '9', 'x': 1},
                        {'pad': '1', 'remove': True}, {'pad': '2', 'x': True},
                        {'pad': '1', 'foo': 1}, {'index': -1, 'x': 0}):
@@ -282,6 +327,13 @@ class FootprintTest(unittest.TestCase):
         self.save()
         self.assertTrue(self.generate('qfp', dims)['exportable'])
 
+    def test_incomplete_connector_dimensions_and_missing_packages_report_input_errors(self):
+        for values in [dict(drill=1), dict(rows=2, dx=1, dy=1), dict(dx=1)]:
+            with self.subTest(values=values), self.assertRaisesRegex(ToolError, 'finite'):
+                self.generate('connector', dict({'rows': 1, 'columns': 2, 'pitch': 2}, **values))
+        with self.assertRaisesRegex(ToolError, 'package'):
+            server.inspect_footprint(str(self.source), 'UNKNOWN')
+
     def test_connector_numbering_drills_and_non_electrical_hole(self):
         self.evidence.update(package='HEADER', pins=[self.pin_row(n, 'P' + n) for n in '1234'])
         self.evidence['land_pattern']['pads'] = {
@@ -379,6 +431,19 @@ class FootprintTest(unittest.TestCase):
         dims = self.qfn()
         with self.assertRaises(ToolError):
             self.export(self.generate('qfn', dims, changes=[{'pad': 'EP', 'cream': 'yes'}]))
+        with self.assertRaises(ToolError):
+            self.generate('qfn', dims, changes=[dict(add='rectangle', layer=31, x1=-1, y1=-1, x2=1, y2=1)])
+
+    def test_out_of_bounds_arcs_and_malformed_original_polygons_are_rejected(self):
+        with self.assertRaises(ToolError):
+            self.edit([dict(add='wire', layer=51, x1=0, y1=0, x2=2, y2=0, width=0, curve=359.999999)])
+        for vertex in (b'x="0" y="0" curve="nan"', b'x="0"', b'x="0" y="0" curve="360"'):
+            raw = self.raw.replace(b'<!-- preserve -->', b'<polygon layer="51" width="0"><vertex ' + vertex +
+                                  b'/><vertex x="2" y="0"/><vertex x="0" y="2"/></polygon>')
+            self.source.write_bytes(raw)
+            self.pin = sha256(raw).hexdigest()
+            with self.subTest(vertex=vertex), self.assertRaises(ToolError):
+                self.edit()
 
     def test_unreviewed_drawing_can_be_measured_but_never_approved_by_a_preview(self):
         self.save(reviewed=False)
@@ -437,7 +502,29 @@ class FootprintTest(unittest.TestCase):
         self.save()
         with self.assertRaises(ToolError):
             self.export(proposal)
+        del proposal['plan']['evidence_sha256']
+        with self.assertRaises(ToolError):
+            self.export(proposal)
         self.assertFalse(self.workspace.exists())
+
+    def test_explicit_gap_and_separate_drawing_digest_cannot_be_ignored(self):
+        self.evidence['land_pattern']['gap_mm'] = [.45, .50]
+        self.save()
+        self.assertFalse(self.edit()['exportable'])
+        self.evidence['land_pattern']['gap_mm'] = .4
+        self.save()
+        self.assertTrue(self.edit()['exportable'])
+        self.evidence['land_pattern']['sha256'] = '0' * 64
+        self.save()
+        with self.assertRaises(ToolError):
+            self.edit()
+
+    def test_overlapping_locating_holes_and_open_courtyards_block_export(self):
+        hole = dict(add='hole', x=2, y=2, drill=1)
+        self.assertTrue(self.edit([*RESIZE, hole, dict(hole, x=3.1)])['exportable'])
+        self.assertFalse(self.edit([*RESIZE, hole, dict(hole, x=2.9)])['exportable'])
+        wire = dict(add='wire', x1=-1, y1=1, x2=1, y2=1, width=.05, layer=39)
+        self.assertFalse(self.edit([*RESIZE, wire])['exportable'])
 
     def test_drill_or_silk_over_copper_and_undersized_courtyard_block_export(self):
         for change in [dict(add='hole', x=-.425, y=0, drill=.1),

@@ -5,7 +5,7 @@ import math
 import xml.etree.ElementTree as ET
 
 from . import footprints, land_pattern, pin_evidence as pins, placement_check
-from .compiler.libraries import _named, _resolve_device
+from .compiler.libraries import _exact, _named, _resolve_device
 from .compiler.model import _identifier, _list, _number, _object, _validate_source_xml
 from .eagle import parse_rot
 
@@ -55,7 +55,7 @@ def inspect(root, package):
     available = packages(root)
     if not package:
         return {'packages': sorted(available)}
-    target = available[package]
+    target = _exact(available, package, 'package', 'library')
     objects, pads = [], []
     for node in target:
         if not isinstance(node.tag, str):
@@ -181,7 +181,7 @@ def apply_changes(package, changes):
 
 
 def edit(root, package, changes, variant, new_part, evidence):
-    target = packages(root)[package]
+    target = _exact(packages(root), package, 'package', 'library')
     old = deepcopy(target)
     if new_part is not None:
         from .footprint_generator import add_device
@@ -196,6 +196,14 @@ def edit(root, package, changes, variant, new_part, evidence):
     return target, old
 
 
+def _check_segment(a, b, curve):
+    if a == b or not abs(curve) < 360:
+        raise ValueError('Require distinct endpoints and a curve below 360 degrees')
+    # Bound the arc bulge before flattening a near-complete turn into line segments.
+    if math.dist(a, b) * math.tan(math.radians(abs(curve)) / 4) / 2 > 10000:
+        raise ValueError('Arc outside supported footprint range')
+
+
 def _check_object(node):
     tag = node.tag
     if tag not in _FIELDS:
@@ -204,6 +212,8 @@ def _check_object(node):
                 'wire': 'x1 y1 x2 y2 width layer', 'rectangle': 'x1 y1 x2 y2 layer',
                 'circle': 'x y radius width layer', 'polygon': 'width layer'}
     for key in required[tag].split():
+        if key not in node.attrib:
+            raise ValueError(f'Missing {tag} {key}')
         value = float(node.attrib[key])
         if not math.isfinite(value) or abs(value) > 10000 or (
                 key in ('drill', 'diameter', 'dx', 'dy', 'radius', 'layer') and value <= 0
@@ -212,20 +222,23 @@ def _check_object(node):
     angle, mirror = parse_rot(node.get('rot'))
     if not math.isfinite(angle) or mirror:
         raise ValueError(f'Unsupported {tag} rotation')
-    if tag == 'smd' and (node.get('layer') not in ('1', '16') or not 0 <= float(node.get('roundness', 0)) <= 100):
+    if tag == 'smd' and (node.get('layer') not in ('1', '16') or float(node.get('roundness', 0)) not in range(101)):
         raise ValueError('Invalid SMD layer or roundness')
     if tag == 'pad' and (float(node.get('drill')) >= float(node.get('diameter'))
                          or node.get('shape', 'round') not in ('round', 'square', 'octagon')):
         raise ValueError('Require explicit positive annular ring and supported pad shape')
     if tag == 'rectangle' and any(float(node.get(k + '1')) == float(node.get(k + '2')) for k in 'xy'):
         raise ValueError('Empty rectangle')
-    if tag == 'wire' and (not abs(float(node.get('curve', 0))) < 360 or
-                          all(float(node.get(k + '1')) == float(node.get(k + '2')) for k in 'xy')):
-        raise ValueError('Wire needs distinct endpoints and a curve below 360 degrees')
+    if tag == 'wire':
+        _check_segment((float(node.get('x1')), float(node.get('y1'))),
+                       (float(node.get('x2')), float(node.get('y2'))), float(node.get('curve', 0)))
     if tag == 'polygon':
-        pts = [(float(v.attrib['x']), float(v.attrib['y'])) for v in node.findall('vertex')]
-        if len(pts) < 3 or not all(math.isfinite(n) for p in pts for n in p) or not footprints.area(pts):
+        vertices = node.findall('vertex')
+        pts = [(float(v.attrib['x']), float(v.attrib['y'])) for v in vertices]
+        if len(pts) < 3 or not all(abs(n) <= 10000 for p in pts for n in p) or not footprints.area(pts):
             raise ValueError('Invalid polygon')
+        for vertex, a, b in zip(vertices, pts, pts[1:] + pts[:1]):
+            _check_segment(a, b, float(vertex.get('curve', 0)))
 
 
 def _fixture(package, mpn):
@@ -287,15 +300,23 @@ def validate(root, target, evidence, source_hash, drawing_hash):
                 and a.bbox[1] <= b.bbox[3] and b.bbox[1] <= a.bbox[3]
                 and footprints.separation(a.poly, b.poly) <= 1e-8):
             findings.append(pins.finding('pad_overlap', 'fail', [a.name, b.name]))
-    for hole in target.findall('hole'):
-        circle = placement_check._circle(float(hole.get('x')), float(hole.get('y')), float(hole.get('drill')) / 2)
+    holes = [(float(h.get('x')), float(h.get('y')), float(h.get('drill')) / 2) for h in target.findall('hole')]
+    for (x, y, r), (u, v, s) in combinations(holes, 2):
+        if math.hypot(x - u, y - v) <= r + s + 1e-8:
+            findings.append(pins.finding('hole_overlap', 'fail', [[x, y], [u, v]]))
+    for x, y, radius in holes:
+        circle = placement_check._circle(x, y, radius)
         for pad in shapes:
             if footprints.separation(circle, pad.poly) <= 1e-8:
                 findings.append(pins.finding('hole_overlap', 'fail', pad.name))
     fixture = _fixture(target, evidence.get('mpn', ''))
     for hit in placement_check.silk_on_pads(placement_check.silk_shapes(fixture), shapes):
         findings.append(pins.finding('silk_overlap', 'fail', hit))
-    for courtyard in footprints.courtyards(fixture).values():
+    courtyards = footprints.courtyards(fixture).values()
+    drawn = {footprints.COURTYARD[n.get('layer')] for n in target if n.get('layer') in footprints.COURTYARD}
+    for side in sorted(drawn - {c.side for c in courtyards}):
+        findings.append(pins.finding('courtyard_shape', 'unknown', side))
+    for courtyard in courtyards:
         if not courtyard.exact:
             findings.append(pins.finding('courtyard_shape', 'unknown', courtyard.side))
         for pad in shapes:

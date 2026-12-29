@@ -34,6 +34,8 @@ def _artwork(drawing, group, package, *, outlines):
         attrs = {'stroke': color, 'stroke-width': w, 'data-layer': layer,
                  'fill': 'none', 'stroke-linecap': 'round'}
         if node.tag == 'wire':
+            if not w:
+                attrs.update({'stroke-width': 1, 'vector-effect': 'non-scaling-stroke'})
             drawing.wire(group, node, **attrs)
         elif node.tag == 'circle':
             if not w:
@@ -88,7 +90,12 @@ def render(package, old, exportable):
     copper = _node(group, 'g', stroke='#824d14')
     _pads(copper, package, pads)
     _artwork(art, _node(group, 'g', id='artwork'), package, outlines=False)
-    before = geometry(old) if old is not None else []
+    try:
+        before = geometry(old) if old is not None else []
+    except (ValueError, KeyError):
+        # An edit can repair an invalid or incomplete original package.
+        before = []
+        label(760, 710, 'Original pads unavailable', 15)
     l, b, r, t = _bounds(pads + before)
     xs, ys = zip(*art.bounds, (l, -t), (r, -b), (0, 0))
     scale = min(740 / (max(xs)-min(xs)), 430 / (max(ys)-min(ys)))
@@ -117,7 +124,7 @@ def render(package, old, exportable):
     if len(pads) == 2 and pads[0].y == pads[1].y and dim['gap_mm'] is not None:
         left, right = sorted(pads, key=lambda pad: pad.x)
         a, b = cx + scale*left.bbox[2], cx + scale*right.bbox[0]
-        if b - a >= 72:
+        if b - a >= 72 and math.isclose((b - a) / scale, dim['gap_mm'], abs_tol=1e-6):
             _node(svg, 'path', d=f'M{a} {y1-5}V103 M{b} {y1-5}V103 M{a} 108H{b} '
                   f'M{a-5} 113l10 -10 M{b-5} 113l10 -10', stroke='#223e55', fill='none')
             label((a+b)/2, 96, _number(dim['gap_mm']) + ' gap', **{'text-anchor': 'middle'})

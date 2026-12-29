@@ -6,7 +6,7 @@ Use the six local MCP tools with UTF-8 EAGLE XML `.lbr` files. No running Fusion
 
 1. Call `inspect_footprint(source_lbr_path)` with an absolute local file path. Call it again with an exact `package` name to see the pads, object indices, devices and connections. Retain `source_sha256`.
 2. Call `edit_footprint(source_lbr_path, source_sha256, package, changes, evidence_path)`. Omit `evidence_path` for an early geometry preview. An empty change list lets you check the existing footprint.
-3. Pass the returned `plan` to `preview_footprint`. It returns inline SVG or writes `preview.svg` and `validation.json` if given a fresh `output_directory`. Compare the original pad outlines with the proposed copper. Check the top view, pin numbering, origin, pad sizes and the first pair's pitch and edge gap.
+3. Pass the returned `plan` to `preview_footprint`. It returns inline SVG or writes `preview.svg` and `validation.json` if given a fresh `output_directory`. Compare the original pad outlines with the proposed copper. If the edit repairs invalid geometry, the preview may flag the original overlay as unavailable. Check the top view, pin numbering, origin, pad sizes and the first pair's pitch and edge gap.
 4. Run `validate_footprint(plan)`. Review the findings and `manual_checks`. Rebuild the proposal if the library or evidence content changes. An explicit review of the same evidence can be added without changing the plan.
 5. Call `export_footprint(plan, expected_candidate_sha256, output_directory)` with the reviewed `candidate_sha256`. The tool rechecks the inputs and publishes `footprint.lbr`, `preview.svg` and `validation.json` together under the [compiler workspace](offline-compiler.md). Use a new directory for each export. The library SHA-256 is the candidate hash for the offline compiler.
 
@@ -25,7 +25,7 @@ Choose how the copy should handle the existing device.
 - Set `variant` to `{"deviceset":"CAP","device":"","new_device":"SMALL","new_package":"C_SMALL"}` to keep the original and clone one device with the same mapping. Use the new package name in the evidence.
 - Set `new_part` to `{"deviceset":"NEW_CAP","prefix":"C"}` to copy the geometry and build a complete device and symbols from evidence. Use a new package name in the evidence. This works for a package with missing symbol pins. Add any missing physical terminals explicitly. New packages have no inherited managed identity or 3D association.
 
-Use one selector per change. Coordinates and sizes are in mm. Positive Y points up. `rot` is a numeric angle in degrees.
+Use one selector per change. Coordinates and sizes are in mm. Positive Y points up. `rot` is a numeric angle in degrees. SMD `roundness` is a whole percentage from 0 to 100.
 
 | Change | Example |
 |---|---|
@@ -46,6 +46,7 @@ Use the [datasheet workflow](datasheet-workflow.md) to identify the exact ordera
 
 - Transcribe **every electrical terminal** from the pin table independently of the used nets, including uninvoked gates, exposed pads, unused inputs and repeated functions. Use one unique gate and pin pair per physical pad. For example, use `GND@2` and `GND@5` with `datasheet_name` set to `GND` on both. Keep the manufacturer's direction on unused terminals. Give NC and DNC terminals direction `nc` and no net. Use intent `exposed_pad` for an exposed terminal.
 - Record the recommended copper pattern independently in `land_pattern.pads`, keyed by physical pad name. Coordinates are offsets from `anchor_pad`. Include kind, X, Y and width and height for each SMD or shape, diameter and drill for each plated pad. The default SMD layer is 1. Use a number or a manufacturer-specified [minimum, maximum] range. For a separate drawing include its own source, SHA-256, revision and pages.
+- For axis-aligned SMDs, record width and height along the drawing axes. For oblique SMDs, supply the local pad dimensions before rotation and the drawing's `rotation_deg` modulo 180. For two aligned SMDs on the same layer, an optional `land_pattern.gap_mm` checks the edge gap independently of the size and position ranges.
 - Alternatively use `land_pattern_profile` with a supported `id` and `package_source` confirming the exact package. The same evidence review and source hash checks apply. An unmarked generic library package is checked only against the supplied MPN. Conflicting library MPNs block export.
 - Begin with `reviews: []`. Draft measurements can reveal mismatches. After a human has checked the exact pin table and drawing, use `record_pin_evidence_review` with the returned `plan.evidence_sha256`, the explicit decision and the reviewer's name. These tools compare the supplied transcription and source hashes. They cannot independently establish that the transcription captured every row in the PDF.
 
@@ -75,7 +76,7 @@ Spans are centre distances between opposing pad rows. Length extends radially an
 }
 ```
 
-The centred paste grid disables automatic paste on the exposed pad and creates layer 31 rectangles. Check the coverage and window geometry against the manufacturer's stencil recommendations.
+The centred paste grid disables automatic paste on the exposed pad and creates layer 31 rectangles. When using the grid, adjust paste through the grid dimensions. Additional layer 31 edits in the same generation request are rejected. Check the coverage and window geometry against the manufacturer's stencil recommendations.
 
 ## Verification limits
 
