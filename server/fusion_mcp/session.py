@@ -513,7 +513,22 @@ class Session:
                         raise WriteUncertain(f"Could not restore editor settings: {restore_error}. {uncertain}.") from ex
                 raise
             raise WriteUncertain(f"{ex}. {uncertain}.") from None
+        batch = res.get("batch") or {}
         try:
+            # Native stopOnError skips the paired DISPLAY LAST and GRID LAST on a failed pick.
+            # Restore them before comparing exports so view changes alone cannot trigger an UNDO.
+            if (batch.get("success") is False and commands.startswith("DISPLAY NONE ")
+                    and commands.endswith("DISPLAY LAST;")):
+                failed = (batch.get("failed") or {}).get("command", "").strip().rstrip(";").upper()
+                if failed.startswith(("CHANGE ", "DISPLAY ", "GRID LAST")):
+                    cleanup = "GRID LAST;"
+                    if failed.startswith(("CHANGE ", "DISPLAY LAST")):
+                        cleanup = "DISPLAY LAST; GRID LAST;"
+                    self.require_active(target_id)
+                    reply = self.bridge.call("run", {"commands": cleanup, "editor": editor,
+                                                     "expected_document_id": target_id}, timeout=30)
+                    if not valid_receipt(reply, editor, target_id) or reply.get("raw") or reply.get("messages"):
+                        raise WriteUncertain("Could not restore display and grid after a stopped batch")
             if post:
                 self.run(post, editor, timeout=30, expected_document_id=target_id)
             after = self.snapshot(board, schematic, expected_document_id=target_id,
@@ -545,7 +560,6 @@ class Session:
                 raise WriteUncertain(f"Could not verify requirements: {ex}. {uncertain}.") from None
             except (ValueError, OSError, KeyError) as ex:
                 ok, detail = False, 'Datasheet requirements could not be verified: ' + str(ex)
-        batch = res.get("batch") or {}
         if batch.get("success") is False:
             failed = batch.get("failed") or {}
             why = "; ".join(failed.get("messages") or []) or "no reason given"
