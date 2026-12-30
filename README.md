@@ -298,11 +298,32 @@ Use `""` for the default variant. The board must be saved and unmodified. The lo
 
 On Windows, automatic confirmation requires the English CAM Export File List dialog for the temporary job with **Upload to Fusion** unchecked. On macOS, confirm the local export manually if prompted.
 
-For USB-C shields, potentiometer tabs and other native `shape="slot"` pads, the checker compares the drill width, finished length and tool endpoints. A non-plated drill file fails. With a combined drill file, the checker looks for wider matching pad strokes on both outer copper layers. This is evidence of plating intent. Confirm the plating process with the fabricator. Curved or multi-segment routes remain unverified.
+**Review the profile and drill files together.** `check_gerbers` includes closed Dimension (20) and Milling (46) windows from placed footprints, including rotated and mirrored arcs. It matches each exterior or cutout once across the profile and routing files. A circle coincident with a nominal NPTH is counted in `source_npth_circles`. If the CAM also machines that bore in both a profile and a drill file, verification fails. Inspect any repeated slot, drill or profile report before sending files to a fabricator.
+
+For USB-C shields, potentiometer tabs and other native `shape="slot"` pads, the checker compares the drill width, finished length and tool endpoints. A slot in a non-plated drill file fails. With a combined drill file, the checker looks for wider matching pad strokes on both outer copper layers. This is evidence of plating intent. Confirm the plating process with the fabricator. Curved or multi-segment Excellon slots remain unverified.
+
+**Separate plating offline** with `split_cam_drills(board_path, board_sha256, cam_path, cam_sha256, output_path)` if the fabricator needs separate files. Use absolute local paths to a saved native `.fbrd`, its verified CAM ZIP and a new ZIP. The input must have one combined metric through-drill program. The tool checks the input, requires a unique nominal match within 0.001 mm, retains the original coordinate records, puts plated slots and vias in `drill_PTH.drl`, and writes mechanical bores to `drill_NPTH.drl`. It preserves all other file contents and checks the resulting archive before publication. A split job that repeats slots must be regenerated from the combined job.
 
 Use `check_jlc_orientation` to compare assembly footprints and apply supported CPL rotation/offset corrections. Uncertain matches are marked `needs_review`.
 
 Before ordering, inspect every component in JLCPCB's placement preview, including pin 1, polarity, and pad alignment. Store corrections in the library's `JLC-ROTATION`, `JLC-X-OFFSET`, and `JLC-Y-OFFSET` attributes for future orders.
+
+### Compare a supplied 3D PCB inspection offline
+
+Call `compare_pcb3d_geometry(board_path, board_sha256, occurrences, cylinders)` with a pinned native `.fbrd` and measurements from the same revision. Provide every placed reference designator and its package-to-PCB transform in the board coordinate frame. Use a row-major 4 × 4 matrix with translations in mm. Supply one cylinder per round drill, including vias, and the two tool-centre cylinders for each straight slot. Record diameter in mm. An illustrative inspection excerpt follows.
+
+```json
+{
+  "occurrences": [
+    {"ref":"SW1", "matrix":[1,0,0,10, 0,1,0,20, 0,0,1,0, 0,0,0,1]}
+  ],
+  "cylinders": [
+    {"x_mm":10, "y_mm":21.02, "diameter_mm":0.8}
+  ]
+}
+```
+
+The report separates exact agreement, decimal rounding to at least three places, offsets, missing or extra items, ambiguous matches and orientation errors. Deltas are measured minus nominal. A unique locator at Y = 21.020 mm versus a nominal 21.000 mm reports `dy_mm=0.020` and fails. The 0.05 mm search radius only associates nearby discrepancies. This read-only comparison covers XY, orientation, board side and cylinder geometry. It cannot establish inspection freshness, model Z, body shape or whether a Pull completed.
 
 ## Configuration
 

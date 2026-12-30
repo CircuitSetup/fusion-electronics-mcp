@@ -1756,6 +1756,39 @@ def check_gerbers(path: str, board_path: str | None = None) -> dict:
     return G.check(path, root, copper_layers=len(D.parse_board_design(root).copper_layers))
 
 
+@tool(ADDITIVE)
+def split_cam_drills(board_path: str, board_sha256: str, cam_path: str, cam_sha256: str,
+                     output_path: str) -> dict:
+    """Offline only. Verify a pinned .fbrd and a pinned CAM ZIP with one combined metric
+    through-drill program. Separate PTH (including plated slots) and NPTH into a new ZIP,
+    preserving all other members. Refuse ambiguous geometry and existing targets."""
+    from .cam import split_drills
+    return split_drills(board_path, board_sha256, cam_path, cam_sha256, output_path)
+
+
+class PCBOccurrence(TypedDict):
+    ref: str
+    matrix: list[float]
+
+
+class PCBCylinder(TypedDict):
+    x_mm: float
+    y_mm: float
+    diameter_mm: float
+
+
+@tool(READ)
+def compare_pcb3d_geometry(board_path: str, board_sha256: str, occurrences: list[PCBOccurrence],
+                           cylinders: list[PCBCylinder]) -> dict:
+    """Offline only. Compare a pinned native .fbrd to a supplied inspection. Provide each
+    placed ref with its row-major 4x4 package-to-PCB matrix (translations in mm), one
+    cylinder per round drill and both end cylinders of every plated slot. Include vias.
+    Reports exact, rounded and mismatched geometry. Excludes model Z and body shape."""
+    from fusion_offline.pcb3d import compare
+    from .cam import saved_board
+    return dict(compare(saved_board(board_path, board_sha256), occurrences, cylinders), board_sha256=board_sha256)
+
+
 @tool(READ)
 def export_cpl(jlc_orientation: bool = True) -> dict:
     """JLCPCB-format pick-and-place (CPL) CSV. JLC places each part with its own (EasyEDA)

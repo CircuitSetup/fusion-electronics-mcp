@@ -3,7 +3,8 @@
 How the server talks to Fusion, and the Fusion Electronics behaviours every
 tool is built around. Verified on Fusion 2705.1.15 (Windows, embedded Python
 3.14) unless noted. The guarded variant workflow, silent-check fallback,
-refill sampling and native-snapshot CAM verification have offline tests only.
+refill sampling, native-snapshot CAM verification, profile arcs, plating
+separation and supplied 3D inspection comparison have offline tests only.
 
 ## Pieces
 
@@ -161,6 +162,14 @@ Manufacturing
   with the component. Compare each cut once, in either direction. Fusion can
   emit a center coordinate immediately after G00/M15/G01/M16. G85 also
   encodes a straight slot. Other routed shapes remain unverified.
+- Gerber profiles support straight strokes and G75 multi-quadrant G02/G03
+  arcs with signed centre offsets. The checker samples arcs to 0.001 mm
+  sagitta and transforms local footprint contours before matching. Open or
+  branched contours and unsupported arc modes leave the check unverified.
+  The exterior retains the 0.3 mm tolerance. Cutouts use 0.01 mm.
+- The offline splitter requires a unique combined Excellon program. It reads
+  both emitted programs back and rejects any coordinate or tool change,
+  including a modal coordinate whose meaning changed after partitioning.
 - Fusion strokes rounded SMD pads in paste/mask instead of flashing them, so
   paste is checked pad by pad, not by flash count.
 - JLC places parts with its EasyEDA footprint; the CPL needs `JLC-ROTATION` /

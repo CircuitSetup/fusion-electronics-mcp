@@ -170,7 +170,7 @@ def _verify_zip(data, report):
             metric = report["units"] == "metric"
             required = {gerbers.copper_id(n) for n in report["required_copper"]}
             hits = Counter()
-            slots = 0
+            slots = []
             for group in report["outputs"]:
                 fmt = group["format_specifier"]
                 digits = f"{fmt['integer']}{fmt['decimal']}"
@@ -192,17 +192,31 @@ def _verify_zip(data, report):
                         valid = content.startswith(b"M48") and units in content and content.endswith(b"M30")
                         drills = gerbers.read_excellon(StringIO(content.decode("utf-8", errors="replace")), member.filename)
                         hits[span] += len(drills.holes)
-                        slots += len(drills.slots)
+                        for slot in drills.slots:
+                            if any(slot.same_path(other, .002) for other in slots):
+                                raise ValueError(f"Repeated slot machining in CAM ZIP at {slot.start}")
+                            slots.append(slot)
                         valid = valid and all(not extent or extent == span for _, extent in drills.specs)
                         if drills.slots:
                             valid = valid and span == gerbers.THROUGH and all(s.plated is not False for s in drills.slots)
                     if not valid:
                         raise ValueError(f"Invalid or incomplete CAM output {member.filename}")
-            if hits != Counter({_span(s): s["holes"] for s in report["drill_spans"]}) or slots != report["plated_slots"]:
+            if any(gerbers.classify(Path(f.filename).name) == ("drill", "") for f in remaining):
+                raise ValueError("Unexpected additional drill program in CAM ZIP")
+            if hits != Counter({_span(s): s["holes"] for s in report["drill_spans"]}) or len(slots) != report["plated_slots"]:
                 raise ValueError("Fusion CAM ZIP drill hits or slots do not match the required layer spans")
             return sorted(f.filename for f in files)
     except zipfile.BadZipFile as exc:
         raise ValueError("Fusion did not write a valid CAM ZIP") from exc
+
+
+def saved_board(path, sha256):
+    if Path(path).suffix.lower() != ".fbrd":
+        raise ValueError("A pinned native .fbrd is required")
+    raw = read_pinned_file(str(path), sha256, 64 * 1024 * 1024)
+    xml = read_fusion_xml(raw, "board")
+    _validate_source_xml(xml, "native CAM board")
+    return design.read_xml(xml)
 
 
 def _native_board(session, active, pin, exported):
@@ -212,20 +226,15 @@ def _native_board(session, active, pin, exported):
             or any(not pin.get(k) or active.get(k) != pin[k] for k in revision)):
         raise ValueError("Require the exact saved, unmodified native board revision")
     path = _local_path(pin["path"], require_absolute=True)
-    if path.suffix.lower() != ".fbrd":
-        raise ValueError("A pinned native .fbrd is required")
     _check_parents(path)
     stamped = _checked_stat(path)
-    raw = read_pinned_file(str(path), pin["sha256"], 64 * 1024 * 1024)
+    native = saved_board(path, pin["sha256"])
     current = _checked_stat(path)
     modified = active.get("modified_epoch")
     if (type(modified) not in (float, int) or not os.path.samestat(stamped, current)
             or stamped.st_mtime_ns != current.st_mtime_ns
             or not 0 < modified <= stamped.st_mtime <= time.time()):
         raise ValueError("Native snapshot predates the saved revision or its age cannot be verified")
-    xml = read_fusion_xml(raw, "board")
-    _validate_source_xml(xml, "native CAM board")
-    native = design.read_xml(xml)
     if session.assembly_variant("board", active["document_id"]) != pin.get("variant"):
         raise ValueError("Active assembly variant differs from the native snapshot pin")
     populations = []
@@ -244,11 +253,29 @@ def _native_board(session, active, pin, exported):
     return native
 
 
-def export(session, preset, output, expected_document_id, native_snapshot=None):
+def _new_zip(output):
     target = _local_path(Path(output).expanduser())
     _check_parents(target)
     if target.suffix.lower() != ".zip" or target.exists() or not target.parent.is_dir():
         raise ValueError("Choose a new .zip filename in an existing folder")
+    return target
+
+
+def split_drills(board_path, board_sha256, cam_path, cam_sha256, output_path):
+    from fusion_offline.drill_split import separate
+    target = _new_zip(output_path)
+    root = saved_board(board_path, board_sha256)
+    data = read_pinned_file(cam_path, cam_sha256, gerbers.MAX_CAM_BYTES)
+    try:
+        result, verification = separate(data, root)
+    except zipfile.BadZipFile as exc:
+        raise ValueError("Invalid combined CAM ZIP") from exc
+    return dict(_publish(target, result), verification=verification, board_sha256=board_sha256,
+                source_sha256=cam_sha256)
+
+
+def export(session, preset, output, expected_document_id, native_snapshot=None):
+    target = _new_zip(output)
     if not expected_document_id:
         raise ValueError("Provide the active 2D board document_id from get_context")
     with session.bridge.lock.hold("export_gerbers"):
@@ -292,6 +319,10 @@ def export(session, preset, output, expected_document_id, native_snapshot=None):
         if not verification["ok"]:
             raise ValueError("Native CAM geometry verification failed: " + "; ".join(verification["problems"]))
         evidence.update(native_snapshot=native_snapshot, verification=verification)
+    return dict(_publish(target, data), files=files, preset_sha256=report["sha256"], board=active, **evidence)
+
+
+def _publish(target, data):
     stream = target.open("xb")
     try:
         with stream:
@@ -299,5 +330,4 @@ def export(session, preset, output, expected_document_id, native_snapshot=None):
     except OSError:
         target.unlink(missing_ok=True)
         raise
-    return {"ok": True, "path": str(target), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
-            "files": files, "preset_sha256": report["sha256"], "board": active, **evidence}
+    return {"ok": True, "path": str(target), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
