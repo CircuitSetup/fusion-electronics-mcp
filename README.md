@@ -51,7 +51,7 @@ fusion-electronics-mcp tools
 
 ### 1. Install the server
 
-Requires **Python 3.12+** and **Git**. Live editing and native import also require Autodesk Fusion desktop on Windows or macOS. CircuitSetup server **0.8.0** bundles add-in **0.15.2** for native CAM Processor exports.
+Requires **Python 3.12+** and **Git**. Live editing and native import also require Autodesk Fusion desktop on Windows or macOS. CircuitSetup server **0.9.0** bundles add-in **0.16.0** for native check evidence, assembly variants and CAM exports.
 
 ```bash
 git clone https://github.com/CircuitSetup/fusion-electronics-mcp.git
@@ -259,7 +259,7 @@ See the [datasheet workflow](docs/datasheet-workflow.md) for sourcing parts, ins
 
 ## Manufacturing review
 
-The following checks use the matching server and bridge from this checkout. Older add-ins lack the pinned probe or saved timestamp needed by some checks. Test these workflows on a disposable linked design first.
+Use the bundled add-in **0.16.0** for these checks. Older add-ins lack the pinned probe, guarded variant commands or saved timestamp needed by some checks. Test these workflows on a disposable linked design first.
 
 ### Before CAM
 
