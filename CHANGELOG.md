@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.10.0 (2026-12-30)
+
+- Set proportional, vector or fixed fonts on standalone PCB text and smashed NAME or VALUE labels.
+- Preview and verify text edits offline, including labels on unpopulated parts, while preserving assembly settings.
+- Block live batches with unpopulated labels and stop rollback when the remaining text edits cannot be verified.
+- Check connector legends against actual pad positions and signal contacts on both sides of the board.
+- Keep saved `0.9.0` candidates readable with their original manifest hashes.
+
 ## 0.9.0 (2026-12-30)
 
 - Bundle add-in 0.16.0. Bind native DRC and ERC findings to the intended editor and document. Require fresh evidence for silent checks and capture pour contours before XML export.
