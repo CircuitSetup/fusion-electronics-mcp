@@ -86,6 +86,24 @@ def undo_steps(commands: str) -> int:
     return max(1, n)
 
 
+def valid_receipt(reply, editor, document_id, *, expected_dialogs=False, allow_batch=False):
+    """Reject contradictory bridge evidence. Each operation still needs its own readback."""
+    if not isinstance(reply, dict):
+        return False
+    dialogs = reply.get("dialogs", [])
+    active = reply.get("active_document", {"document_id": document_id})
+    batch = reply.get("batch")
+    return (reply.get("document_id", document_id) == document_id
+            and reply.get("editor", editor) == editor and reply.get("kind", editor) == editor
+            and reply.get("active_editor", editor) == editor
+            and isinstance(active, dict) and active.get("document_id") == document_id
+            and reply.get("ok", True) is True and reply.get("success", True) is True
+            and not reply.get("error") and isinstance(dialogs, list)
+            and all(expected_dialogs and isinstance(d, dict) and d.get("expected") is True for d in dialogs)
+            and ("batch" not in reply or allow_batch and isinstance(batch, dict)
+                 and batch.get("success") is True and not batch.get("failed")))
+
+
 class Session:
     def __init__(self, bridge: Bridge | None = None):
         self.bridge = bridge or Bridge()
@@ -203,24 +221,24 @@ class Session:
 
     def assembly_variant(self, editor: str, document_id: str) -> str:
         reply = self.bridge.call("run_bundled_ulp", {"name": "probe", "expected_document_id": document_id})
-        data = reply.get("data") or {}
-        if (not document_id or reply.get("document_id") != document_id or reply.get("editor") != editor
+        data = reply.get("data") if isinstance(reply, dict) else None
+        if (not document_id or not valid_receipt(reply, editor, document_id) or not isinstance(data, dict)
+                or reply.get("document_id") != document_id or reply.get("editor") != editor
                 or data.get("editor") != editor or data.get("complete") is not True
-                or not isinstance(data.get("variant"), str) or reply.get("dialogs")):
+                or not isinstance(data.get("variant"), str)):
             raise ValueError("Unverified assembly variant or editor identity")
         return data["variant"]
 
     def native_errors(self, kind: str, *, expected_document_id: str, evidence: dict | None = None) -> list[dict]:
         """Read errors only after Fusion confirms a fresh DRC or ERC."""
+        if kind not in ("board", "schematic") or not expected_document_id:
+            raise BridgeOpError("native_check_unverified", "Check requires a pinned board or schematic")
         command, label = ("DRC", "Design Rule Check") if kind == "board" else ("ERC", "Electrical Rule Check")
         result = self.run(command + ";", kind, check_dialogs=False, expected_document_id=expected_document_id)
-        if (not isinstance(result, dict) or not isinstance(result.get("raw"), str)
-                or result.get("editor", kind) != kind or "batch" in result
+        if (not valid_receipt(result, kind, expected_document_id) or not isinstance(result.get("raw"), str)
                 or not isinstance(result.get("messages", []), list)
-                or not all(isinstance(m, str) for m in result.get("messages", ()))
-                or not isinstance(result.get("dialogs", []), list)
-                or not all(isinstance(d, dict) and d.get("expected") is True for d in result.get("dialogs", ()))):
-            raise BridgeOpError("native_check_unverified", f"{command} completion receipt missing")
+                or not all(isinstance(m, str) for m in result.get("messages", ()))):
+            raise BridgeOpError("native_check_unverified", f"{command} completion receipt invalid for {expected_document_id}")
         messages = [line.strip() for message in [result["raw"], *result.get("messages", ())]
                     for line in message.splitlines() if line.strip()]
         states = [result.get(key) for key in ("before", "after")]
@@ -251,7 +269,8 @@ class Session:
                 reply = self.errors(kind, expected_document_id=expected_document_id)
                 rows = reply.get("errors") if isinstance(reply, dict) else None
                 reads.append(len(rows) if isinstance(rows, list) else None)
-                if (isinstance(rows, list) and reply.get("kind") == kind and not reply.get("dialogs")
+                if (valid_receipt(reply, kind, expected_document_id) and reply.get("kind") == kind
+                        and not reply.get("messages") and not reply.get("raw") and isinstance(rows, list)
                         and all(isinstance(row, dict) and row for row in rows)
                         and type(reply.get("count")) is int and len(rows) == reply["count"]):
                     if len(rows) in counts:
@@ -259,7 +278,8 @@ class Session:
                     # A silent check can expose violations, never certify zero errors.
                     if not messages and rows:
                         repeated = self.errors(kind, expected_document_id=expected_document_id)
-                        if repeated == reply:
+                        if (repeated == reply and type(repeated.get("count")) is int
+                                and valid_receipt(repeated, kind, expected_document_id)):
                             if evidence is not None:
                                 evidence.update(document_id=expected_document_id, editor=kind, checked=[0, 1],
                                                 variant=states[0]["variant"], matching_reads=2)

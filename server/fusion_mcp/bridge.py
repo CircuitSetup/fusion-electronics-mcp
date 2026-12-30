@@ -227,7 +227,8 @@ class Bridge:
                         or op in MANAGEMENT_OPS or op in INSPECTION_OPS or op in PAIR_IMPORT_OPS
                         or op in ('native_board_command', 'ping'))
         watch = self.watch_dialogs and not unmanaged_ui and dialogs.supported() and pid
-        if watch and op == "run" and (args or {}).get("commands", "").strip().upper() in ("DRC;", "ERC;"):
+        if watch and (op == "update_libraries" or
+                      op == "run" and (args or {}).get("commands", "").strip().upper() in ("DRC;", "ERC;")):
             # A visible notification may belong to the previous check, even on a
             # new bridge client. Only new or changed text is completion evidence.
             self._toasts = {w.hwnd: dialogs._text(dialogs.read(w)) for w in dialogs.windows(pid) if w.is_toast}
@@ -337,10 +338,10 @@ class Bridge:
         if isinstance(result, dict):
             if self.last_dialogs:
                 result["dialogs"] = self.last_dialogs
-            if watch and op in ("run", "run_script"):
+            if watch and op in ("run", "run_script", "update_libraries"):
                 msgs = self._new_toasts(pid)
                 if msgs:
-                    result["messages"] = msgs
+                    result["messages"] = [*(result.get("messages") or []), *msgs]
         return result
 
     def _dismiss_dialogs(self, pid: int, answers: list[tuple[str, str]], forms: list[dict]) -> None:

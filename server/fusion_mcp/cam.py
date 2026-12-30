@@ -15,6 +15,7 @@ from fusion_offline.compiler.model import _validate_source_xml
 from fusion_offline.compiler.native import read_fusion_xml
 from fusion_offline.compiler.paths import _local_path, _check_parents, _checked_stat, read_pinned_file
 from .dialogs import FORM_CAM_EXPORT
+from .session import valid_receipt
 from .addin.FusionElectronicsMCP.cam_job import validate_local_job
 
 
@@ -245,7 +246,8 @@ def _native_board(session, active, pin, exported):
         populations.append({el.attrib["name"] for el in board.findall("elements/element")
                             if not eagle.population(el, pin["variant"])})
     stitches = exported.find(".//signal/viastitch") is not None
-    if (assembly.routing(native, include_stitches=stitches) != assembly.routing(exported)
+    # Native mask modes and legacy alwaysstop flags are not interchangeable.
+    if (assembly.routing(native, include_stitches=stitches, same_format=False) != assembly.routing(exported, same_format=False)
             or assembly.elements(native) != assembly.elements(exported)
             or populations[0] != populations[1]
             or gerbers._source_outline(native.find("./drawing/board")) != gerbers._source_outline(exported.find("./drawing/board"))):
@@ -299,8 +301,8 @@ def export(session, preset, output, expected_document_id, native_snapshot=None):
         if temp.suffix.lower() != ".zip" or temp == target:
             raise ValueError("Fusion did not return a separate temporary CAM ZIP")
         try:
-            if result.get("document_id") != expected_document_id or any(
-                    not d.get("expected") for d in result.get("dialogs", ())):
+            if (result.get("document_id") != expected_document_id or result.get("messages") or result.get("raw")
+                    or not valid_receipt(result, "board", expected_document_id, expected_dialogs=True)):
                 raise ValueError("Fusion did not confirm CAM export on the intended board")
             data = temp.read_bytes()
         finally:
@@ -315,7 +317,7 @@ def export(session, preset, output, expected_document_id, native_snapshot=None):
     files = _verify_zip(data, report)
     evidence = {}
     if native_snapshot is not None:
-        verification = gerbers.check(BytesIO(data), root, len(report["board_copper_layers"]))
+        verification = gerbers.check(BytesIO(data), root, len(report["board_copper_layers"]), tol_mm=.001)
         if not verification["ok"]:
             raise ValueError("Native CAM geometry verification failed: " + "; ".join(verification["problems"]))
         evidence.update(native_snapshot=native_snapshot, verification=verification)

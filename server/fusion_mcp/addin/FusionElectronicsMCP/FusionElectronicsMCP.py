@@ -1099,13 +1099,17 @@ def op_violation_mode(args):
 
 
 def op_errors(args):
-    _check_active_document(args)
+    doc = _check_active_document(args)
     kind = args.get("kind") or _product_kind()
     if kind not in ("board", "schematic"):
         raise BridgeError("bad_args", "kind must be board or schematic")
+    pinned = args.get("expected_document_id")
+    if pinned and _product_kind() != kind:
+        raise BridgeError("wrong_editor", "Activate the reviewed editor before reading findings")
     prod = _linked(kind)
     out = []
-    for i in range(prod.errors.count):
+    count = prod.errors.count
+    for i in range(count):
         e = prod.errors.item(i)
         row = {}
         for k in ("code", "description", "layer", "state", "sheet", "signature"):
@@ -1115,7 +1119,15 @@ def op_errors(args):
             row["x_mm"] = round(e.x / U_PER_MM, 4)
             row["y_mm"] = round(e.y / U_PER_MM, 4)
         out.append(row)
-    return {"kind": kind, "count": len(out), "errors": out}
+    if type(count) is not int or len(out) != count or prod.errors.count != count:
+        raise BridgeError("native_check_unverified", "Findings changed during readback")
+    reply = {"kind": kind, "count": count, "errors": out}
+    if pinned:
+        _check_active_document(args)
+        if _product_kind() != kind:
+            raise BridgeError("wrong_editor", "Editor changed during readback")
+        reply["document_id"] = _document_id(doc)
+    return reply
 
 
 def op_save(args):

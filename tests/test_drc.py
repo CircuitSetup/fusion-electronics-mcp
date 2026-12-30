@@ -139,6 +139,19 @@ class WriteDrcTest(unittest.TestCase):
 
 
 class NativeCheckTest(unittest.TestCase):
+    def test_clean_message_does_not_override_failure_or_conflicting_identity(self):
+        session = Session(DrcFusion(parts_root()))
+        for change in (dict(document_id="other"), dict(editor="schematic"), dict(success=False),
+                       dict(ok=False), dict(error="failed"), dict(dialogs=None)):
+            for stage in ("run", "errors"):
+                replies = {"run": dict(raw="No errors"), "errors": dict(kind="board", count=0, errors=[])}
+                replies[stage].update(change)
+                with self.subTest(stage=stage, change=change), \
+                        mock.patch.object(session, "run", return_value=replies["run"]), \
+                        mock.patch.object(session, "errors", return_value=replies["errors"]), \
+                        self.assertRaises(BridgeOpError):
+                    session.native_errors("board", expected_document_id="pinned")
+
     def test_silent_check_requires_a_pinned_transition_and_stable_nonempty_findings(self):
         session = Session(DrcFusion(parts_root()))
         for kind, check in (("board", S.run_drc), ("schematic", S.run_erc)):
@@ -165,7 +178,8 @@ class NativeCheckTest(unittest.TestCase):
                         check.__wrapped__()
                 run.return_value = receipt
                 empty = dict(reply, count=0, errors=[])
-                for rows in ([empty], [reply, empty], [dict(reply, count=0)], [dict(reply, errors=[{}])]):
+                for rows in ([empty], [reply, empty], [dict(reply, count=0)], [dict(reply, errors=[{}])],
+                             [reply, dict(reply, count=True)], [dict(reply, messages=["readback failed"])]):
                     read.side_effect = rows
                     with self.assertRaisesRegex(BridgeOpError, "unverified.*readback="):
                         check.__wrapped__()

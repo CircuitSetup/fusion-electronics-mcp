@@ -106,8 +106,9 @@ def _mask_expansion(root, classes, mm, source):
     if type(mm) not in (int, float) or not math.isfinite(mm) or mm < 0 or round(mm, 6) != mm:
         raise ValueError("Require a finite nonnegative mask expansion in mm with up to six decimal places")
     rules = root.findall(".//rule[@builtin_ruleid='34']")
-    if len(rules) != 1 or "mask" not in rules[0].get("type", "").lower():
-        raise ValueError("Expected one native solder mask expansion rule 34")
+    if (len(rules) != 1 or rules[0].get("enabled", "yes") != "yes"
+            or not re.fullmatch(r"solder[ -]*mask[ -]*expansion", rules[0].get("type", ""), re.I)):
+        raise ValueError("Expected one enabled native solder mask expansion rule 34")
     fields = [(rules[0], attr) for attr in ("minimum", "maximum", "absolute")]
     for param in ("mlMinStopFrame", "mlMaxStopFrame"):
         entries = root.findall(f".//param[@name='{param}']")

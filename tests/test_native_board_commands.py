@@ -23,6 +23,20 @@ class NativeBoardCommandsTest(unittest.TestCase):
         self.ui.commandDefinitions = types.SimpleNamespace(itemById=Mock(return_value=self.command))
         self.args = {"expected_document_id": self.addin._document_id(self.doc)}
 
+    def test_findings_bind_editor_document_and_stable_count(self):
+        args = self.args | {"kind": "board"}
+        errors = types.SimpleNamespace(count=0)
+        self.addin._linked = lambda kind: types.SimpleNamespace(errors=errors)
+        self.assertEqual(self.addin.op_errors(args)["document_id"], args["expected_document_id"])
+        with self.assertRaises(self.addin.BridgeError):
+            self.addin.op_errors(args | {"kind": "schematic"})
+        errors.count = 1
+        for change in (lambda: setattr(errors, "count", 2),
+                       lambda: setattr(self.addin._app, "activeDocument", object())):
+            errors.item = lambda i: change() or types.SimpleNamespace(code=34)
+            with self.assertRaises(self.addin.BridgeError):
+                self.addin.op_errors(args)
+
     def test_refill_and_stitch_launch_the_exact_native_commands(self):
         refill = self.addin.OPS["native_board_command"](self.args | {"action": "refill_pours"})
         self.ui.commandDefinitions.itemById.assert_called_once_with("Electron::PolyRefill")

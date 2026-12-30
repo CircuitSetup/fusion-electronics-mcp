@@ -25,7 +25,9 @@ def package_geometry(package):
                                gerbers.copper_id(int(node.attrib["layer"])), eagle.parse_rot(node.get("rot")),
                                float(node.get("roundness", "0")), stop,
                                node.get("cream") != "no" and node.get("solderPaste") != "off"))
-        elif node.get("layer") in ("29", "30", "31", "32", "46"):
+        elif node.get("layer") in ("31", "32") and node.tag in ("polygon", "polygonshape"):
+            shapes.append(("paste_polygon", node.get("layer"), gerbers.paste_polygon(node)))
+        elif node.get("layer") in ("20", "29", "30", "31", "32", "46"):
             shapes.append((node.tag, ET.canonicalize(ET.tostring(node, encoding="unicode"), strip_text=True)))
     return sorted(shapes)
 
@@ -33,6 +35,8 @@ def package_geometry(package):
 def elements(root):
     board = root.find("./drawing/board")
     packages = footprints.packages(board)
+    if len(packages) != len(board.findall("libraries/library/packages/package")):
+        raise ValueError("Ambiguous library/package identity on board")
     result = {}
     for el in board.findall("elements/element"):
         ref = el.attrib["name"]
@@ -57,7 +61,7 @@ def _pours(signal):
         yield gerbers.copper_id(int(pour.attrib["layer"])), pour.get("pour", "solid"), points
 
 
-def routing(root, *, include_stitches=True):
+def routing(root, *, include_stitches=True, same_format=True):
     """Compare placements separately. Legacy CAM exports can omit generated stitch positions."""
     model = design.parse_board_design(root)
     stack = model.copper_layers
@@ -68,6 +72,7 @@ def routing(root, *, include_stitches=True):
         wires = sorted((w.x1, w.y1, w.x2, w.y2, w.width, w.curve, gerbers.copper_id(w.layer))
                        for w in sig.wires if w.layer != 19)
         vias = sorted((v.x, v.y, v.drill, v.diameter, v.shape,
+                       (v.always_stop, v.solder_mask or "") if same_format else (),
                        tuple(map(gerbers.copper_id, design.via_span(stack, v.extent))))
                       for v in (sig.physical_vias(stack) if include_stitches else sig.vias))
         signals[name] = sorted(sig.contacts), wires, vias, sorted(_pours(signal))
@@ -75,4 +80,7 @@ def routing(root, *, include_stitches=True):
         raise ValueError("Duplicate board signal names")
     holes = sorted((float(h.attrib["x"]), float(h.attrib["y"]), float(h.attrib["drill"]))
                    for h in root.findall("./drawing/board/plain/hole"))
-    return tuple(map(gerbers.copper_id, stack)), signals, holes
+    plain = sorted(ET.canonicalize(ET.tostring(node, encoding="unicode"), strip_text=True)
+                   for node in root.findall("./drawing/board/plain/*")
+                   if same_format and node.get("layer") in ("20", "29", "30", "31", "32", "46"))
+    return tuple(map(gerbers.copper_id, stack)), signals, holes, plain

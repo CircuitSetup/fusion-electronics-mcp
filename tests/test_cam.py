@@ -178,6 +178,14 @@ class CamTest(unittest.TestCase):
                   patch("socket.create_connection", return_value=nullcontext(sock))):
                 self.assertNotIn("messages", bridge._call("run", {"commands": command}))
 
+    def test_library_update_preserves_toast_evidence_from_the_watchdog(self):
+        from fusion_mcp.bridge import Bridge
+        bridge = Bridge(keep_focus=False)
+        text = "1 error(s) The Update command can only be used in the base assembly variant!"
+        with patch.object(bridge, "_new_toasts", return_value=[text]):
+            result = bridge._finish({"ok": True, "result": {}}, "update_libraries", True, 12)
+        self.assertEqual(result["messages"], [text])
+
     def test_network_paths_rejected_before_filesystem_access(self):
         with (patch.object(Path, "exists", side_effect=AssertionError("remote stat")),
               patch.object(Path, "read_bytes", side_effect=AssertionError("remote read"))):
@@ -311,6 +319,12 @@ class CamTest(unittest.TestCase):
         self.assertFalse(temp.exists())
         self.assertFalse(self.target.exists())
         session.export.side_effect = None
+        session.bridge.call.return_value["success"] = False
+        self.write_zip(temp)
+        with self.assertRaisesRegex(ValueError, "confirm CAM export"):
+            export()
+        self.assertFalse(self.target.exists())
+        del session.bridge.call.return_value["success"]
         self.write_zip(temp)
         digest = hashlib.sha256(temp.read_bytes()).hexdigest()
         with patch.object(server, "session", session):
@@ -335,7 +349,17 @@ class CamTest(unittest.TestCase):
         for i in range(267):
             ET.SubElement(board.find('plain'), 'hole', drill='.2',
                           x=str(.5 + i % 36 * .54), y=str(.35 + i // 36 * .5))
+        legacy = ET.SubElement(connector, 'polygon', layer='31', width='0')
+        corners = [('0', '0'), ('0.45', '0'), ('0.45', '.2'), ('0', '.2')]
+        for x, y in corners:
+            ET.SubElement(legacy, 'vertex', x=x, y=y)
         live = ET.tostring(root)
+        connector.remove(legacy)
+        window = ET.SubElement(connector, 'polygonshape', layer='31')
+        for tag, points in [('polygonoutlineobjects', corners), ('polygonoutlinesegments', corners + corners[:1])]:
+            group = ET.SubElement(window, tag)
+            for x, y in points:
+                ET.SubElement(group, 'vertex', x=x, y=y)
         report = cam.inspect(self.preset, root)[1]
         self.assertEqual(report['drill_spans'][0]['holes'], 268)
         self.assertEqual(report['plated_slots'], 8)
@@ -398,6 +422,7 @@ class CamTest(unittest.TestCase):
             with patch.dict(doc, change), self.assertRaises(ValueError):
                 export()
         for previous, replacement in [(b'x2="11"', b'x2="12"'), (b'dx="0.6"', b'dx="0.8"'),
+                                      (b'x="0.45"', b'x="0.47"'),
                                       (b'populate="no"', b'populate="yes"'), (b'slotLength="1.4"', b'slotLength="1.7"'),
                                       (b'</signal>', b'<polygon layer="1"><vertex x="1" y="1"/><vertex x="2" y="1"/>'
                                                      b'<vertex x="2" y="2"/></polygon></signal>'),
@@ -407,9 +432,10 @@ class CamTest(unittest.TestCase):
                 export()
         session.export.return_value = live
         self.assertFalse(any(c.args[0] == 'export_gerbers' for c in session.bridge.call.call_args_list))
-        positions[0].set('x', '1')
-        with self.assertRaisesRegex(ValueError, 'holes missing'):
-            export(sha256=save())
+        for offset in ('1', '2.020'):
+            positions[0].set('x', offset)
+            with self.assertRaisesRegex(ValueError, 'holes missing'):
+                export(sha256=save())
         self.assertFalse(temp.exists())
         self.assertFalse(self.target.exists())
         positions[0].set('x', '2')

@@ -85,6 +85,8 @@ class SlotGeometryTest(unittest.TestCase):
         root.find('.//package').append(ET.fromstring(SLOT.replace('1.7', '3.7').replace('R90', 'R0')))
         with self.assertRaisesRegex(ValueError, 'drill spacings'):
             _drill_spacing(root, {})
+        with self.assertRaisesRegex(ValueError, 'mdDrill'):
+            _drill_spacing(root, {'mdDrill': '-2mm'})
 
     @unittest.skipUnless(find_spec("shapely"), "requires the power extra")
     def test_slot_bore_in_power_model(self):

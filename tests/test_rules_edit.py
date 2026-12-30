@@ -53,7 +53,8 @@ class EditTest(unittest.TestCase):
         self.assertEqual(ET.tostring(actual), ET.tostring(expected))
         self.assertIsNone(RE.edit(text, {}, mask_expansion_mm=.04)[0])
         for bad in (xml.replace(rule, ''), xml.replace(rule, rule+rule), xml.replace('mlMinStopFrame', 'unused'),
-                    xml.replace('absolute=', 'missing=')):
+                    xml.replace('absolute=', 'missing='), xml.replace('Solder Mask', 'Paste Mask'),
+                    xml.replace('builtin_ruleid="34"', 'builtin_ruleid="34" enabled="no"')):
             with self.assertRaises(ValueError):
                 RE.edit(bad, {}, mask_expansion_mm=.04)
         for value in (-.1, float('nan'), float('inf'), True):

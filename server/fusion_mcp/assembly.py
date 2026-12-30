@@ -5,7 +5,7 @@ import re
 from fusion_offline import assembly, bompnp, design, eagle, footprint_editor
 from fusion_offline.compiler.model import _MAX_XML_BYTES
 from fusion_offline.compiler.paths import read_pinned_file
-from .session import WriteFailed, WriteUncertain
+from .session import WriteFailed, WriteUncertain, valid_receipt
 
 
 def _name(name):
@@ -14,17 +14,72 @@ def _name(name):
     return f"'{name}'"
 
 
+def check_command(reply, command, document_id, editor="board"):
+    """An error toast or failed batch overrides even a matching footprint."""
+    if not isinstance(reply, dict):
+        raise WriteUncertain(f"Missing {command} receipt")
+    replace = command.startswith("REPLACE ")
+    if (not valid_receipt(reply, editor, document_id, expected_dialogs=replace, allow_batch=replace)
+            or reply.get("raw") or reply.get("messages")):
+        detail = (reply.get("dialogs") or reply.get("messages") or reply.get("raw")
+                  or reply.get("error") or reply.get("batch") or "invalid receipt")
+        raise WriteUncertain(f"Fusion did not confirm {command}: {str(detail)[:500]}. "
+                             "Inspect both linked documents and the base assembly variant before retrying.")
+
+
 def _command(session, schematic_id, body):
     reply = session.bridge.call("run", dict(editor="schematic", expected_document_id=schematic_id,
                                             commands=f"VARIANT {body};"))
-    if reply.get("dialogs") or (reply.get("batch") or {}).get("success") is False:
-        raise WriteUncertain("Inspect the assembly variants. Fusion did not confirm the command.")
+    check_command(reply, "VARIANT", schematic_id, "schematic")
 
 
 def _select(session, schematic_id, name):
     _command(session, schematic_id, _name(name))
     if session.assembly_variant("schematic", schematic_id) != name:
         raise WriteUncertain(f"Fusion did not select assembly variant {name!r}")
+
+
+def _restore(session, sid, board_id, previous):
+    if previous:
+        # Selecting a deleted name can create a new, fully populated variant.
+        snap = session.snapshot(editor="board", expected_document_id=sid, target_document_id=board_id)
+        for xml in (snap.board_xml, snap.sch_xml):
+            names = [v.get("name") for v in design.read_xml(xml).findall(".//variantdefs/variantdef")]
+            if names.count(previous) != 1:
+                raise WriteUncertain(f"Cannot restore missing or ambiguous variant {previous!r}. Inspect both editors.")
+    _select(session, sid, previous)
+
+
+def versions(snap):
+    """Resolve library versions on embedded definitions and on individual references."""
+    def by_ref(xml, kind, path, definition):
+        doc = design.read_xml(xml).find(f"./drawing/{kind}")
+        definitions = {}
+        for library in doc.findall("libraries/library"):
+            for node in library.findall(f"{definition}s/{definition}"):
+                key = library.get("name"), node.get("name")
+                if key in definitions:
+                    raise WriteUncertain(f"Ambiguous {definition} version for {key}")
+                definitions[key] = node.get("library_version")
+        result = {}
+        for node in doc.findall(path):
+            ref = node.attrib["name"]
+            embedded = definitions.get((node.get("library"), node.get(definition)))
+            version = node.get("library_version", embedded)
+            if embedded is not None and version != embedded:
+                raise WriteUncertain(f"Conflicting {kind} library versions for {ref}: {version} and {embedded}")
+            result[ref] = version
+        return result
+
+    return (by_ref(snap.board_xml, "board", "elements/element", "package"),
+            by_ref(snap.sch_xml, "schematic", "parts/part", "deviceset"))
+
+
+def _verify_selection(before, after):
+    a, b = (design.read_xml(s.board_xml) for s in (before, after))
+    if (assembly.elements(a) != assembly.elements(b) or assembly.routing(a) != assembly.routing(b)
+            or versions(before) != versions(after)):
+        raise WriteUncertain("PCB geometry or library versions changed while switching assembly variants")
 
 
 def _populations(snap, selected):
@@ -76,20 +131,20 @@ def set_variant(session, schematic_id, name, refs, dry_run):
             _command(session, schematic_id, "+ " + quoted)
             for ref in sorted(expected):
                 _command(session, schematic_id, f"{quoted} '{ref}' NOPOPULATE")
-        _select(session, schematic_id, name)
+        if name != previous:
+            _select(session, schematic_id, name)
         after = session.snapshot(**guard)
-        root = design.read_xml(after.board_xml)
-        if (_populations(after, name) != variants | {name: expected}
-                or assembly.elements(root) != elements or assembly.routing(before) != assembly.routing(root)):
-            raise WriteUncertain("Assembly variant, default population or PCB geometry changed unexpectedly")
+        _verify_selection(snap, after)
+        if _populations(after, name) != variants | {name: expected}:
+            raise WriteUncertain("Assembly variant or default population changed unexpectedly")
         export = bompnp.generate(after.fab())
         bom = {ref for row in export.bom for ref in row.designators}
         if bom != {row.designator for row in export.pnp} or bom & expected:
             raise WriteUncertain("BOM/CPL population differs from the selected variant")
-        return dict(result, written=True, bom_cpl_excluded=sorted(elements.keys() - bom))
+        return dict(result, written=name != previous, bom_cpl_excluded=sorted(elements.keys() - bom))
     except Exception:
         if session.assembly_variant("schematic", schematic_id) != previous:
-            _select(session, schematic_id, previous)
+            _restore(session, schematic_id, board["document_id"], previous)
         raise
 
 
@@ -101,27 +156,42 @@ def default_variant(session, board_id):
     previous = session.assembly_variant("board", board_id)
     _name(previous)
     guard = dict(expected_document_id=board_id, target_document_id=sid, editor="schematic")
-    populations = _populations(session.snapshot(**guard), previous)
+    initial = last = session.snapshot(**guard)
+    populations = _populations(initial, previous)
+
+    def read_default():
+        nonlocal last
+        if session.assembly_variant("board", board_id):
+            raise WriteUncertain("Expected the base assembly variant on the PCB for UPDATE and REPLACE")
+        last = session.snapshot(**guard)
+        if _populations(last, "") != populations:
+            raise WriteUncertain("Assembly population changed during library update")
+        return last
+
     session.activate("schematic", expected_document_id=board_id, target_document_id=sid)
     if session.assembly_variant("schematic", sid) != previous:
         raise WriteFailed("Linked schematic and board have different active variants")
+    completed = False
     try:
         if previous:
             _select(session, sid, "")
         session.activate("board", expected_document_id=sid, target_document_id=board_id)
-        if session.assembly_variant("board", board_id):
-            raise WriteFailed("Default assembly variant did not propagate to PCB")
-        yield previous
+        _verify_selection(initial, read_default())
+        yield previous, last, read_default
+        completed = True
     finally:
         if previous:
             active = (session.context().get("active_document") or {}).get("document_id")
             if active != sid:
                 session.activate("schematic", expected_document_id=board_id, target_document_id=sid)
-            _select(session, sid, previous)
+            _restore(session, sid, board_id, previous)
             session.activate("board", expected_document_id=sid, target_document_id=board_id)
+        restored = session.snapshot(**guard)
         if (session.assembly_variant("board", board_id) != previous
-                or _populations(session.snapshot(**guard), previous) != populations):
+                or _populations(restored, previous) != populations):
             raise WriteUncertain("PCB did not return to the intended assembly variant and population")
+        if completed:
+            _verify_selection(last, restored)
 
 
 def expected_geometry(board, pins):

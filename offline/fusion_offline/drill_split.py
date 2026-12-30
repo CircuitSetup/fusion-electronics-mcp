@@ -21,8 +21,8 @@ def _partition(data, name, nominal):
     for i, line in enumerate(commands):
         if not line:
             continue
-        pattern = (r"M48|METRIC(?:,[LT]Z(?:,0+\.0+)?)?|T\d+C[\d.]+|%" if i <= header else
-                   r"T\d+|M30|M1[56]|G0?5|G90|ICI,OFF|(?:G0?[01])?[XY][XY+\-.\d]*(?:G85[XY+\-.\d]+)?")
+        pattern = (r"M48|FMAT,2|ICI,OFF|METRIC(?:,[LT]Z(?:,0+\.0+)?)?|T\d+C[\d.]+|%" if i <= header else
+                   r"T\d+|M30|M71|M1[56]|G0?5|G90|ICI,OFF|(?:G0?[01])?[XY][XY+\-.\d]*(?:G85[XY+\-.\d]+)?")
         if not re.fullmatch(pattern, line):
             raise ValueError(f"Unsupported combined drill command {line!r}")
     hits = []
@@ -57,7 +57,7 @@ def _partition(data, name, nominal):
             if kind == "PTH":
                 keep = i not in nonplated
             else:
-                keep = i in nonplated or re.fullmatch(r"T\d+|M30|G90|ICI,OFF", commands[i])
+                keep = i in nonplated or re.fullmatch(r"T\d+|M30|M71|G90|ICI,OFF", commands[i])
             if keep:
                 program.append(lines[i])
         filename = str(PurePosixPath(name).with_name(f"drill_{kind}.drl"))

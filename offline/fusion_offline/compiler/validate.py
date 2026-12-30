@@ -574,6 +574,8 @@ def _drill_spacing(root, rules):
         holes.append((a[0], b[0], slot.width, a, b))
     holes.sort()
     minimum = rule_mm(rules.get("mdDrill")) or 0.0
+    if not 0 <= minimum < math.inf:
+        raise ValueError("mdDrill must be a finite nonnegative spacing")
     largest_radius = max((hole[2] / 2 for hole in holes), default=0.0)
     violations = []
     for index, (_, right, drill, a, b) in enumerate(holes):

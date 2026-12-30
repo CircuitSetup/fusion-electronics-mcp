@@ -37,7 +37,7 @@ class CopperReviewTest(unittest.TestCase):
             for name in ("copper_top", "copper_bottom", "mask_top",
                          "mask_bottom", "silk_top", "profile"):
                 (folder / f"{name}.gbr").write_text(
-                    "%FSLAX24Y24*%\n%MOMM*%\nX0Y0D02*\nX200000Y0D01*\nX200000Y200000D01*\n"
+                    "%FSLAX24Y24*%\n%MOMM*%\n%ADD10C,0.1*%\nD10*\nX0Y0D02*\nX200000Y0D01*\nX200000Y200000D01*\n"
                     "X0Y200000D01*\nX0Y0D01*\nM02*\n", encoding="utf-8"
                 )
             for hits, aligned in (

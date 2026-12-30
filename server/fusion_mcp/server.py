@@ -6000,74 +6000,80 @@ def update_from_libraries(refresh_parts: list[str] | None = None,
             raise ValueError("Wrong PCB document for library update")
         if session.activate_target("board")["document_id"] != board_id:
             raise ValueError("PCB changed before library update")
-        with default_variant(session, board_id) as variant:
-            result = _update_from_libraries(refresh_parts, board_id, expected_footprints or {})
+        with default_variant(session, board_id) as (variant, original, read_default):
+            result = _update_from_libraries(refresh_parts, board_id, expected_footprints or {}, original, read_default)
         return dict(result, variant=variant)
 
 
-def _update_from_libraries(refresh_parts, board_id, expected_footprints):
+def _update_from_libraries(refresh_parts, board_id, expected_footprints, original, read_default):
     from fusion_offline import assembly
-    from .assembly import expected_geometry
+    from .assembly import check_command, expected_geometry, versions
     guard = {"expected_document_id": board_id}
     board_guard = dict(guard, target_document_id=board_id)
-
-    def snapshot(schematic=False):
-        return session.snapshot(schematic=schematic, editor="board", **board_guard)
 
     def attrs(sn):
         root = D.read_xml(sn.board_xml)
         return {e.get("name"): {a.get("name"): a.get("value") for a in e.iterfind("attribute")}
                 for e in root.iterfind(".//board/elements/element")}
-    original = snapshot(schematic=True)
     before = attrs(original)
     board = D.read_xml(original.board_xml)
     footprints = assembly.elements(board)
     expected = expected_geometry(footprints, expected_footprints)
-    parts = {p.get("name") for p in D.read_xml(original.sch_xml).iterfind(".//parts/part")}
-    if any(ref not in footprints or ref not in parts for ref in refresh_parts or []):
+    old = versions(original)
+    refs = set(refresh_parts or []) | expected.keys()
+    if any(ref not in footprints or ref not in old[1] for ref in refs):
         raise ValueError("Only refresh parts present on both board and schematic")
     update = session.bridge.call("update_libraries", guard, timeout=300)
-    if update.get("dialogs") or session.assembly_variant("board", board_id):
-        raise WriteUncertain("Unexpected dialog or assembly variant during UPDATE")
-    refreshed, unexpected = [], []
-    if refresh_parts:
-        snap = snapshot(schematic=True)
-        broot, sroot = D.read_xml(snap.board_xml), D.read_xml(snap.sch_xml)
-        els = {e.get("name"): e for e in broot.iterfind(".//board/elements/element")}
-        parts = {p.get("name"): p for p in sroot.iterfind(".//parts/part")}
-        for ref in refresh_parts:
-            e, p = els.get(ref), parts.get(ref)
-            if e is None or p is None:
-                raise ValueError(f"no part {ref!r} on the board and schematic")
-            spec = f"{p.get('deviceset')}{p.get('device') or ''}@{p.get('library')}"
-            mirrored = (e.get("rot") or "").startswith("M")
-            pre, post, visible = _layer_selection([24 if mirrored else 23], board_guard)
-            try:
-                res = session.run(f"{pre} REPLACE {C.q(spec)} {C.pt(float(e.get('x')), float(e.get('y')))}; {post}",
-                                  "board", **guard, timeout=300, check_dialogs=False,
-                                  answers=[(r"already present in this file and needs to be updated", "Yes")])
-            finally:
-                _restore_layers(board_id, post, visible)
-            if (res.get("batch") or {}).get("success") is False:
-                raise WriteFailed(f"Fusion rejected REPLACE for {ref}: {res['batch'].get('failed')}")
-            refreshed.append({"part": ref, "device": spec, "messages": res.get("messages")})
-            unexpected += [f"{d.get('title')}: {d.get('text')}"[:160] for d in res.get("dialogs") or []
-                           if not d.get("expected")]
-    final = snapshot()
+    check_command(update, "UPDATE", board_id)
+    final = read_default()
+    attempted = {}
+    for ref in refresh_parts or []:
+        broot, sroot = D.read_xml(final.board_xml), D.read_xml(final.sch_xml)
+        e = next((el for el in broot.findall(".//elements/element") if el.get("name") == ref), None)
+        p = next((part for part in sroot.findall(".//parts/part") if part.get("name") == ref), None)
+        if (e is None or p is None or e.get("library") != p.get("library")
+                or assembly.elements(broot)[ref][:-1] != footprints[ref][:-1]):
+            raise WriteUncertain(f"Part identity or placement changed before REPLACE for {ref}")
+        spec = f"{p.attrib['deviceset']}{p.get('device') or ''}@{p.attrib['library']}"
+        mirrored = footprints[ref][3][1]
+        pre, post, visible = _layer_selection([24 if mirrored else 23], board_guard)
+        try:
+            res = session.run(f"{pre} REPLACE {C.q(spec)} {C.pt(float(e.get('x')), float(e.get('y')))}; {post}",
+                              "board", **guard, timeout=300, check_dialogs=False,
+                              answers=[(r"already present in this file and needs to be updated", "Yes")])
+        finally:
+            _restore_layers(board_id, post, visible)
+        check_command(res, f"REPLACE for {ref}", board_id)
+        attempted[ref] = spec
+        final = read_default()
     after = attrs(final)
     observed = D.read_xml(final.board_xml)
     actual = assembly.elements(observed)
     if (assembly.routing(board) != assembly.routing(observed)
             or {r: row[:-1] for r, row in footprints.items()} != {r: row[:-1] for r, row in actual.items()}):
         raise WriteUncertain("PCB routing, placement or package identity changed during library update")
-    checks = {ref: ("unverified" if ref not in expected else
-                    "verified" if actual[ref][-1] == expected[ref] else "mismatch")
-              for ref in sorted(set(refresh_parts or []) | expected.keys())}
+    pinned = {footprints[ref][0] for ref in expected}
+    refs.update(r for r in actual if actual[r] != footprints[r] and actual[r][0] not in pinned)
+    new = versions(final)
+    checks, revisions, refreshed = {}, {}, []
+    for ref in sorted(refs):
+        prior, current = ([side.get(ref) for side in pair] for pair in (old, new))
+        status = ("unverified" if ref not in expected else
+                  "verified" if actual[ref][-1] == expected[ref] else "mismatch")
+        if any(v is not None for v in prior + current):
+            revisions[ref] = dict(before=prior, after=current)
+            if (not current[0] or current[0] != current[1]
+                    or any(not v.isdecimal() for v in prior + current if v is not None)
+                    or any(int(v) > int(current[0]) for v in prior if v is not None)):
+                status = "version_mismatch"
+        checks[ref] = status
+        if status == "verified" and ref in attempted and (prior != current or actual[ref] != footprints[ref]):
+            refreshed.append({"part": ref, "device": attempted[ref]})
     changed = {ref: {k: v for k, v in a.items() if before.get(ref, {}).get(k) != v}
                for ref, a in after.items() if a != before.get(ref)}
-    ok = not unexpected and bool(checks) and all(value == "verified" for value in checks.values())
+    ok = bool(checks) and all(value == "verified" for value in checks.values())
     out = {"ok": ok, "footprints": checks, "parts_changed": len(changed), "changes": changed, "refreshed": refreshed,
-           "unexpected_dialogs": unexpected}
+           "unexpected_dialogs": [], "library_versions": revisions}
     try:
         els3d = session.bridge.call("elements3d", guard, timeout=60)["elements"]
         out["models"] = {e["name"]: e["package3d"] for e in els3d}
@@ -6075,7 +6081,7 @@ def _update_from_libraries(refresh_parts, board_id, expected_footprints):
     except Exception as ex:                      # add-in older than 0.13
         out["models"] = f"not readable: {ex}"[:200]
     out["next"] = ("push_3d to bring the change into the 3D PCB" if ok else
-                   "Verify the exported pads against pinned libraries before continuing.")
+                   "Check the board and schematic library versions and verify exported pads against pinned libraries before continuing.")
     return out
 
 

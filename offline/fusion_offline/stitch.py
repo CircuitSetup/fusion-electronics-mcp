@@ -145,32 +145,51 @@ def segments_intersect(a, b, c, d):
     return cross(a, b, c)*cross(a, b, d) <= 1e-20 and cross(c, d, a)*cross(c, d, b) <= 1e-20
 
 
-def _restrict_polygon(polygon, stack, source_ref=None, transform=lambda x, y: (x, y), mirror=False, *, checkpoint=None):
-    try:
-        points = tuple(transform(float(v.attrib['x']), float(v.attrib['y'])) for v in polygon.findall('vertex'))
-        half = float(polygon.get('width', '0')) / 2
-        if any(float(v.get('curve', '0')) != 0 for v in polygon.findall('vertex')):
-            raise ValueError('curved restrict polygons are not supported')
+def polygon_points(polygon, transform=lambda x, y: (x, y), *, checkpoint=None):
+    """One simple straight outline. Fusion stores both source vertices and a closed contour."""
+    def vertices(group):
+        if any(v.tag != 'vertex' or set(v.attrib) - {'x', 'y', 'curve'} or len(v)
+               or float(v.get('curve', '0')) != 0 for v in group):
+            raise ValueError('unsupported or curved polygon segments')
+        return tuple((float(v.attrib['x']), float(v.attrib['y'])) for v in group)
+
+    if polygon.tag == 'polygonshape':
+        if ([c.tag for c in polygon] != ['polygonoutlineobjects', 'polygonoutlinesegments']
+                or any(c.attrib for c in polygon)):
+            raise ValueError('unsupported native outline or apertures')
+        points = vertices(polygon[0])
+        if not points or points[0] == points[-1] or vertices(polygon[1]) != points + points[:1]:
+            raise ValueError('native outline must be a single matching closed contour')
+    else:
+        points = vertices(polygon)
         if points and points[0] == points[-1]:
             points = points[:-1]
-        if (len(points) < 3 or len(set(points)) != len(points) or half < 0
-                or not all(math.isfinite(n) for p in points for n in p) or not math.isfinite(half)):
-            raise ValueError('invalid restrict vertices or width')
-        area2 = sum(a[0]*b[1]-b[0]*a[1] for a, b in zip(points, points[1:]+points[:1]))
-        if abs(area2) < 1e-10:
-            raise ValueError('restrict polygon has no area')
-        edges = list(zip(points, points[1:]+points[:1]))
-        checked = 0
-        for i, (a, b) in enumerate(edges):
-            for j in range(i+2, len(edges)):
-                if i == 0 and j == len(edges)-1:
-                    continue
-                if checkpoint:
-                    if checked % 64 == 0:
-                        checkpoint()
-                    checked += 1
-                if segments_intersect(a, b, *edges[j]):
-                    raise ValueError('restrict polygon intersects itself')
+    points = tuple(transform(*p) for p in points)
+    if len(points) < 3 or len(set(points)) != len(points) or not all(math.isfinite(n) for p in points for n in p):
+        raise ValueError('invalid polygon vertices')
+    edges = list(zip(points, points[1:]+points[:1]))
+    if abs(sum(a[0]*b[1]-b[0]*a[1] for a, b in edges)) < 1e-10:
+        raise ValueError('polygon has no area')
+    checked = 0
+    for i, (a, b) in enumerate(edges):
+        for j in range(i+2, len(edges)):
+            if i == 0 and j == len(edges)-1:
+                continue
+            if checkpoint:
+                if checked % 64 == 0:
+                    checkpoint()
+                checked += 1
+            if segments_intersect(a, b, *edges[j]):
+                raise ValueError('polygon intersects itself')
+    return points
+
+
+def _restrict_polygon(polygon, stack, source_ref=None, transform=lambda x, y: (x, y), mirror=False, *, checkpoint=None):
+    try:
+        points = polygon_points(polygon, transform, checkpoint=checkpoint)
+        half = float(polygon.get('width', '0')) / 2
+        if not 0 <= half < math.inf:
+            raise ValueError('invalid restrict width')
         layer = int(polygon.attrib['layer'])
         layers = _restrict_layers(layer, stack, mirror, polygon.get("restrictlayers"))
     except (ValueError, KeyError, TypeError) as error:
@@ -198,8 +217,8 @@ def _restrict_layers(layer, stack, mirror=False, mask=None):
 def _restrict_shape(shape, stack, source_ref=None, transform=lambda x, y: (x, y), mirror=False, *, checkpoint=None):
     """Normalize supported native filled outlines without changing the exported XML."""
     try:
-        polygon = ET.Element('polygon', layer=shape.attrib['layer'])
         if shape.tag == 'rectangle':
+            polygon = ET.Element('polygon', layer=shape.attrib['layer'])
             if (shape.get('rot', 'R0') != 'R0' or len(shape)
                     or set(shape.attrib) - {'x1', 'y1', 'x2', 'y2', 'layer', 'rot', 'restrictlayers'}):
                 raise ValueError('rotated or nested restrict rectangles are unsupported')
@@ -209,20 +228,9 @@ def _restrict_shape(shape, stack, source_ref=None, transform=lambda x, y: (x, y)
             for x, y in ((x1, y1), (x2, y1), (x2, y2), (x1, y2)):
                 ET.SubElement(polygon, 'vertex', x=str(x), y=str(y))
         else:
-            if ([c.tag for c in shape] != ['polygonoutlineobjects', 'polygonoutlinesegments']
-                    or set(shape.attrib) - {'layer', 'restrictlayers'}):
+            if shape.tag != 'polygonshape' or set(shape.attrib) - {'layer', 'restrictlayers'}:
                 raise ValueError('unsupported native restrict outline or apertures')
-            objects, segments = list(shape)
-            if any(v.tag != 'vertex' or set(v.attrib) - {'x', 'y', 'curve'} or len(v)
-                   for group in (objects, segments) for v in group):
-                raise ValueError('unsupported native restrict outline segments')
-            def vertices(group):
-                return [(float(v.attrib['x']), float(v.attrib['y']), float(v.get('curve', '0'))) for v in group]
-            points, closed = vertices(objects), vertices(segments)
-            if not points or closed != points + points[:1]:
-                raise ValueError('native restrict outline must be a single matching closed contour')
-            for vertex in objects:
-                ET.SubElement(polygon, 'vertex', vertex.attrib)
+            polygon = shape
         obstacle = _restrict_polygon(polygon, stack, source_ref, transform, mirror, checkpoint=checkpoint)
         mask = shape.get('restrictlayers')
         if shape.tag == 'polygonshape' and mask is None and obstacle.restrict_layer != 43:

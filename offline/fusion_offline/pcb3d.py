@@ -2,7 +2,7 @@
 from collections import Counter
 import math
 
-from . import design, eagle, footprints, gerbers
+from . import design, eagle, gerbers
 
 
 def _finite(values, count):
@@ -28,10 +28,7 @@ def compare(root, occurrences, cylinders):
     """Check XY, both in-plane axes and side, plus one cylinder per bore or slot end."""
     board = root.find("./drawing/board")
     elements = board.findall("elements/element")
-    packages = footprints.packages(board)
-    if (len(packages) != len(board.findall("libraries/library/packages/package"))
-            or any((el.get("library"), el.get("package")) not in packages for el in elements)):
-        raise ValueError("Incomplete package geometry in board")
+    nominal, _ = gerbers.design_holes(root, design=design.parse_board_design(root))
     poses = {o["ref"]: o["matrix"] for o in occurrences}
     if (len(poses) != len(occurrences) or len({el.attrib["name"] for el in elements}) != len(elements)
             or any(not ref for ref in poses)):
@@ -65,7 +62,6 @@ def compare(root, occurrences, cylinders):
     for ref in poses:
         record("occurrences", ref, "extra")
 
-    nominal, _ = gerbers.design_holes(root, design=design.parse_board_design(root))
     expected = [("round_holes", owner, [(x, y, d)])
                 for owner, (d, x, y) in zip(nominal.owners, nominal.holes, strict=True)]
     expected.extend(("slots", slot.source, [(*slot.start, slot.width), (*slot.end, slot.width)])
