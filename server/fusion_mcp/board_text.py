@@ -1,6 +1,7 @@
 """Plan EAGLE PCB text changes and verify exported drawings without a Fusion session."""
 import math
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 
 from fusion_offline import footprints, land_pattern
 from fusion_offline.compiler.canonical import eagle_xml_bytes
@@ -24,7 +25,7 @@ def read_board(path):
         data = _read_local_file(path, _MAX_XML_BYTES)
     except OSError as error:
         raise ValueError(str(error)) from error
-    if path.lower().endswith(".fbrd"):
+    if str(path).lower().endswith(".fbrd"):
         data = read_fusion_xml(data, "board")
     _validate_source_xml(data, path)
     return data
@@ -130,6 +131,7 @@ def check_pin_labels(xml, labels):
 def _select(board, targets):
     selected = {}
     variant = selected_variant(board)
+    variants = {v.attrib["name"] for v in board.findall("variantdefs/variantdef")}
     unpopulated = []
     for target in targets:
         if set(target) == {"ref", "label"}:
@@ -142,7 +144,12 @@ def _select(board, targets):
             node = matches[0]
             _xy(node)
             layer, pick = _layer(int(node.attrib["layer"])), C.q(f"{ref}>{label}")
-            if not population(element, variant):
+            overrides = element.findall("variant")
+            if any(v.get("name") not in variants for v in overrides):
+                raise ValueError(f"Undeclared assembly variant on {ref}")
+            # A value-only override is insufficient evidence to pick a default DNP label.
+            enabled = any(v.get("name") == variant and v.get("populate") == "yes" for v in overrides)
+            if not population(element, variant) or (not population(element, "") and not enabled):
                 unpopulated.append(f"{ref}>{label}")
         elif set(target) == {"text", "x_mm", "y_mm", "layer"}:
             layer = _layer(target["layer"])
@@ -157,7 +164,7 @@ def _select(board, targets):
         raise ValueError("provide at least one text target")
     blocked = None
     if unpopulated:
-        blocked = (f"Assembly variant {variant or '(default)'!r} excludes {', '.join(unpopulated)} "
+        blocked = (f"Assembly variant {variant or '(default)'!r} cannot confirm population of {', '.join(unpopulated)} "
                    "(populate=no). Fusion can silently skip these labels. Edit them offline.")
     return selected, blocked
 
@@ -174,10 +181,53 @@ def _normalized(root):
     return ET.canonicalize(ET.tostring(root))
 
 
+def _size_matches(original, actual, requested):
+    error = abs(actual - requested)
+    return actual == requested or (actual > 0 and error <= .0001 and error < abs(original - requested))
+
+
+def style_edits(before_xml, after_xml, changes):
+    """Identify remaining undoable style fields, including a pick on the wrong text."""
+    def state(xml):
+        if not xml:
+            raise ValueError("Missing board export")
+        root = ET.fromstring(xml)
+        texts = root.findall("./drawing/board/plain/text")
+        texts.extend(a for a in root.iterfind("./drawing/board/elements/element/attribute[@x][@y]")
+                     if a.get("name") in ("NAME", "VALUE"))
+        fields = {}
+        for i, node in enumerate(texts):
+            if "font" in changes:
+                fields[i, "font"] = node.attrib.pop("font", "proportional").casefold()
+                fields[i, "fontFamily"] = node.attrib.pop("fontFamily", "").casefold()
+            if "size" in changes and "size" in node.attrib:
+                fields[i, "size"] = float(node.attrib.pop("size"))
+        return _normalized(root), fields
+
+    layout, before = state(before_xml)
+    current, after = state(after_xml)
+    if current != layout or before.keys() != after.keys():
+        raise ValueError("PCB data or editor settings changed outside the text styles. Inspect before undoing")
+    edits = set()
+    for (i, key), value in after.items():
+        if value == before[i, key]:
+            continue
+        if key == "size":
+            matched = _size_matches(before[i, key], value, float(changes[key]))
+        elif key == "fontFamily" and key not in changes:
+            matched = not value and before[i, "font"] == "custom" and after[i, "font"] == changes["font"].casefold()
+        else:
+            matched = value == changes[key].casefold()
+        if not matched:
+            raise ValueError(f"Unrelated {key} change. Inspect the PCB before undoing")
+        edits.add((i, key, value))
+    return edits
+
+
 def plan(xml, targets, changes):
     root = ET.fromstring(xml)
     board = root.find("./drawing/board")
-    if board is None:
+    if root.tag != "eagle" or board is None:
         raise ValueError("expected an EAGLE PCB")
     planned, blocked = _select(board, targets)
     by_layer = {}
@@ -206,7 +256,7 @@ def plan(xml, targets, changes):
                     node.set("fontFamily", original.get("fontFamily"))
                 for key, value in changes.items():
                     if key == "size":
-                        matched = math.isclose(float(node.attrib[key]), float(value), rel_tol=0, abs_tol=.0001)
+                        matched = _size_matches(float(original.attrib[key]), float(node.attrib[key]), float(value))
                     else:
                         default = "proportional" if key == "font" else ""
                         matched = node.get(key, default).casefold() == value.casefold()
@@ -239,6 +289,17 @@ def apply_text_style(xml, targets, *, font=None, font_family=None, size_mm=None)
         for key, value in changes.items():
             node.set(key, value.lower() if key == "font" else value)
     edited = eagle_xml_bytes(root, xml)
+    # ElementTree omits comments and processing instructions after the root.
+    if not xml.rstrip().endswith(b"</eagle>"):
+        parser = expat.ParserCreate("UTF-8")
+
+        def preserve_tail(name):
+            nonlocal edited
+            if name == "eagle":
+                edited = edited.removesuffix(b"\n") + xml[xml.index(b">", parser.CurrentByteIndex) + 1:]
+
+        parser.EndElementHandler = preserve_tail
+        parser.Parse(xml, True)
     ok, detail = verify(edited)
     if not ok:
         raise ValueError(detail)

@@ -3670,6 +3670,7 @@ def set_text_style(targets: list[BoardTextTarget | BoardLabelTarget], font_famil
     write. No parts are smashed and no package text or population settings are edited.
     """
     import hashlib
+    from fusion_offline.eagle import selected_variant
 
     if not targets:
         raise ValueError("provide at least one text target")
@@ -3684,19 +3685,23 @@ def set_text_style(targets: list[BoardTextTarget | BoardLabelTarget], font_famil
     commands, verify_xml, blocked = board_text.plan(snap.board_xml, targets, changes)
     if blocked:
         raise WriteFailed(f"{blocked} Nothing was written.")
+    variant = (selected_variant(D.read_xml(snap.board_xml).find("./drawing/board"))
+               if any("label" in target for target in targets) else None)
+
+    def check_variant():
+        if variant is not None and session.assembly_variant("board", doc_id) != variant:
+            raise WriteFailed("The native assembly variant differs from the planned board export")
 
     def verify(before, after):
-        ok, detail = verify_xml(after.board_xml)
-        if not ok and before.board_xml != after.board_xml:
-            # Grid and visibility are outside the PCB and do not create an undo step.
-            old = D.read_xml(before.board_xml).find("./drawing/board")
-            new = D.read_xml(after.board_xml).find("./drawing/board")
-            if ET.tostring(old) == ET.tostring(new):
-                raise WriteUncertain("Only editor settings changed. Inspect the grid and visible layers")
-        return ok, detail
+        check_variant()
+        return verify_xml(after.board_xml)
+
+    def undo_fields(before, after):
+        return board_text.style_edits(before.board_xml, after.board_xml, changes)
 
     _, detail = session.verified_write("board", commands, verify,
                                        schematic=False, expected_document_id=doc_id, expected_target_document_id=doc_id,
+                                       before_dispatch=check_variant, undo_fields=undo_fields,
                                        expected_board_sha256=hashlib.sha256(snap.board_xml).hexdigest())
     return {"ok": True, "count": len(targets), "detail": detail}
 

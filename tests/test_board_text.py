@@ -42,6 +42,27 @@ PINS = [dict(ref="J1", pad="3", net="GND", text="GND", layer=22, dx_mm=2, dy_mm=
         dict(ref="J1", pad="7", net="VCC", text="+", layer="bottom_silk", dx_mm=2, dy_mm=0)]
 
 
+class TextBridge(FakeBridge):
+    def __init__(self, before=BOARD, *, variants=("", ""), **receipt):
+        super().__init__()
+        self.xml = self.result = self.restored = before
+        self.variants = iter(variants)
+        self.receipt = {"grouped": True, **receipt}
+
+    def call(self, op, args=None, **kwargs):
+        if op == "run_bundled_ulp":
+            return {"document_id": args["expected_document_id"], "editor": "board",
+                    "data": {"editor": "board", "complete": True, "variant": next(self.variants)}}
+        if op == "run":
+            self.ran.append(args["commands"])
+            if args["commands"] == "UNDO;":
+                self.xml = self.restored
+                return {"raw": ""}
+            self.xml = self.result
+            return self.receipt
+        return super().call(op, args, **kwargs)
+
+
 class BoardTextTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(S.session, "bridge", object()))
@@ -95,16 +116,7 @@ class BoardTextTest(unittest.TestCase):
                 self.assertFalse(result["verified"], result)
 
     def test_live_tool_and_offline_plan_agree_and_undo_a_wrong_pick(self):
-        class TextBridge(FakeBridge):
-            def call(self, op, args=None, **kwargs):
-                if op == "run":
-                    self.ran.append(args["commands"])
-                    self.xml = BOARD if args["commands"] == "UNDO;" else self.result
-                    return {"grouped": True}
-                return super().call(op, args, **kwargs)
-
-        bridge = TextBridge()
-        bridge.xml = BOARD
+        bridge = TextBridge(variants=("",) * 4)
         args = dict(targets=[BOTTOM, VALUE], font="fixed", size_mm=1.5)
         plan = S.plan_text_style(str(self.source), **args)
         self.assertIn("CHANGE SIZE 1.5 'J1>VALUE';", plan["commands"])
@@ -128,8 +140,9 @@ class BoardTextTest(unittest.TestCase):
                 commands = args["commands"]
                 self.ran.append(commands)
                 if commands.startswith("GRID MM"):
-                    self.xml = BOARD.replace(b'unit="mil"', b'unit="mm"')
-                    if index == 2:
+                    if grid_changed:
+                        self.xml = self.xml.replace(b'unit="mil"', b'unit="mm"')
+                    if layers_changed:
                         self.xml = self.xml.replace(b'visible="no"', b'visible="yes"')
                     failed = load_addin().validate(commands)[index]
                     return {"grouped": True, "batch": {"success": False, "started": index + 1,
@@ -138,7 +151,12 @@ class BoardTextTest(unittest.TestCase):
                     self.xml = BOARD
                 return {"raw": ""}
 
-        for index, cleanup in [(1, "GRID LAST;"), (2, "DISPLAY LAST; GRID LAST;"), (2, None)]:
+        for index, grid_changed, layers_changed, cleanup in [
+            (0, True, False, "GRID LAST;"), (1, True, False, "GRID LAST;"),
+            (1, False, True, "DISPLAY LAST;"), (2, True, True, "DISPLAY LAST; GRID LAST;"),
+            (3, True, True, "DISPLAY LAST; GRID LAST;"), (4, True, False, "GRID LAST;"),
+            (2, True, True, None),
+        ]:
             bridge = Stopped()
             bridge.xml = BOARD
             with self.subTest(index=index, cleanup=cleanup), patch.object(S, "session", Session(bridge)):
@@ -148,6 +166,133 @@ class BoardTextTest(unittest.TestCase):
                 if cleanup:
                     self.assertEqual(bridge.ran[1:], [cleanup])
                     self.assertEqual(bridge.xml, BOARD)
+
+    def test_stopped_batch_cannot_toggle_already_restored_settings(self):
+        failed = {"index": 2, "command": "CHANGE FONT PROPORTIONAL (12 21)"}
+        bridge = TextBridge(batch={"success": False, "started": 3, "failed": failed})
+        with patch.object(S, "session", Session(bridge)), self.assertRaisesRegex(ToolError, "Nothing was changed"):
+            S.set_text_style([BOTTOM], font="proportional")
+        self.assertEqual(len(bridge.ran), 1)
+
+    def test_missing_view_evidence_is_not_a_reason_to_toggle_settings(self):
+        failed = {"index": 2, "command": "CHANGE FONT PROPORTIONAL (12 21)"}
+        for missing in [b'<grid distance="50" unit="mil" altdistance="5"/>',
+                        b'<layer number="22" name="bPlace" visible="no"/>']:
+            bridge = TextBridge(batch={"success": False, "started": 3, "failed": failed})
+            bridge.result = BOARD.replace(missing, b"")
+            with self.subTest(missing=missing), patch.object(S, "session", Session(bridge)):
+                with self.assertRaisesRegex(ToolError, "before retrying"):
+                    S.set_text_style([BOTTOM], font="proportional")
+                self.assertEqual(len(bridge.ran), 1)
+
+    def test_contradictory_native_batch_cannot_succeed_restore_or_undo(self):
+        failed = {"index": 2, "command": "CHANGE FONT PROPORTIONAL (12 21)"}
+        for batch in (dict(success=True, started=2), dict(success=True, started=5, failed=failed),
+                      dict(success=False, started=2, failed=failed),
+                      dict(success=False, started=3, failed=dict(failed, command="CHANGE FONT FIXED (12 21)")),
+                      dict(success=False, started=3, failed=None)):
+            bridge = TextBridge(batch=batch)
+            bridge.result = BOARD.replace(b'font="vector" rot="MR0"', b'rot="MR0"')
+            with self.subTest(batch=batch), patch.object(S, "session", Session(bridge)):
+                with self.assertRaisesRegex(ToolError, "before retrying"):
+                    S.set_text_style([BOTTOM], font="proportional")
+                self.assertEqual(len(bridge.ran), 1)
+
+    def test_contradictory_editor_or_operation_status_cannot_verify_or_undo(self):
+        for receipt in [dict(editor="schematic"), dict(document_id="other"), dict(ok=False), dict(grouped=None),
+                        dict(dialogs=[None]), dict(messages=[None])]:
+            bridge = TextBridge(**receipt)
+            bridge.result = BOARD.replace(b'font="vector" rot="MR0"', b'rot="MR0"')
+            with self.subTest(receipt=receipt), patch.object(S, "session", Session(bridge)):
+                with self.assertRaisesRegex(ToolError, "before retrying"):
+                    S.set_text_style([BOTTOM], font="proportional")
+                self.assertEqual(len(bridge.ran), 1)
+
+    def test_failure_before_the_first_change_cannot_claim_a_style_edit(self):
+        bridge = TextBridge(batch=dict(success=False, started=2, failed=dict(index=1, command="DISPLAY NONE 22")))
+        bridge.result = BOARD.replace(b'font="vector" rot="MR0"', b'rot="MR0"')
+        with patch.object(S, "session", Session(bridge)), self.assertRaisesRegex(ToolError, "before retrying"):
+            S.set_text_style([BOTTOM], font="proportional")
+        self.assertEqual(len(bridge.ran), 1)
+
+    def test_no_undo_for_serialization_only_or_unrelated_changes(self):
+        default = BOARD.replace(b'rot="MR0">+', b'font="proportional" rot="MR0">+')
+        for result in [default, default.replace(b'unit="mil"', b'unit="mm"'),
+                       BOARD.replace(b'x="-1"', b'x="-2"'),
+                       BOARD.replace(b'font="vector">&gt;NAME', b'font="fixed">&gt;NAME'),
+                       BOARD.replace(b'font="vector">GND', b'font="fixed">GND'),
+                       BOARD.replace(b'smashed="yes"', b'smashed="yes" populate="no"')]:
+            bridge = TextBridge()
+            bridge.result = result
+            with self.subTest(result=result[:60]), patch.object(S, "session", Session(bridge)):
+                with self.assertRaises(ToolError):
+                    S.set_text_style([BOTTOM], font="proportional")
+                self.assertNotIn("UNDO;", bridge.ran)
+
+    def test_wrong_standalone_pick_is_still_reverted(self):
+        bridge = TextBridge()
+        bridge.result = BOARD.replace(b'font="vector">GND', b'>GND', 1)
+        with patch.object(S, "session", Session(bridge)), self.assertRaisesRegex(ToolError, "undone"):
+            S.set_text_style([BOTTOM], font="proportional")
+        self.assertEqual(bridge.ran[1:], ["UNDO;"])
+        self.assertEqual(bridge.xml, BOARD)
+
+    def test_same_document_edit_after_readback_prevents_automatic_undo(self):
+        class Concurrent(TextBridge):
+            def call(self, op, args=None, **kwargs):
+                reply = super().call(op, args, **kwargs)
+                if op == "export" and len(self.ran) == 1:
+                    self.xml = self.xml.replace(b'x="-1"', b'x="-2"')
+                return reply
+
+        bridge = Concurrent()
+        bridge.result = BOARD.replace(b'font="vector" rot="MR0"', b'font="fixed" rot="MR0"')
+        with patch.object(S, "session", Session(bridge)), self.assertRaisesRegex(ToolError, "before retrying"):
+            S.set_text_style([BOTTOM], font="fixed", size_mm=2)
+        self.assertNotIn("UNDO;", bridge.ran)
+        self.assertIn(b'x="-2"', bridge.xml)
+
+    def test_dialog_on_a_verified_noop_cannot_undo_the_previous_edit(self):
+        bridge = TextBridge(dialogs=[dict(expected=False, title="Warning")])
+        bridge.result = BOARD.replace(b'rot="MR0">+', b'font="proportional" rot="MR0">+')
+        with patch.object(S, "session", Session(bridge)), self.assertRaises(ToolError):
+            S.set_text_style([BOTTOM], font="vector")
+        self.assertNotIn("UNDO;", bridge.ran)
+
+    def test_ungrouped_partial_edit_never_undoes_past_the_last_style_change(self):
+        partial = BOARD.replace(b'font="vector" rot="MR0"', b'font="fixed" rot="MR0"')
+        for restored in [BOARD.replace(b'rot="MR0">+', b'font="proportional" rot="MR0">+'),
+                         BOARD.replace(b'unit="mil"', b'unit="mm"'), partial]:
+            bridge = TextBridge(grouped=False)
+            bridge.result, bridge.restored = partial, restored
+            with self.subTest(restored=restored[:60]), patch.object(S, "session", Session(bridge)):
+                with self.assertRaises(ToolError):
+                    S.set_text_style([BOTTOM], font="fixed", size_mm=2)
+                self.assertEqual(bridge.ran.count("UNDO;"), 1)
+
+    def test_ungrouped_rollback_can_continue_while_each_step_removes_a_style_edit(self):
+        class TwoSteps(TextBridge):
+            def call(self, op, args=None, **kwargs):
+                if op == "run" and args["commands"] == "UNDO;":
+                    self.restored = partial if len(self.ran) == 1 else BOARD
+                return super().call(op, args, **kwargs)
+
+        bridge = TwoSteps(grouped=False)
+        partial = BOARD.replace(b'font="vector" rot="MR0"', b'font="fixed" rot="MR0"')
+        bridge.result = partial.replace(b'size="1" font="fixed"', b'size="2" font="fixed"')
+        with patch.object(S, "session", Session(bridge)), self.assertRaisesRegex(ToolError, "undone"):
+            S.set_text_style([BOTTOM, NAME], font="fixed", size_mm=2)
+        self.assertEqual(bridge.ran[1:], ["UNDO;", "UNDO;"])
+        self.assertEqual(bridge.xml, BOARD)
+
+    def test_recorded_multistep_undo_stops_when_only_export_spelling_differs(self):
+        bridge = TextBridge(grouped=False)
+        bridge.result = BOARD.replace(b'font="vector" rot="MR0"', b'font="fixed" rot="MR0"')
+        bridge.restored = BOARD.replace(b'rot="MR0">+', b'font="proportional" rot="MR0">+')
+        with patch.object(S, "session", Session(bridge)):
+            S.set_text_style([BOTTOM], font="fixed", size_mm=1)
+            self.assertEqual(S.session.undo_call("board"), {"undo_steps": 1})
+            self.assertEqual(bridge.ran.count("UNDO;"), 1)
 
     def test_switch_from_custom_accepts_dropped_family_but_not_a_different_family(self):
         self.source.write_bytes(BOARD.replace(b'font="vector" rot="MR0"', b'font="custom" fontFamily="Arial" rot="MR0"'))
@@ -163,6 +308,26 @@ class BoardTextTest(unittest.TestCase):
         result = S.plan_text_style(str(self.source), [dict(BOTTOM, text="+", y_mm=19)], size_mm=2,
                                    readback_path=str(self.after))
         self.assertTrue(result["verified"], result)
+
+    def test_height_rounding_must_get_closer_to_the_requested_size(self):
+        for size, expected in [("1", False), ("0.99999", False), ("1.00004", True)]:
+            self.after.write_bytes(BOARD.replace(b'size="1" font="vector" rot="MR0"',
+                                                 f'size="{size}" font="vector" rot="MR0"'.encode()))
+            result = S.plan_text_style(str(self.source), [BOTTOM], size_mm=1.00005, readback_path=str(self.after))
+            self.assertEqual(result["verified"], expected, size)
+
+    def test_offline_copy_preserves_document_metadata_and_accepts_path_objects(self):
+        from fusion_mcp import board_text
+
+        header = b'<?xml version="1.0"?>\n<!DOCTYPE eagle SYSTEM "eagle.dtd">\n<!-- prior -->\n'
+        footer = b'\n<!-- trailing comment -->\n<?proc metadata?>\n'
+        self.source.write_bytes(header + BOARD.replace(b"<drawing>", b"<drawing><!-- inside -->") + footer)
+        xml = board_text.read_board(self.source)
+        edited = board_text.apply_text_style(xml, [BOTTOM], font="fixed")
+        self.assertTrue(edited.startswith(header))
+        self.assertIn(b"<!-- inside -->", edited)
+        self.assertTrue(edited.endswith(footer))
+        self.assertEqual(self.source.read_bytes(), xml)
 
     def test_coordinate_pick_cannot_overlap_an_attribute_origin(self):
         self.source.write_bytes(BOARD.replace(b'x="10" y="17" layer="26"', b'x="12" y="21" layer="22"'))
@@ -207,6 +372,46 @@ class BoardTextTest(unittest.TestCase):
             self.after.write_bytes(edited.replace(old, new))
             self.assertFalse(S.plan_text_style(str(self.source), targets, font="proportional",
                                               readback_path=str(self.after))["verified"])
+
+    def test_smashed_labels_require_the_native_variant_to_match_before_and_after(self):
+        xml = BOARD.replace(b"<board>", b'<board><variantdefs><variantdef name="BARE"/>'
+                            b'<variantdef name="FULL" current="yes"/></variantdefs>').replace(
+                                b"</element>", b'<variant name="BARE" populate="no"/></element>')
+        for source, variants, runs in [
+            (xml, ("BARE",), 0), (xml.replace(b' current="yes"', b''), ("BARE",), 0),
+            (xml, ("FULL", "BARE"), 1), (xml, ("FULL", "FULL"), 1),
+        ]:
+            bridge = TextBridge(source, variants=variants)
+            bridge.result = source.replace(b'font="vector" rot="MR90"/>', b'rot="MR90"/>')
+            with self.subTest(variants=variants, current=source == xml), patch.object(S, "session", Session(bridge)):
+                if "BARE" in variants:
+                    with self.assertRaisesRegex(ToolError, "variant"):
+                        S.set_text_style([VALUE], font="proportional")
+                else:
+                    self.assertTrue(S.set_text_style([VALUE], font="proportional")["ok"])
+                self.assertEqual(len(bridge.ran), runs)
+                self.assertNotIn("UNDO;", bridge.ran)
+
+    def test_ambiguous_or_undeclared_dnp_override_never_enables_a_live_write(self):
+        base = BOARD.replace(b"<board>", b'<board><variantdefs><variantdef name="BARE" current="yes"/>'
+                             b'</variantdefs>').replace(b'smashed="yes"', b'smashed="yes" populate="no"')
+        for override in (b'<variant name="BARE" value="alternate"/>',
+                         b'<variant name="BARE" populate="yes"/><variant name="bare" populate="no"/>'):
+            bridge = TextBridge(base.replace(b"</element>", override + b"</element>"), variants=("BARE",))
+            with self.subTest(override=override), patch.object(S, "session", Session(bridge)):
+                with self.assertRaisesRegex(ToolError, "J1"):
+                    S.set_text_style([BOTTOM, NAME], font="proportional")
+                self.assertEqual(bridge.ran, [])
+
+    def test_explicit_active_population_override_can_enable_a_default_dnp_label(self):
+        xml = BOARD.replace(b"<board>", b'<board><variantdefs><variantdef name="FULL" current="yes"/>'
+                            b'</variantdefs>').replace(b'smashed="yes"', b'smashed="yes" populate="no"')
+        bridge = TextBridge(xml.replace(b"</element>", b'<variant name="FULL" populate="yes"/></element>'),
+                            variants=("FULL", "FULL"))
+        bridge.result = bridge.xml.replace(b'font="vector" rot="MR90"/>', b'rot="MR90"/>')
+        with patch.object(S, "session", Session(bridge)):
+            self.assertTrue(S.set_text_style([VALUE], font="proportional")["ok"])
+        self.assertEqual(len(bridge.ran), 1)
 
     def test_rejects_invalid_or_ambiguous_selections_before_writing(self):
         with self.assertRaises(ToolError):

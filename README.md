@@ -192,7 +192,11 @@ check_pin_labels(after_path, [
 
 The first call previews commands. The second checks the exported drawing for only the requested style changes. An omitted font means proportional. On the active PCB, `set_text_style(targets, font="proportional")` applies the batch and checks a fresh export. Other choices include `font="vector"`, `font="fixed"`, or a Custom `font_family`. Supply `size_mm` to change height. Use `label="VALUE"` for a smashed value.
 
-Fusion can silently skip labels on parts excluded from the active assembly variant. If any targeted label is unpopulated, the live tool refuses the whole batch before writing. The offline plan names those labels in `live_blocked` and withholds the commands. To produce verified `.brd` XML bytes in memory while preserving the variant and population flags, use the Python helper.
+Fusion can silently skip labels on parts excluded from the active assembly variant. For smashed labels the live tool checks Fusion's active variant against the export before dispatch and during verification. An unpopulated target blocks the whole batch. A default DNP part needs an explicit `populate="yes"` override for the active variant. The offline plan names blocked labels in `live_blocked` and withholds the commands.
+
+Automatic rollback requires evidence of a text style edit. If the board, variant or editor settings drift, inspect the PCB before retrying. A multi-step rollback stops if an undo fails to reduce the remaining style changes.
+
+To produce verified `.brd` XML bytes in memory while preserving the variant and population flags, use the Python helper.
 
 ```python
 from fusion_mcp.board_text import apply_text_style, read_board
