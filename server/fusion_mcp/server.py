@@ -17,7 +17,7 @@ import math
 import re
 import os
 import time
-from typing import Any, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -27,6 +27,7 @@ from fusion_offline import bompnp, design as D, review as review_rules, si
 
 from . import PROJECT_URL, __version__
 
+from . import board_text
 from . import commands as C
 from . import staleness
 from . import dialogs
@@ -2052,7 +2053,7 @@ def _place_added_part(session, snapshot, plan):
     target = C.q(f"{ref}>NAME")
     commands = [C.move_part(ref, *plan["at"])]
     font = label.get("font", "proportional").upper()
-    if font not in ("VECTOR", "PROPORTIONAL", "FIXED"):
+    if font not in board_text.BUILTIN_FONTS:
         raise ValueError(f"{ref}: unsupported PCB reference label font {font}")
     bound = element.find("attribute[@name='NAME']") is not None or (package is not None and any(
         (node.text or "").strip().upper() == ">NAME" for node in package.findall("text")))
@@ -3560,7 +3561,7 @@ def set_board_outline(width_mm: float, height_mm: float, x0_mm: float = 0.0, y0_
     return {"ok": True, "detail": detail, "size_mm": [width_mm, height_mm]}
 
 
-_SILK = {"top_silk": 21, "bottom_silk": 22, "top_doc": 51, "bottom_doc": 52}
+_SILK = board_text.SILK
 _ALIGNS = {"center", "bottom-left", "bottom-center", "bottom-right", "center-left", "center-right",
            "top-left", "top-center", "top-right"}
 
@@ -3602,125 +3603,107 @@ def add_text(text: str, x_mm: float, y_mm: float, layer: str | int = "top_silk",
 
 
 class BoardTextTarget(TypedDict):
+    __pydantic_config__ = {"extra": "forbid"}
     text: str
     x_mm: float
     y_mm: float
     layer: str | int
 
 
-@tool(CHANGE)
-def set_text_style(targets: list[BoardTextTarget], font_family: str | None = None,
-                   size_mm: float | None = None) -> dict:
-    """Set the font family and/or character height of existing standalone text on the active PCB.
+class BoardLabelTarget(TypedDict):
+    __pydantic_config__ = {"extra": "forbid"}
+    ref: str
+    label: Literal["NAME", "VALUE"]
 
-    Each target gives exact `text`, its origin `x_mm` and `y_mm`, and an EAGLE layer number
-    or alias (top_silk, bottom_silk, top_doc, bottom_doc). All targets receive the same style.
-    `font_family` is the full name of an installed font as shown in Fusion; it selects Custom
-    font mode. Provide at least one style property. Missing, overlapping or repeated targets
-    are refused before writing. Component reference/value labels and library text are excluded.
-    The batch is verified against the exported PCB and is one undo step.
+
+class PinLabel(TypedDict):
+    ref: str
+    pad: str
+    net: str
+    text: str
+    layer: str | int
+    dx_mm: float
+    dy_mm: float
+
+
+@tool(CALC)
+def check_pin_labels(board_path: str, labels: list[PinLabel]) -> dict[str, Any]:
+    """Check connector legends offline on an absolute local .brd or .fbrd file.
+    Supply exact ref, package pad name, expected contactref net, standalone text and layer.
+    dx_mm and dy_mm are the expected offsets from pad centre to text origin in board axes,
+    after component rotation and mirroring. Checks origins within 0.001 mm and mirroring
+    on top_silk, bottom_silk, top_doc and bottom_doc. Does not check glyph bounds or clearance.
+    """
+    return board_text.check_pin_labels(board_text.read_board(board_path), labels)
+
+
+@tool(CALC)
+def plan_text_style(board_path: str, targets: list[BoardTextTarget | BoardLabelTarget],
+                    font: str | None = None, font_family: str | None = None, size_mm: float | None = None,
+                    readback_path: str | None = None) -> dict[str, Any]:
+    """Preview set_text_style offline using an absolute local .brd or .fbrd path. No writes.
+    Select text by text, x_mm, y_mm and layer, or a smashed label by ref and label (NAME or VALUE).
+    Use font (proportional, fixed or vector) or a Custom font_family, optionally with size_mm.
+    Pass readback_path for a second export to verify exactly these changes. A preview alone
+    returns verified=null. Unpopulated labels return live_blocked and no commands. Use
+    fusion_mcp.board_text.apply_text_style on the XML bytes for an offline copy.
+    """
+    changes = board_text.style(font, font_family, size_mm)
+    commands, verify, blocked = board_text.plan(board_text.read_board(board_path), targets, changes)
+    result = {"commands": Session.with_grid(commands) if commands else None, "count": len(targets), "verified": None}
+    if blocked:
+        result["live_blocked"] = blocked
+    if readback_path is not None:
+        result["verified"], result["detail"] = verify(board_text.read_board(readback_path))
+    return result
+
+
+@tool(CHANGE)
+def set_text_style(targets: list[BoardTextTarget | BoardLabelTarget], font_family: str | None = None,
+                   size_mm: float | None = None, font: str | None = None) -> dict:
+    """Restyle selected PCB texts and already smashed labels in one verified batch.
+    Use exact text, x_mm, y_mm and layer (number, top_silk, bottom_silk, top_doc or bottom_doc)
+    for standalone text. Use ref and label (NAME or VALUE) for a placed component label.
+    Choose a built-in font (proportional, vector or fixed) or font_family for an installed
+    Custom font. size_mm sets character height and can be used alone. Preview a saved export
+    with plan_text_style. A label excluded by the active assembly variant blocks the entire
+    write. No parts are smashed and no package text or population settings are edited.
     """
     import hashlib
+    from fusion_offline.eagle import selected_variant
 
-    if not targets or (font_family is None and size_mm is None):
-        raise ValueError("provide at least one target and a font_family or size_mm")
-    if font_family is not None:
-        font_family = font_family.strip()
-        if any(ord(c) < 32 for c in font_family):
-            raise ValueError("font_family must be a single-line font name")
-        family_token = C.q(font_family)
-    if size_mm is not None and (not math.isfinite(size_mm) or not 0 < size_mm <= 50.8 or C.n(size_mm) == "0"):
-        raise ValueError("size_mm must be a positive text height up to 50.8 mm")
-
+    if not targets:
+        raise ValueError("provide at least one text target")
+    changes = board_text.style(font, font_family, size_mm)
     document = session.context().get("active_document") or {}
     if document.get("kind") != "board" or not document.get("document_id"):
         raise WriteFailed("activate the target PCB before changing text style")
-    snap = session.snapshot(schematic=False, expected_document_id=document["document_id"])
+    doc_id = document["document_id"]
+    snap = session.snapshot(schematic=False, expected_document_id=doc_id, editor="board", target_document_id=doc_id)
     if snap.board_xml is None:
         raise WriteFailed("could not read the active PCB")
-    board = D.read_xml(snap.board_xml).find("./drawing/board")
-    if board is None:
-        raise WriteFailed("could not read the active PCB")
+    commands, verify_xml, blocked = board_text.plan(snap.board_xml, targets, changes)
+    if blocked:
+        raise WriteFailed(f"{blocked} Nothing was written.")
+    variant = (selected_variant(D.read_xml(snap.board_xml).find("./drawing/board"))
+               if any("label" in target for target in targets) else None)
 
-    def text_position(node):
-        return int(node.get("layer")), float(node.get("x")), float(node.get("y"))
-
-    def normalized_board(node):
-        for tag in ("text", "attribute"):
-            for text in node.iter(tag):
-                for key in ("font", "fontFamily"):
-                    if key in text.attrib:
-                        text.set(key, text.get(key).casefold())
-        return ET.canonicalize(ET.tostring(node))
-
-    texts = [(text_position(node), node) for node in board.findall("./plain/text")]
-    planned = {}
-    by_layer = {}
-    for target in targets:
-        text, x, y, layer = (target[k] for k in ("text", "x_mm", "y_mm", "layer"))
-        layer = _SILK.get(layer, layer) if isinstance(layer, str) else layer
-        if type(layer) is not int or layer in _NO_DISPLAY or not all(map(math.isfinite, (x, y))):
-            raise ValueError("each target needs a selectable layer number or alias and finite coordinates")
-        layer_token = C.layer_token(layer)
-        matches = [(pos, node) for pos, node in texts if pos[0] == layer and math.dist(pos[1:], (x, y)) <= .001]
-        description = f"text {text!r} on layer {layer} at ({x}, {y})"
-        if len(matches) > 1:
-            raise ValueError(f"ambiguous {description}: multiple text origins at this location")
-        if not matches or matches[0][1].text != text:
-            raise ValueError(f"missing {description}")
-        pos, node = matches[0]
-        if pos in planned:
-            raise ValueError(f"repeated target: {description}")
-        planned[pos] = node
-        by_layer.setdefault(layer_token, []).append(C.pt(*pos[1:]))
-
-    commands = [C.GRID]
-    for layer_token, points in by_layer.items():
-        commands.append(f"DISPLAY NONE {layer_token};")
-        picks = " ".join(points)
-        if font_family is not None:
-            commands.extend((f"CHANGE FONT CUSTOM {picks};", f"CHANGE FONTFAMILY {family_token} {picks};"))
-        if size_mm is not None:
-            commands.append(f"CHANGE SIZE {C.n(size_mm)} {picks};")
-        commands.append("DISPLAY LAST;")
-
-    baseline = normalized_board(board)
+    def check_variant():
+        if variant is not None and session.assembly_variant("board", doc_id) != variant:
+            raise WriteFailed("The native assembly variant differs from the planned board export")
 
     def verify(before, after):
-        try:
-            result = D.read_xml(after.board_xml).find("./drawing/board") if after.board_xml else None
-            if result is None:
-                return False, "could not read the PCB after changing text style"
-            for node in result.findall("./plain/text"):
-                original = planned.get(text_position(node))
-                if original is None:
-                    continue
-                changed = []
-                if font_family is not None:
-                    if (node.get("font", "").casefold() != "custom"
-                            or node.get("fontFamily", "").casefold() != font_family.casefold()):
-                        return False, f"font family did not match for text {original.text!r} at {text_position(node)}"
-                    changed.extend(("font", "fontFamily"))
-                if size_mm is not None:
-                    if not math.isclose(float(node.get("size", "0")), size_mm, rel_tol=0, abs_tol=.0001):
-                        return False, f"size did not match for text {original.text!r} at {text_position(node)}"
-                    changed.append("size")
-                # Compare the rest of the board after restoring the approved differences in memory.
-                for key in changed:
-                    if key in original.attrib:
-                        node.set(key, original.attrib[key])
-                    else:
-                        node.attrib.pop(key, None)
-            if baseline != normalized_board(result):
-                return False, "PCB read-back contained changes outside the requested text styles"
-        except (ValueError, TypeError, ET.ParseError) as error:
-            return False, f"could not verify PCB text changes: {error}"
-        return True, f"verified text style for {len(planned)} PCB text objects"
+        check_variant()
+        return verify_xml(after.board_xml)
 
-    _, detail = session.verified_write("board", " ".join(commands), verify, schematic=False,
-                                       expected_document_id=document["document_id"],
+    def undo_fields(before, after):
+        return board_text.style_edits(before.board_xml, after.board_xml, changes)
+
+    _, detail = session.verified_write("board", commands, verify,
+                                       schematic=False, expected_document_id=doc_id, expected_target_document_id=doc_id,
+                                       before_dispatch=check_variant, undo_fields=undo_fields,
                                        expected_board_sha256=hashlib.sha256(snap.board_xml).hexdigest())
-    return {"ok": True, "count": len(planned), "detail": detail}
+    return {"ok": True, "count": len(targets), "detail": detail}
 
 
 @tool(ADDITIVE)
@@ -3739,9 +3722,7 @@ def add_hole(x_mm: float, y_mm: float, drill_mm: float) -> dict:
     return {"ok": True, "detail": detail}
 
 
-# Layers Fusion refuses in DISPLAY ('Unavailable layer: 23'); a refused layer
-# aborts the rest of the DISPLAY list, so they are never named. They stay visible.
-_NO_DISPLAY = {23, 24}
+_NO_DISPLAY = board_text.NO_DISPLAY
 
 
 def _visible_layers() -> list[int]:

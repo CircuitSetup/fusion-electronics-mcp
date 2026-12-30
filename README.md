@@ -51,7 +51,7 @@ fusion-electronics-mcp tools
 
 ### 1. Install the server
 
-Requires **Python 3.12+** and **Git**. Live editing and native import also require Autodesk Fusion desktop on Windows or macOS. CircuitSetup server **0.9.0** bundles add-in **0.16.0** for native check evidence, assembly variants and CAM exports.
+Requires **Python 3.12+** and **Git**. Live editing and native import also require Autodesk Fusion desktop on Windows or macOS. CircuitSetup server **0.10.0** bundles add-in **0.16.0** for native check evidence, assembly variants and CAM exports.
 
 ```bash
 git clone https://github.com/CircuitSetup/fusion-electronics-mcp.git
@@ -173,6 +173,38 @@ Example requests:
 - “Check the USB and Ethernet differential-pair lengths and impedance.”
 - “Route USB_DP/USB_DN as a 90-ohm pair, matched to 0.1 mm.”
 - “Inspect my four-layer CAM preset, export the active board to a new Gerber ZIP, and check the USB-C shield slots.”
+
+### Restyle PCB text and check connector labels
+
+Use absolute paths to local `.brd` or `.fbrd` files for the two read-only tools below. Select each standalone text by its origin and layer, even when the same words appear elsewhere. Component labels must already be smashed.
+
+```python
+targets = [
+    dict(text="GND", x_mm=12, y_mm=21, layer="bottom_silk"),
+    dict(ref="J1", label="NAME"),
+]
+plan_text_style(before_path, targets, font="proportional")
+plan_text_style(before_path, targets, font="proportional", readback_path=after_path)
+check_pin_labels(after_path, [
+    dict(ref="J1", pad="3", net="GND", text="GND", layer="bottom_silk", dx_mm=2, dy_mm=0),
+])
+```
+
+The first call previews commands. The second checks the exported drawing for only the requested style changes. An omitted font means proportional. On the active PCB, `set_text_style(targets, font="proportional")` applies the batch and checks a fresh export. Other choices include `font="vector"`, `font="fixed"`, or a Custom `font_family`. Supply `size_mm` to change height. Use `label="VALUE"` for a smashed value.
+
+Fusion can silently skip labels on parts excluded from the active assembly variant. For smashed labels the live tool checks Fusion's active variant against the export before dispatch and during verification. An unpopulated target blocks the whole batch. A default DNP part needs an explicit `populate="yes"` override for the active variant. The offline plan names blocked labels in `live_blocked` and withholds the commands.
+
+Automatic rollback requires evidence of a text style edit. If the board, variant or editor settings drift, inspect the PCB before retrying. A multi-step rollback stops if an undo fails to reduce the remaining style changes.
+
+To produce verified `.brd` XML bytes in memory while preserving the variant and population flags, use the Python helper.
+
+```python
+from fusion_mcp.board_text import apply_text_style, read_board
+
+edited_xml = apply_text_style(read_board(before_path), targets, font="proportional")
+```
+
+The pin check uses the pad's actual signal contact and its rotated, mirrored board position. The example expects the text origin 2 mm to the right of pad 3 in board coordinates, within 0.001 mm. Check printed glyph clearance separately.
 
 ### Match trace impedance
 
