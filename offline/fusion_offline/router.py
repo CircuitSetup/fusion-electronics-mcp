@@ -724,7 +724,7 @@ def _route(root: ET.Element, net: str, start: tuple[float, float], start_layers:
     gi, gj = G.ij(*goal)
     r = Route(net, via_drill=via_drill, via_diameter=diameters['outer'] if via_d is None else via_d,
               via_extent=(stack[0], stack[-1]),
-              via_tented=via_drill <= _mm(rules.get('mlViaStopLimit'), 0.0),
+              via_tented=via_drill < _mm(rules.get('mlViaStopLimit'), 0.0) - 1e-9,
               via_diameter_override=via_d)
     ny, nx = G.ny, G.nx
     if checkpoint:

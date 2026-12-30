@@ -222,7 +222,8 @@ def routed_parts(root: ET.Element, pad_list) -> set[str]:
     rotated rectangle, circle or long shape), not just its centre, and on a layer the pad is on
     (a top trace does not touch a bottom SMD pad; through-hole pads are on every layer)."""
     from .placement_check import _Grid
-    stack = parse_board_design(root).copper_layers
+    design = parse_board_design(root)
+    stack = design.copper_layers
     top, bottom = str(stack[0]), str(stack[-1])
     grid = _Grid()
     for p in pad_list:
@@ -235,8 +236,8 @@ def routed_parts(root: ET.Element, pad_list) -> set[str]:
                 continue
             for k in ("1", "2"):
                 ends.append((float(w.get("x" + k)), float(w.get("y" + k)), lay))
-        for v in s.iterfind("via"):
-            ends.append((float(v.get("x")), float(v.get("y")), None))
+        for via in design.signals[s.get("name")].physical_vias(stack):
+            ends.append((via.x, via.y, None))
     out = set()
     eps = 1e-3
     for x, y, lay in ends:

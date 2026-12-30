@@ -242,11 +242,14 @@ def _label_context(root, ref, allow_outside=False):
             obstacles.append((_label_polygon(text.text, text.attrib), text.text, clearance))
     drilled, _ = design_holes(root)
     obstacles.extend((PC._circle(x, y, drill / 2), "drill", clearance) for drill, x, y in drilled.holes)
-    stack = parse_board_design(root).copper_layers
+    obstacles.extend((PC._stadium(*slot.start, *slot.end, slot.width / 2), "drill", clearance)
+                     for slot in drilled.slots)
+    design = parse_board_design(root)
+    stack = design.copper_layers
     outer = stack[-1] if mirror else stack[0]
     limit = _mm(rules.get("mlViaStopLimit")) or 0.0
-    exposed = {(float(v.get("x")), float(v.get("y"))) for v in board.findall("./signals/signal/via")
-               if v.get("stop") == "yes" or (v.get("stop") != "no" and float(v.get("drill")) > limit)}
+    exposed = {(v.x, v.y) for signal in design.signals.values() for v in signal.physical_vias(stack)
+               if v.always_stop or (v.solder_mask != "tented" and v.drill >= limit)}
     obstacles.extend((PC._circle(*o.data), o.net or "exposed via", clearance + solder_mask.frame(rules, 2 * o.data[2]))
                      for o in obs if o.is_via and outer in o.layers and o.data[:2] in exposed)
     names = [a for e in board.findall("./elements/element") if e is not el

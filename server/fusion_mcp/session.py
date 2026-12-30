@@ -86,6 +86,24 @@ def undo_steps(commands: str) -> int:
     return max(1, n)
 
 
+def valid_receipt(reply, editor, document_id, *, expected_dialogs=False, allow_batch=False):
+    """Reject contradictory bridge evidence. Each operation still needs its own readback."""
+    if not isinstance(reply, dict):
+        return False
+    dialogs = reply.get("dialogs", [])
+    active = reply.get("active_document", {"document_id": document_id})
+    batch = reply.get("batch")
+    return (reply.get("document_id", document_id) == document_id
+            and reply.get("editor", editor) == editor and reply.get("kind", editor) == editor
+            and reply.get("active_editor", editor) == editor
+            and isinstance(active, dict) and active.get("document_id") == document_id
+            and reply.get("ok", True) is True and reply.get("success", True) is True
+            and not reply.get("error") and isinstance(dialogs, list)
+            and all(expected_dialogs and isinstance(d, dict) and d.get("expected") is True for d in dialogs)
+            and ("batch" not in reply or allow_batch and isinstance(batch, dict)
+                 and batch.get("success") is True and not batch.get("failed")))
+
+
 class Session:
     def __init__(self, bridge: Bridge | None = None):
         self.bridge = bridge or Bridge()
@@ -201,37 +219,76 @@ class Session:
     def errors(self, kind: str, *, expected_document_id: str | None = None) -> dict:
         return self.bridge.call("errors", _document_args(kind, expected_document_id))
 
-    def native_errors(self, kind: str, *, expected_document_id: str) -> list[dict]:
+    def assembly_variant(self, editor: str, document_id: str) -> str:
+        reply = self.bridge.call("run_bundled_ulp", {"name": "probe", "expected_document_id": document_id})
+        data = reply.get("data") if isinstance(reply, dict) else None
+        if (not document_id or not valid_receipt(reply, editor, document_id) or not isinstance(data, dict)
+                or reply.get("document_id") != document_id or reply.get("editor") != editor
+                or data.get("editor") != editor or data.get("complete") is not True
+                or not isinstance(data.get("variant"), str)):
+            raise ValueError("Unverified assembly variant or editor identity")
+        return data["variant"]
+
+    def native_errors(self, kind: str, *, expected_document_id: str, evidence: dict | None = None) -> list[dict]:
         """Read errors only after Fusion confirms a fresh DRC or ERC."""
+        if kind not in ("board", "schematic") or not expected_document_id:
+            raise BridgeOpError("native_check_unverified", "Check requires a pinned board or schematic")
         command, label = ("DRC", "Design Rule Check") if kind == "board" else ("ERC", "Electrical Rule Check")
         result = self.run(command + ";", kind, check_dialogs=False, expected_document_id=expected_document_id)
-        if (not isinstance(result, dict) or not isinstance(result.get("raw"), str)
+        if (not valid_receipt(result, kind, expected_document_id) or not isinstance(result.get("raw"), str)
                 or not isinstance(result.get("messages", []), list)
-                or not all(isinstance(m, str) for m in result.get("messages", ()))
-                or not isinstance(result.get("dialogs", []), list)
-                or not all(isinstance(d, dict) and d.get("expected") is True for d in result.get("dialogs", ()))):
-            raise BridgeOpError("native_check_unverified", f"{command} completion receipt missing")
+                or not all(isinstance(m, str) for m in result.get("messages", ()))):
+            raise BridgeOpError("native_check_unverified", f"{command} completion receipt invalid for {expected_document_id}")
         messages = [line.strip() for message in [result["raw"], *result.get("messages", ())]
                     for line in message.splitlines() if line.strip()]
+        states = [result.get(key) for key in ("before", "after")]
+        transition = False
+        if any(key in result for key in ("before", "after")):
+            before, after = states
+            if (not expected_document_id or not all(
+                    isinstance(s, dict) and s.get("editor") == kind and s.get("document_id") == expected_document_id
+                    and "unavailable" not in s and type(s.get("checked")) is int for s in states)
+                    or not isinstance(before.get("variant"), str) or before["variant"] != after.get("variant")
+                    or before["checked"] not in (0, 1) or after["checked"] != 1):
+                raise BridgeOpError("native_check_unverified", f"{command} completion conflicts with probes: {states}")
+            transition = before["checked"] == 0
         completion = re.compile(
             rf"(?:(?:{label}(?: \({command}\))?|{command})\s*[:\-]?\s*)?"
             rf"(?:(?:completed|finished)(?: successfully)?[.:,\s-]*)?"
             rf"(no|\d+)\s+(?:{command}\s+)?error(?:s|\(s\))?(?:\s+(?:found|detected))?"
             r"(?:[,;\s]+(?:and\s+)?(no|\d+)\s+warning(?:s|\(s\))?)?[.!]?", re.I)
         counts = set()
+        reads = []
         for message in messages:
             match = completion.fullmatch(message)
             if not match:
                 break
             counts.add(sum(int(count) for count in match.groups() if count and count.isdecimal()))
         else:
-            if len(counts) == 1:
+            if len(counts) == 1 or (not messages and transition):
                 reply = self.errors(kind, expected_document_id=expected_document_id)
                 rows = reply.get("errors") if isinstance(reply, dict) else None
-                if (isinstance(rows, list) and reply.get("kind") == kind
-                        and type(reply.get("count")) is int and len(rows) == reply["count"] == next(iter(counts))):
-                    return rows
-        raise BridgeOpError("native_check_unverified", f"{command} completion or findings unverified: {messages}")
+                reads.append(len(rows) if isinstance(rows, list) else None)
+                if (valid_receipt(reply, kind, expected_document_id) and reply.get("kind") == kind
+                        and not reply.get("messages") and not reply.get("raw") and isinstance(rows, list)
+                        and all(isinstance(row, dict) and row for row in rows)
+                        and type(reply.get("count")) is int and len(rows) == reply["count"]):
+                    if len(rows) in counts:
+                        return rows
+                    # A silent check can expose violations, never certify zero errors.
+                    if not messages and rows:
+                        repeated = self.errors(kind, expected_document_id=expected_document_id)
+                        if (repeated == reply and type(repeated.get("count")) is int
+                                and valid_receipt(repeated, kind, expected_document_id)):
+                            if evidence is not None:
+                                evidence.update(document_id=expected_document_id, editor=kind, checked=[0, 1],
+                                                variant=states[0]["variant"], matching_reads=2)
+                            return rows
+                        reads.append("inconsistent second read")
+        raise BridgeOpError("native_check_unverified",
+                            f"{command} completion or findings unverified for {expected_document_id}: "
+                            f"messages={messages}, probes={states}, reported counts={sorted(counts)}, readback={reads}. "
+                            "A silent check needs a 0 to 1 transition and stable nonempty findings.")
 
     def drc_errors(self, restore_editor: bool = True, *, expected_document_id: str | None = None,
                    expected_board_id: str | None = None) -> list[dict]:
@@ -239,7 +296,7 @@ class Session:
                                  expected_target_document_id=expected_board_id)
 
     def check_native(self, kind: str, *, restore_editor: bool = False, expected_document_id: str | None = None,
-                     expected_target_document_id: str | None = None) -> list[dict]:
+                     expected_target_document_id: str | None = None, evidence: dict | None = None) -> list[dict]:
         """Pin the source and target editors across command execution and findings readback."""
         lock = getattr(self.bridge, "lock", None)
         with (lock.hold("native check") if lock else contextlib.nullcontext()):
@@ -251,7 +308,7 @@ class Session:
             if switched:
                 self.activate(kind, expected_document_id=source_id, target_document_id=target_id)
             try:
-                errors = self.native_errors(kind, expected_document_id=target_id)
+                errors = self.native_errors(kind, expected_document_id=target_id, evidence=evidence)
                 self.require_active(target_id)
                 return errors
             finally:
@@ -292,8 +349,10 @@ class Session:
         # a question nobody expected got the watchdog's safe answer (No / Cancel): the command most
         # likely did not do what was meant, so say so instead of carrying on (a "different version
         # of device set ... update?" answered No silently blocked a library update, 2026-10-04)
+        if not check_dialogs:
+            return res
         unexpected = [d for d in (res or {}).get("dialogs") or [] if not d.get("expected")]
-        if unexpected and check_dialogs:
+        if unexpected:
             raise WriteFailed("Fusion asked something this call did not expect and it got the safe answer: "
                               + "; ".join(describe(d) for d in unexpected)
                               + f". Check the design; commands sent: {commands}")

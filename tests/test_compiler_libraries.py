@@ -134,12 +134,17 @@ class CompilerLibrariesTest(unittest.TestCase):
     def test_preserves_unverified_slot_geometry(self):
         pad = self.library.find("./packages/package[@name='HEADER3']/pad")
         pad.set("shape", "slot")
-        pad.set("slotLength", "2.3")
+        pad.set("slotLength", "0.3")
         result = self.resolve()
         self.assertEqual(result.libraries["PROJECT"].find("./packages/package[@name='HEADER3']/pad").attrib,
                          pad.attrib)
         self.assertEqual(result.findings[0]["status"], "unverified")
         self.assertEqual(result.findings[0]["pad"], "1")
+        pad.set("slotLength", "2.3")
+        result = self.resolve()
+        self.assertFalse(result.findings)
+        self.assertEqual(result.libraries["PROJECT"].find("./packages/package[@name='HEADER3']/pad").attrib,
+                         pad.attrib)
 
 
     def test_multiple_selected_technologies_share_one_device(self):

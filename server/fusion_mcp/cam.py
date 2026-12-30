@@ -4,13 +4,18 @@ from collections import Counter
 import hashlib
 from io import BytesIO, StringIO
 import json
+import os
 from pathlib import Path
 import re
+import time
 import zipfile
 
-from fusion_offline import design, gerbers
-from fusion_offline.compiler.paths import _local_path, _check_parents, _checked_stat
+from fusion_offline import assembly, design, eagle, gerbers
+from fusion_offline.compiler.model import _validate_source_xml
+from fusion_offline.compiler.native import read_fusion_xml
+from fusion_offline.compiler.paths import _local_path, _check_parents, _checked_stat, read_pinned_file
 from .dialogs import FORM_CAM_EXPORT
+from .session import valid_receipt
 from .addin.FusionElectronicsMCP.cam_job import validate_local_job
 
 
@@ -166,7 +171,7 @@ def _verify_zip(data, report):
             metric = report["units"] == "metric"
             required = {gerbers.copper_id(n) for n in report["required_copper"]}
             hits = Counter()
-            slots = 0
+            slots = []
             for group in report["outputs"]:
                 fmt = group["format_specifier"]
                 digits = f"{fmt['integer']}{fmt['decimal']}"
@@ -188,24 +193,91 @@ def _verify_zip(data, report):
                         valid = content.startswith(b"M48") and units in content and content.endswith(b"M30")
                         drills = gerbers.read_excellon(StringIO(content.decode("utf-8", errors="replace")), member.filename)
                         hits[span] += len(drills.holes)
-                        slots += len(drills.slots)
+                        for slot in drills.slots:
+                            if any(slot.same_path(other, .002) for other in slots):
+                                raise ValueError(f"Repeated slot machining in CAM ZIP at {slot.start}")
+                            slots.append(slot)
                         valid = valid and all(not extent or extent == span for _, extent in drills.specs)
                         if drills.slots:
                             valid = valid and span == gerbers.THROUGH and all(s.plated is not False for s in drills.slots)
                     if not valid:
                         raise ValueError(f"Invalid or incomplete CAM output {member.filename}")
-            if hits != Counter({_span(s): s["holes"] for s in report["drill_spans"]}) or slots != report["plated_slots"]:
+            if any(gerbers.classify(Path(f.filename).name) == ("drill", "") for f in remaining):
+                raise ValueError("Unexpected additional drill program in CAM ZIP")
+            if hits != Counter({_span(s): s["holes"] for s in report["drill_spans"]}) or len(slots) != report["plated_slots"]:
                 raise ValueError("Fusion CAM ZIP drill hits or slots do not match the required layer spans")
             return sorted(f.filename for f in files)
     except zipfile.BadZipFile as exc:
         raise ValueError("Fusion did not write a valid CAM ZIP") from exc
 
 
-def export(session, preset, output, expected_document_id):
+def saved_board(path, sha256):
+    if Path(path).suffix.lower() != ".fbrd":
+        raise ValueError("A pinned native .fbrd is required")
+    raw = read_pinned_file(str(path), sha256, 64 * 1024 * 1024)
+    xml = read_fusion_xml(raw, "board")
+    _validate_source_xml(xml, "native CAM board")
+    return design.read_xml(xml)
+
+
+def _native_board(session, active, pin, exported):
+    revision = ("project_id", "data_file_id", "version")
+    if (active.get("kind") != "board" or active.get("saved") is not True or active.get("modified") is not False
+            or type(active.get("version")) is not int or type(pin.get("version")) is not int or pin["version"] < 1
+            or any(not pin.get(k) or active.get(k) != pin[k] for k in revision)):
+        raise ValueError("Require the exact saved, unmodified native board revision")
+    path = _local_path(pin["path"], require_absolute=True)
+    _check_parents(path)
+    stamped = _checked_stat(path)
+    native = saved_board(path, pin["sha256"])
+    current = _checked_stat(path)
+    modified = active.get("modified_epoch")
+    if (type(modified) not in (float, int) or not os.path.samestat(stamped, current)
+            or stamped.st_mtime_ns != current.st_mtime_ns
+            or not 0 < modified <= stamped.st_mtime <= time.time()):
+        raise ValueError("Native snapshot predates the saved revision or its age cannot be verified")
+    if session.assembly_variant("board", active["document_id"]) != pin.get("variant"):
+        raise ValueError("Active assembly variant differs from the native snapshot pin")
+    populations = []
+    for root in (native, exported):
+        board = root.find("./drawing/board")
+        if eagle.selected_variant(board) != pin["variant"]:
+            raise ValueError("Assembly variant missing or different in the board snapshot")
+        populations.append({el.attrib["name"] for el in board.findall("elements/element")
+                            if not eagle.population(el, pin["variant"])})
+    stitches = exported.find(".//signal/viastitch") is not None
+    # Native mask modes and legacy alwaysstop flags are not interchangeable.
+    if (assembly.routing(native, include_stitches=stitches, same_format=False) != assembly.routing(exported, same_format=False)
+            or assembly.elements(native) != assembly.elements(exported)
+            or populations[0] != populations[1]
+            or gerbers._source_outline(native.find("./drawing/board")) != gerbers._source_outline(exported.find("./drawing/board"))):
+        raise ValueError("Native board geometry differs from the synchronized board")
+    return native
+
+
+def _new_zip(output):
     target = _local_path(Path(output).expanduser())
     _check_parents(target)
     if target.suffix.lower() != ".zip" or target.exists() or not target.parent.is_dir():
         raise ValueError("Choose a new .zip filename in an existing folder")
+    return target
+
+
+def split_drills(board_path, board_sha256, cam_path, cam_sha256, output_path):
+    from fusion_offline.drill_split import separate
+    target = _new_zip(output_path)
+    root = saved_board(board_path, board_sha256)
+    data = read_pinned_file(cam_path, cam_sha256, gerbers.MAX_CAM_BYTES)
+    try:
+        result, verification = separate(data, root)
+    except zipfile.BadZipFile as exc:
+        raise ValueError("Invalid combined CAM ZIP") from exc
+    return dict(_publish(target, result), verification=verification, board_sha256=board_sha256,
+                source_sha256=cam_sha256)
+
+
+def export(session, preset, output, expected_document_id, native_snapshot=None):
+    target = _new_zip(output)
     if not expected_document_id:
         raise ValueError("Provide the active 2D board document_id from get_context")
     with session.bridge.lock.hold("export_gerbers"):
@@ -215,22 +287,44 @@ def export(session, preset, output, expected_document_id):
         if context.get("active_editor") != "board" or active.get("document_id") != expected_document_id:
             raise ValueError("Activate the requested 2D board and check its document_id")
         before = session.export("board", expected_document_id=expected_document_id)
-        job, report = inspect(preset, design.read_xml(before))
+        root = design.read_xml(before)
+        if native_snapshot is not None:
+            root = _native_board(session, active, native_snapshot, root)
+        job, report = inspect(preset, root)
         if not report["ok"]:
             return {"ok": False, "preflight": report}
         result = session.bridge.call("export_gerbers", {"expected_document_id": expected_document_id,
                                                          "job": job}, timeout=180, forms=[FORM_CAM_EXPORT])
-        temp = Path(result["path"])
+        temp = _local_path(result["path"], require_absolute=True)
+        _check_parents(temp)
+        _checked_stat(temp)
+        if temp.suffix.lower() != ".zip" or temp == target:
+            raise ValueError("Fusion did not return a separate temporary CAM ZIP")
         try:
-            if result.get("document_id") != expected_document_id or any(
-                    not d.get("expected") for d in result.get("dialogs", ())):
+            if (result.get("document_id") != expected_document_id or result.get("messages") or result.get("raw")
+                    or not valid_receipt(result, "board", expected_document_id, expected_dialogs=True)):
                 raise ValueError("Fusion did not confirm CAM export on the intended board")
             data = temp.read_bytes()
         finally:
             temp.unlink(missing_ok=True)
         if before != session.export("board", expected_document_id=expected_document_id):
             raise ValueError("Board changed during CAM export")
+        if native_snapshot is not None:
+            current = session.context()
+            if (current.get("active_editor") != "board" or current.get("active_document") != active
+                    or session.assembly_variant("board", expected_document_id) != native_snapshot["variant"]):
+                raise ValueError("Active board revision or assembly variant changed during CAM export")
     files = _verify_zip(data, report)
+    evidence = {}
+    if native_snapshot is not None:
+        verification = gerbers.check(BytesIO(data), root, len(report["board_copper_layers"]), tol_mm=.001)
+        if not verification["ok"]:
+            raise ValueError("Native CAM geometry verification failed: " + "; ".join(verification["problems"]))
+        evidence.update(native_snapshot=native_snapshot, verification=verification)
+    return dict(_publish(target, data), files=files, preset_sha256=report["sha256"], board=active, **evidence)
+
+
+def _publish(target, data):
     stream = target.open("xb")
     try:
         with stream:
@@ -238,5 +332,4 @@ def export(session, preset, output, expected_document_id):
     except OSError:
         target.unlink(missing_ok=True)
         raise
-    return {"ok": True, "path": str(target), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
-            "files": files, "preset_sha256": report["sha256"], "board": active}
+    return {"ok": True, "path": str(target), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}

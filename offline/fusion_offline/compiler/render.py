@@ -77,7 +77,7 @@ def _layer_violations(board, policy):
         spans = net_policy.get("via_spans", [through])
         if allowed - stack:
             violations.append({"net": net, "geometry": "policy", "layers": sorted(allowed - stack)})
-        for node in signal:
+        for node in [*signal, *signal.findall("viastitch/template/via")]:
             if node.tag in ("wire", "polygon") and node.attrib["layer"] != "19":
                 disallowed = {int(node.attrib["layer"])} - (allowed & stack)
             elif node.tag == "via":
@@ -151,7 +151,8 @@ def review_model(title, board, schematic, report, *, request=None, diagnostics=N
         nets.append({
             "name": name, "pads": [".".join(p) for p in signal.contacts],
             "length": round(sum(w.length for w in wires), 4), "widths": sorted({w.width for w in wires}),
-            "vias": len(signal.vias), "open": report["airwires_by_net"].get(name), "links": links,
+            "vias": sum(1 for _ in signal.physical_vias(design.copper_layers)),
+            "open": report["airwires_by_net"].get(name), "links": links,
             "plane": report["planes"].get(name, {}).get("status"),
         })
     findings = [dict(row) for row in report["findings"]]
@@ -202,7 +203,7 @@ def review_artifacts(candidate_id, inputs, schematic, board, intent, report, art
     routes = json.loads(artifacts.get("routing_routes", b"{}"))
     diagnostics = json.loads(artifacts["routing_diagnostics"])
     root = ET.fromstring(board)
-    signals = sorted(root.findall("./drawing/board/signals/signal"), key=lambda node: node.attrib["name"])
+    design = parse_board_design(root)
     sheets = list(_schematic_sheets(schematic))
     summary = {
         "candidate_id": candidate_id,
@@ -221,7 +222,8 @@ def review_artifacts(candidate_id, inputs, schematic, board, intent, report, art
             "ripups": routes.get("rips", 0),
             "vias_used": sum(row["vias_used"] or 0 for row in diagnostics.values()),
         },
-        "vias_by_net": {signal.attrib["name"]: len(vias) for signal in signals if (vias := signal.findall("via"))},
+        "vias_by_net": {name: count for name, signal in sorted(design.signals.items())
+                        if (count := sum(1 for _ in signal.physical_vias(design.copper_layers)))},
         "allowed_layer_violations": _layer_violations(root, routing),
         "required_unverified_findings": [row for row in report["findings"]
                                          if row["required"] and row["status"] == "unverified"],

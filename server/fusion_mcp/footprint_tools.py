@@ -100,7 +100,9 @@ def edit_footprint(source_lbr_path: str, source_sha256: str, package: str, chang
                    new_part: dict | None = None) -> dict[str, Any]:
     """Plan geometry edits to a pinned .lbr without writing it. Use inspect_footprint first.
     Set fields in mm by pad name ({"pad":"1","dx":0.45,"x":-0.425}) or original object
-    index. Use rot in degrees. Add geometry with {"add":"hole","x":0,"y":0,"drill":1}
+    index. Use rot in degrees. A plated slot uses {"pad":"1","shape":"slot","drill":0.6,
+    "slotLength":1.7,"diameter":1,"rot":90} (overall length, land width, long-axis angle).
+    Add geometry with {"add":"hole","x":0,"y":0,"drill":1}
     or remove non-pad geometry with {"index":2,"remove":true}. Optional variant requires
     deviceset, device, new_device and new_package. For missing symbols or pins use new_part
     {deviceset,prefix} instead, with a new package name in the evidence. This preserves the old

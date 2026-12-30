@@ -51,7 +51,7 @@ fusion-electronics-mcp tools
 
 ### 1. Install the server
 
-Requires **Python 3.12+** and **Git**. Live editing and native import also require Autodesk Fusion desktop on Windows or macOS. CircuitSetup server **0.8.0** bundles add-in **0.15.2** for native CAM Processor exports.
+Requires **Python 3.12+** and **Git**. Live editing and native import also require Autodesk Fusion desktop on Windows or macOS. CircuitSetup server **0.9.0** bundles add-in **0.16.0** for native check evidence, assembly variants and CAM exports.
 
 ```bash
 git clone https://github.com/CircuitSetup/fusion-electronics-mcp.git
@@ -259,17 +259,79 @@ See the [datasheet workflow](docs/datasheet-workflow.md) for sourcing parts, ins
 
 ## Manufacturing review
 
+Use the bundled add-in **0.16.0** for these checks. Older add-ins lack the pinned probe, guarded variant commands or saved timestamp needed by some checks. Test these workflows on a disposable linked design first.
+
+### Before CAM
+
+**Select an existing assembly variant** from the active schematic. Preview `set_assembly_variant(expected_document_id=schematic_id, variant="SCREWLESS")`. Repeat with `dry_run=false` to apply. Use `variant=""` for the base variant. With `dnp_refs` omitted, an unknown name fails before any command, and selecting the current name sends no command. Check the reported exclusions against the BOM, CPL and stencil.
+
+Only supply `dnp_refs=["J1"]` with a new name when you intend to create a variant. A partial write can leave an incomplete definition even if the previous selection was restored. Inspect both linked documents before retrying.
+
+**Save and close the library** before calling `update_from_libraries`. Supply the board's `expected_document_id`, `refresh_parts=["J1"]` and `expected_footprints={"J1":{"path":"<absolute .lbr path>","sha256":"<reviewed digest>"}}`. The tool selects the base variant in the linked schematic, checks both editors around UPDATE and each REPLACE, and rechecks population and geometry after restoring the original selection. Unexpected notifications stop further replacements. If the original variant disappeared, inspect the documents before retrying. The tool will not recreate it.
+
+Review `footprints` and `library_versions` before saving. Version pairs are in board, schematic order. The check resolves each board package and schematic deviceset in its own library and rejects conflicts with instance versions. When either export supplies a version, both final versions must agree and neither may go backwards. A pinned match with unchanged geometry and version can verify the current state. Only a verified change appears in `refreshed`. Unpinned parts, pad mismatches or conflicting revisions prevent `ok=true`.
+
+**Set fixed mask expansion** by passing `mask_expansion_mm`, `source_edru_path` and `source_sha256` to `edit_design_rules` with a native DRC SAVE file. It writes a new file offline. Review rule 34's `minimum`, `maximum` and `absolute` along with `mlMinStopFrame` and `mlMaxStopFrame`. Verify a DRC LOAD and SAVE round trip on a test board.
+
+**Check via openings** independently of the legacy `alwaysstop` flag. This flag alone cannot establish Auto, Tented or an actual opening. Check the mode in Properties, run fresh DRC, and compare the per-side `open_at_center` results in `check_gerbers`. A centre sample cannot establish full via coverage.
+
+**Run `refill_pours` before exporting XML** and keep its `pour_evidence`. The [probe](docs/ulp-probe.md) samples live contours. Verify connectivity after refill. A silent `run_drc` or `run_erc` can only return nonempty findings after a checked transition from 0 to 1 on the same editor, document and variant, followed by two identical reads. A silent zero, unchanged status or conflicting read leaves the check unverified.
+
+### Export and review
+
 1. Run `inspect_cam_job(cam_job_path="board.cam", board_path="board.fbrd")` on a local Fusion Electronics JSON preset. Omit `board_path` to use the open board. Review copper, mask, paste, legend, outline, drill selections, coordinate formats and offsets. Use Auto Drill for boards with plated slots.
-2. With the **FusionElectronicsMCP add-in 0.15.1+** running, activate the 2D PCB, finish any open CAM dialog and get the active board's `document_id` from `get_context`. Call `export_gerbers(cam_job_path="board.cam", output_path="board.zip", expected_document_id="…")`. Export repeats preflight and requires board coordinates without offsets or transforms. Use a new ZIP in an existing folder. The result includes the file list, preset hash and ZIP hash.
-3. Run `check_gerbers(path="board.zip")` for the geometry comparison. You can also check an existing ZIP or folder. For native Via Stitching, pass the saved Fusion-format PCB from the same revision as `board_path` so the check includes stitch drills.
+2. Activate the 2D PCB, finish any open CAM dialog and get the active board's `document_id` from `get_context`. Call `export_gerbers(cam_job_path="board.cam", output_path="board.zip", expected_document_id="…")`. For **native Via Stitching**, include the `native_snapshot` argument below. An open-board EAGLE export can omit generated stitches. Use a new ZIP in an existing folder and board coordinates without offsets or transforms.
+3. With a pin, export repeats preflight and checks the ZIP against the saved native board **before** creating the output. Review `verification` in the result. For an independent comparison use `check_gerbers(path="board.zip", board_path="board.fbrd")`. Without a pin, run `check_gerbers(path="board.zip")` after export.
+
+For example, record the saved project, board data-file ID, version and selected variant when obtaining the fresh local snapshot. Keep them with the SHA-256 of that exact file. Supply the active board's session `document_id` separately.
+
+```json
+{
+  "native_snapshot": {
+    "path": "<absolute path to saved board.fbrd>",
+    "sha256": "<64 hex digits>",
+    "project_id": "<project_id>",
+    "data_file_id": "<data_file_id>",
+    "version": 48,
+    "variant": "SCREWLESS"
+  }
+}
+```
+
+Use `""` for the default variant. The board must be saved and unmodified. The local file must be at least as recent as the saved revision. A changed revision, missing variant evidence, incompatible geometry or failed ZIP check prevents publication. The pin is caller-supplied provenance. File timestamps alone cannot prove the origin of a copy.
 
 On Windows, automatic confirmation requires the English CAM Export File List dialog for the temporary job with **Upload to Fusion** unchecked. On macOS, confirm the local export manually if prompted.
 
-For USB-C shields, potentiometer tabs and other native `shape="slot"` pads, the checker compares the drill width, finished length and tool endpoints. A non-plated drill file fails. With a combined drill file, the checker looks for wider matching pad strokes on both outer copper layers. This is evidence of plating intent. Confirm the plating process with the fabricator. Curved or multi-segment routes remain unverified.
+**Review the profile and drill files together.** `check_gerbers` includes closed Dimension (20) and Milling (46) windows from placed footprints, including rotated and mirrored arcs. It matches each exterior or cutout once across the profile and routing files. A circle coincident with a nominal NPTH is counted in `source_npth_circles`. If the CAM also machines that bore in both a profile and a drill file, verification fails. Inspect any repeated slot, drill or profile report before sending files to a fabricator.
+
+Pinned native exports and drill separation check drill positions and slot endpoints within 0.001 mm. The general `check_gerbers` comparison allows 0.05 mm for positions. Use complete Excellon programs with an M48 header, explicit units, defined tools and M30 termination. Fusion's `FMAT,2`, `ICI,OFF`, `METRIC,TZ,000.000` header and matching `M71` after the header are supported. Unsupported machining commands or incomplete artwork leave verification unresolved.
+
+For DNP parts the stencil check tests aperture overlap across the full land and custom paste windows, including lands with automatic cream disabled. Native `polygonshape` windows must have one simple, straight outline. The `polygonoutlinesegments` vertices must match `polygonoutlineobjects` and repeat the first vertex to close the window. Curves, holes and conflicting vertex lists remain unverified.
+
+For USB-C shields, potentiometer tabs and other native `shape="slot"` pads, the checker compares the drill width, finished length and tool endpoints. A slot in a non-plated drill file fails. With a combined drill file, the checker looks for wider matching pad strokes on both outer copper layers. This is evidence of plating intent. Confirm the plating process with the fabricator. Curved or multi-segment Excellon slots remain unverified.
+
+**Separate plating offline** with `split_cam_drills(board_path, board_sha256, cam_path, cam_sha256, output_path)` if the fabricator needs separate files. Use absolute local paths to a saved native `.fbrd`, its verified CAM ZIP and a new ZIP. The input must have one combined metric through-drill program. The tool checks the input, requires a unique nominal match within 0.001 mm, retains the original coordinate records, puts plated slots and vias in `drill_PTH.drl`, and writes mechanical bores to `drill_NPTH.drl`. It preserves all other file contents and checks the resulting archive before publication. A split job that repeats slots must be regenerated from the combined job.
 
 Use `check_jlc_orientation` to compare assembly footprints and apply supported CPL rotation/offset corrections. Uncertain matches are marked `needs_review`.
 
 Before ordering, inspect every component in JLCPCB's placement preview, including pin 1, polarity, and pad alignment. Store corrections in the library's `JLC-ROTATION`, `JLC-X-OFFSET`, and `JLC-Y-OFFSET` attributes for future orders.
+
+### Compare a supplied 3D PCB inspection offline
+
+Call `compare_pcb3d_geometry(board_path, board_sha256, occurrences, cylinders)` with a pinned native `.fbrd` and measurements from the same revision. Provide every placed reference designator and its package-to-PCB transform in the board coordinate frame. Use a row-major 4 × 4 matrix with translations in mm. Supply one cylinder per round drill, including vias, and the two tool-centre cylinders for each straight slot. Record diameter in mm. An illustrative inspection excerpt follows.
+
+```json
+{
+  "occurrences": [
+    {"ref":"SW1", "matrix":[1,0,0,10, 0,1,0,20, 0,0,1,0, 0,0,0,1]}
+  ],
+  "cylinders": [
+    {"x_mm":10, "y_mm":21.02, "diameter_mm":0.8}
+  ]
+}
+```
+
+The report separates exact agreement, decimal rounding to at least three places, offsets, missing or extra items, ambiguous matches and orientation errors. Deltas are measured minus nominal. A unique locator at Y = 21.020 mm versus a nominal 21.000 mm reports `dy_mm=0.020` and fails. The 0.05 mm search radius only associates nearby discrepancies. This read-only comparison covers XY, orientation, board side and cylinder geometry. It cannot establish inspection freshness, model Z, body shape or whether a Pull completed.
 
 ## Configuration
 
@@ -293,7 +355,7 @@ The per-user data folder is `%LOCALAPPDATA%\fusion-electronics-mcp` on Windows a
 ## Safeguards and limitations
 
 - **Routing needs review.** Whole-board routing still requires guidance. Confirm critical impedance estimates with your manufacturer's calculator.
-- **Verification has boundaries.** Unsupported geometry is refused or reported as unverified. Routing and placement clearance checks still exclude slotted pads. 3D checks cover currently loaded supported solids and cannot detect missing or outdated models.
+- **Verification has boundaries.** Unsupported geometry is refused or reported as unverified. Straight plated slots need explicit finished length, drill and land width for copper checks. 3D checks cover currently loaded supported solids and cannot detect missing or outdated models.
 - **Checks do not certify hardware.** Pin evidence and project topology checks do not establish electrical performance, creepage, insulation, or regulatory compliance.
 - **Fusion compatibility varies.** On Fusion 2706.1.14, `new_design` refuses unverifiable document links and `attach_3d_model` refuses execution by default because of a known native crash. Create, link, and save new design families manually on that build.
 - **Fusion 2707.1.23.** Use the bundled add-in **0.15.0+** for command batching, autorouting, and named-net rip-up on this build.

@@ -165,6 +165,7 @@
               "rotation_deg": {"$ref": "#/$defs/measurement"},
               "layer": {"$ref": "#/$defs/measurement"},
               "drill_mm": {"$ref": "#/$defs/measurement"},
+              "slot_length_mm": {"$ref": "#/$defs/measurement"},
               "diameter_mm": {"$ref": "#/$defs/measurement"},
               "shape": {"type": "string", "minLength": 1}
             },

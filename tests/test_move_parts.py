@@ -82,12 +82,12 @@ def parts_root():
     return board(el("R1", 5, 5) + el("R2", 5, 7) + el("R3", 10, 10) + el("C1", 20, 20))
 
 
-def parts_with_slot():
+def parts_with_slot(*, malformed=True):
     from test_slot_geometry import SLOT
     root=parts_root()
     library=root.find('./drawing/board/libraries/library')
     package=ET.SubElement(library.find('packages'),'package',name='USB')
-    package.append(ET.fromstring(SLOT))
+    package.append(ET.fromstring(SLOT.replace('1.7', '0.5') if malformed else SLOT))
     ET.SubElement(root.find('./drawing/board/elements'),'element',name='J4',library=library.get('name'),
                   package='USB',x='40',y='40',rot='MR0')
     return root
@@ -181,7 +181,14 @@ class MoveToolsTest(unittest.TestCase):
         self.assertTrue(res["written"])
         self.assertIn("ROTATE =R90 'R1';", fake.ran[-1])
 
-    def test_verified_move_on_slot_board_reports_unknown_placement_without_error_or_retry(self):
+    def test_move_with_plated_slot_reports_placement(self):
+        fake=FakeFusion(parts_with_slot(malformed=False))
+        result=self.run_tool(fake,S._move_parts,[{'ref':'R1','x_mm':8}],False)
+        self.assertTrue(result['written'])
+        self.assertIsNotNone(result['introduced'])
+        self.assertEqual(len(fake.ran),1)
+
+    def test_verified_move_on_malformed_slot_board_reports_unknown_placement_without_error_or_retry(self):
         fake=FakeFusion(parts_with_slot())
         result=self.run_tool(fake,S._move_parts,[{'ref':'R1','x_mm':8}],False)
         self.assertTrue(result['written'])

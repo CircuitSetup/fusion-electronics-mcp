@@ -27,9 +27,9 @@ from dataclasses import dataclass, field
 from itertools import product
 
 from .compiler.paths import normalize_artifact_path
-from .design import _native_via_stitch, parse_board_design, via_span
-from .eagle import parse_rot, Pad as LibraryPad, UnverifiedGeometry
-from .stitch import _inside_poly, outline_contours, segments_intersect
+from .design import parse_board_design, via_span
+from .eagle import parse_rot, Pad as LibraryPad, UnverifiedGeometry, population, selected_variant
+from .stitch import _inside_poly, outline_contours, polygon_points, segments_intersect
 
 
 @dataclass
@@ -160,10 +160,14 @@ class DrillFile:
     slots: list[Slot] = field(default_factory=list)
     # Keep the public (diameter, x, y) triples used by clearance and placement.
     specs: list[tuple[str | None, Span | None]] = field(default_factory=list)
+    owners: list[str] = field(default_factory=list)
 
-    def add_hole(self, diameter, x, y, kind, span=THROUGH):
-        self.holes.append((round(diameter, 4), x, y))
+    def add_hole(self, diameter, x, y, kind, span=THROUGH, owner=""):
+        if not 0 < diameter < math.inf or not math.isfinite(x) or not math.isfinite(y):
+            raise UnverifiedGeometry(f"Invalid drill diameter or coordinates for {owner or self.path}")
+        self.holes.append((diameter, x, y))
         self.specs.append((kind, span))
+        self.owners.append(owner)
 
     @property
     def histogram(self) -> dict[float, int]:
@@ -184,13 +188,14 @@ def parse_excellon(path: str) -> DrillFile:
         return read_excellon(f, path)
 
 
-def read_excellon(lines, path: str) -> DrillFile:
+def read_excellon(lines, path: str, *, hit_lines=None) -> DrillFile:
     df = DrillFile(path=path)
     tools: dict[int, float] = {}
     cur = 0.0
-    unit_scale = 1.0
+    unit_scale = None
     dec_digits = 0    # for decimal-point-less coordinate styles (e.g. EAGLE METRIC,TZ,000.000)
     digits = 0
+    started = finished = fmat2 = unit_confirmed = False
     in_header = True
     name = os.path.basename(path)
     match = re.search(r"(?:^|[._ -])drills?[_-](\d+)[_-](\d+)(?=[._ -]|$)", name, re.I)
@@ -230,7 +235,7 @@ def read_excellon(lines, path: str) -> DrillFile:
         plated = True
     position = start = end = center = None
     cutting = False
-    for line in lines:
+    for index, line in enumerate(lines):
         if m := re.search(r";.*(?:TYPE=|FileFunction,)(NON[-_ ]?PLATED|PLATED|NPTH|PTH)\b", line, re.I):
             declared = m[1].upper() in ("PTH", "PLATED")
             if plated is not None and declared != plated:
@@ -238,6 +243,43 @@ def read_excellon(lines, path: str) -> DrillFile:
             plated = declared
         line = line.split(";", 1)[0].strip().upper()
         if not line:
+            continue
+        if not started:
+            if line != "M48":
+                unsupported("missing M48 header")
+            started = True
+            continue
+        if finished:
+            unsupported("commands after M30")
+        if line in ("G90", "ICI,OFF") and start is None:
+            continue
+        if in_header:
+            if line == "FMAT,2" and not fmat2 and unit_scale is None:
+                fmat2 = True
+                continue
+            fmt = _FMT_RE.fullmatch(line)
+            if fmt or re.fullmatch(r"(?:METRIC|INCH)(?:,[LT]Z)?|M7[12]", line):
+                if unit_scale is not None:
+                    unsupported("multiple unit declarations")
+                unit_scale = 25.4 if line.startswith(("INCH", "M72")) else 1.0
+                if fmt:
+                    dec_digits = len(fmt[2])
+                    digits = len(fmt[1]) + dec_digits if "LZ" in line else 0
+            elif unit_scale is None:
+                unsupported("missing units")
+            elif line in ("%", "M95"):
+                in_header = False
+            elif m := _TOOL_DEF_RE.fullmatch(line):
+                tool, diameter = int(m[1]), float(m[2]) * unit_scale
+                if not tool or tool in tools or not 0 < diameter < math.inf:
+                    unsupported(f"invalid or duplicate tool {line}")
+                tools[tool] = diameter
+            else:
+                unsupported(f"unexpected header command {line}")
+            continue
+        # Fusion repeats the metric mode after the header, before selecting a tool.
+        if line == "M71" and unit_scale == 1.0 and not unit_confirmed and not cur and position is None and start is None:
+            unit_confirmed = True
             continue
         if start is not None:
             if line == "M15" and not cutting:
@@ -257,28 +299,14 @@ def read_excellon(lines, path: str) -> DrillFile:
                 position, center = center, None
                 continue
             center = None
-        if line.startswith(("INCH", "M72")):
-            unit_scale = 25.4
-        elif line.startswith(("METRIC", "M71")):
-            unit_scale = 1.0
-        m = _FMT_RE.match(line)
-        if m:
-            dec_digits = len(m.group(2))
-            digits = len(m.group(1)) + dec_digits if "LZ" in line else 0
-        if line == "%" or line.startswith("M95"):
-            in_header = False
-            continue
-        m = _TOOL_DEF_RE.match(line)
-        if m:
-            tools[int(m[1])] = float(m[2]) * unit_scale
-            continue
-        m = _TOOL_SEL_RE.match(line)
-        if m and not in_header:
-            cur = tools.get(int(m[1]), 0.0)
-            continue
-        if line in ("M30", "M00"):
-            break
-        if "G85" in line:
+        if m := _TOOL_SEL_RE.fullmatch(line):
+            tool = int(m[1])
+            if tool and tool not in tools:
+                unsupported(f"undefined tool {line}")
+            cur = tools.get(tool, 0.0)
+        elif line == "M30":
+            finished = True
+        elif "G85" in line:
             a, b = line.split("G85", 1)
             origin = point(a, position)
             position = point(b, origin)
@@ -290,11 +318,14 @@ def read_excellon(lines, path: str) -> DrillFile:
             if not 0 < cur < math.inf or not all(map(math.isfinite, position)):
                 unsupported("invalid drill tool or coordinates")
             df.add_hole(cur, *position, {True: "PTH", False: "NPTH", None: None}[plated], span)
-        elif line not in ("G05", "G5", "G90", "M71", "M72", "M48", "ICI,OFF") and (
-                line.startswith(("G", "M15", "M16", "ICI,ON")) or (not in_header and re.search(r"[XY]", line))):
+            if hit_lines is not None:
+                hit_lines.append(index)
+        elif line not in ("G05", "G5"):
             unsupported(line)
     if start is not None:
         unsupported("incomplete slot route")
+    if not finished:
+        unsupported("incomplete program, missing M30")
     return df
 
 
@@ -321,7 +352,7 @@ def match_drills(golden: DrillFile, made: DrillFile, tol: float = 0.02) -> dict:
         cells = product(*(range(n - 1, n + 2) for n in bucket(d, x, y)))
         hit = min((j for cell in cells for j in pool.get(cell, ())
                    for d2, x2, y2 in [made.holes[j]]
-                   if abs(d2 - d) <= 0.01 and abs(x2 - x) <= tol and abs(y2 - y) <= tol and compatible(i, j)),
+                   if abs(d2 - d) <= min(.01, tol) and abs(x2 - x) <= tol and abs(y2 - y) <= tol and compatible(i, j)),
                   default=None)
         if hit is None:
             left_g.append((d, x, y))
@@ -354,10 +385,13 @@ def classify(filename: str) -> tuple[str, str] | None:
     the whole set. Explicit inner copper tags ('copper','inner') too, and the set
     comparator pairs those by sorted order. None = not a fab layer (.gbrjob etc)."""
     n = filename.lower()
-    if n.endswith((".xln", ".drl", ".drd", ".rou")) or "drill" in n:
+    if n.endswith((".xln", ".drl", ".drd", ".rou")):
         return ("drill", "")
-    if "profile" in n or "edge_cuts" in n or "boardoutline" in n or n.endswith((".gm1", ".gml")):
+    if ("profile" in n or "edge_cuts" in n or "boardoutline" in n or n.endswith((".gm1", ".gml", ".gko"))
+            or re.search(r"(?:^|[._ -])(?:mill(?:ing)?|rout(?:es?|ing)?)(?:$|[._ -])", n)):
         return ("profile", "")
+    if "drill" in n:
+        return ("drill", "")
     for kind, hints in (("silk", ("silk", "legend", ".gto", ".gbo")), ("mask", ("mask", ".gts", ".gbs")),
                         ("paste", ("paste", ".gtp", ".gbp"))):
         if any(h in n for h in hints):
@@ -420,7 +454,7 @@ def _xf(px, py, x, y, angle, mirror):
     return x + rx, y + ry
 
 
-def design_holes(root: ET.Element, *, checkpoint=None, include_slots=False, design=None) -> tuple[DrillFile, dict]:
+def design_holes(root: ET.Element, *, checkpoint=None, include_slots=True, design=None) -> tuple[DrillFile, dict]:
     """Every drilled hole of the board export (pad drills, via drills, package
     and board holes), plus pad counts per side for the report."""
     board = root.find("./drawing/board")
@@ -428,42 +462,58 @@ def design_holes(root: ET.Element, *, checkpoint=None, include_slots=False, desi
     counts = {"smd_top": 0, "smd_bottom": 0, "tht_pads": 0, "vias": 0, "holes": 0}
     pkgs = {(lib.get("name"), pk.get("name")): pk for lib in board.iterfind("./libraries/library")
             for pk in lib.iterfind("./packages/package")}
+    if len(pkgs) != len(board.findall("libraries/library/packages/package")):
+        raise UnverifiedGeometry("Ambiguous board package definitions")
+
+    def xy(node):
+        point = tuple(float(node.get(axis, "nan")) for axis in ("x", "y"))
+        if not all(map(math.isfinite, point)):
+            raise UnverifiedGeometry(f"Invalid {node.tag} coordinates for {node.get('name', 'drill')}")
+        return point
+
+    signals = board.findall("./signals/signal")
+    if len({signal.get("name") for signal in signals}) != len(signals):
+        raise UnverifiedGeometry("Ambiguous board signal names")
+    for via in board.iterfind("./signals/signal/via"):
+        xy(via)
     for el in board.iterfind("./elements/element"):
         if checkpoint:
             checkpoint()
         pk = pkgs.get((el.get("library"), el.get("package")))
         if pk is None:
-            continue
+            raise UnverifiedGeometry(f"Missing package for {el.get('name')}")
         ang, mir = parse_rot(el.get("rot"))
-        ex, ey = _f(el, "x"), _f(el, "y")
+        ex, ey = xy(el)
         for p in pk.iterfind("pad"):
+            xy(p)
             pad = LibraryPad.from_xml(p)
-            if include_slots and pad.shape == "slot" and pad.slot_length is not None and (
-                    0 < pad.drill < pad.slot_length < math.inf):
-                # slotLength includes both round ends. Transform the tool centers with the part.
-                half = (pad.slot_length - pad.drill) / 2
-                ends = [_xf(*_xf(d, 0, pad.x, pad.y, pad.rot, False), ex, ey, ang, mir)
-                        for d in (-half, half)]
+            pad.require_supported_geometry(el.get("name"), drill_only=True)
+            if pad.shape == "slot":
+                if not include_slots:
+                    raise UnverifiedGeometry(f"Unverified SLOT excluded for {el.get('name')}.{pad.name}")
+                ends = [_xf(*point, ex, ey, ang, mir) for point in pad.slot_ends()]
                 df.slots.append(Slot(pad.drill, *ends, f"{el.get('name')}.{pad.name}", True))
             else:
-                pad.require_supported_geometry(el.get("name"))
-                df.add_hole(pad.drill, *_xf(pad.x, pad.y, ex, ey, ang, mir), "PTH")
+                df.add_hole(pad.drill, *_xf(pad.x, pad.y, ex, ey, ang, mir), "PTH",
+                            owner=f"{el.get('name')}.{pad.name}")
             counts["tht_pads"] += 1
-        for h in pk.iterfind("hole"):
-            x, y = _xf(_f(h, "x"), _f(h, "y"), ex, ey, ang, mir)
-            df.add_hole(_f(h, "drill"), x, y, "NPTH")
+        for index, h in enumerate(pk.iterfind("hole"), 1):
+            x, y = _xf(*xy(h), ex, ey, ang, mir)
+            df.add_hole(_f(h, "drill"), x, y, "NPTH", owner=f"{el.get('name')}.hole{index}")
             counts["holes"] += 1
         for s in pk.iterfind("smd"):
             top = (s.get("layer") == "1") != mir
             counts["smd_top" if top else "smd_bottom"] += 1
-    if include_slots and design is None:
+    if design is None and board.find("./signals/signal/viastitch") is not None:
         design = parse_board_design(root)
     if design is not None:
         stack = design.copper_layers
         for signal in design.signals.values():
             for via in signal.physical_vias(stack):
+                if checkpoint:
+                    checkpoint()
                 layers = via_span(stack, via.extent)
-                df.add_hole(via.drill, via.x, via.y, "VIA", (copper_id(layers[0]), copper_id(layers[-1])))
+                df.add_hole(via.drill, via.x, via.y, "VIA", (copper_id(layers[0]), copper_id(layers[-1])), signal.name)
                 counts["vias"] += 1
     else:
         for s in board.iterfind("./signals/signal"):
@@ -472,15 +522,8 @@ def design_holes(root: ET.Element, *, checkpoint=None, include_slots=False, desi
                     checkpoint()
                 df.add_hole(_f(v, "drill"), _f(v, "x"), _f(v, "y"), "VIA")
                 counts["vias"] += 1
-            for stitch in s.iterfind("viastitch"):
-                native = _native_via_stitch(stitch)
-                for x, y in native.positions:
-                    if checkpoint:
-                        checkpoint()
-                    df.add_hole(native.template.drill, x, y, "VIA")
-                    counts["vias"] += 1
-    for h in board.iterfind("./plain/hole"):
-        df.add_hole(_f(h, "drill"), _f(h, "x"), _f(h, "y"), "NPTH")
+    for index, h in enumerate(board.iterfind("./plain/hole"), 1):
+        df.add_hole(_f(h, "drill"), *xy(h), "NPTH", owner=f"board.hole{index}")
         counts["holes"] += 1
     return df, counts
 
@@ -502,34 +545,73 @@ def required_copper(root, stack, holes, counts):
     return used.intersection(stack)
 
 
-def _source_outline(board: ET.Element):
-    points, edges = [], []
-    curved = False
-    for node in board.findall("./plain/*[@layer='20']"):
-        if node.tag == "wire" and not _f(node, "curve"):
-            a, b = ((_f(node, f"x{i}"), _f(node, f"y{i}")) for i in (1, 2))
-            points.extend((a, b))
-            edges.append((*a, *b))
-        elif node.tag == "circle" and (radius := _f(node, "radius")) > 0:
-            x, y = _f(node, "x"), _f(node, "y")
-            points.extend(((x - radius, y - radius), (x + radius, y + radius)))
-            curved = True
+def _arc(a, b, centre, sweep):
+    """Sample a profile arc to 1 µm sagitta, keeping both exact join points."""
+    radius = math.dist(a, centre)
+    if (not 0 < radius < math.inf or abs(radius - math.dist(b, centre)) > .002
+            or not 0 < abs(sweep) <= math.tau):
+        raise UnverifiedGeometry("invalid profile arc centre or sweep")
+    step = 2 * math.acos(max(.99, 1 - .001 / radius))
+    if not step or abs(sweep) > 4096 * step:
+        raise UnverifiedGeometry("profile arc exceeds subdivision limit")
+    n = max(2, math.ceil(abs(sweep) / step))
+    x, y = centre
+    start = math.atan2(a[1] - y, a[0] - x)
+    return [a, *((x + radius * math.cos(start + k*sweep/n), y + radius * math.sin(start + k*sweep/n))
+                 for k in range(1, n)), b]
+
+
+def _source_contours(nodes, xf):
+    from .si import arc_centre
+    edges = []
+    for node in nodes:
+        if node.tag == "wire":
+            a, b = ((float(node.attrib[f"x{i}"]), float(node.attrib[f"y{i}"])) for i in (1, 2))
+            curve = _f(node, "curve")
+            if a == b or not abs(curve) < 360:
+                raise UnverifiedGeometry("invalid design outline wire")
+            points = _arc(a, b, arc_centre(*a, *b, curve)[:2], math.radians(curve)) if curve else [a, b]
+        elif node.tag == "circle":
+            x, y, radius = (float(node.attrib[k]) for k in ("x", "y", "radius"))
+            if radius <= 0:
+                raise UnverifiedGeometry("invalid design outline circle")
+            points = _arc((x + radius, y), (x + radius, y), (x, y), math.tau)
         elif node.tag == "rectangle":
-            x1, y1, x2, y2 = (_f(node, name) for name in ("x1", "y1", "x2", "y2"))
+            x1, y1, x2, y2 = (float(node.attrib[k]) for k in ("x1", "y1", "x2", "y2"))
             centre = (x1 + x2) / 2, (y1 + y2) / 2
             angle, mirror = parse_rot(node.get("rot"))
-            corners = [_xf(x - centre[0], y - centre[1], *centre, angle, mirror)
-                       for x, y in ((x1, y1), (x2, y1), (x2, y2), (x1, y2))]
-            points.extend(corners)
-            edges.extend((*a, *b) for a, b in zip(corners, corners[1:] + corners[:1]))
+            points = [_xf(x - centre[0], y - centre[1], *centre, angle, mirror)
+                      for x, y in ((x1, y1), (x2, y1), (x2, y2), (x1, y2), (x1, y1))]
         else:
             raise UnverifiedGeometry(f"unsupported design outline geometry ({node.tag})")
-    if points and all(math.isfinite(axis) for point in points for axis in point):
-        xs, ys = zip(*points)
-        size = (round(max(xs) - min(xs), 3), round(max(ys) - min(ys), 3))
-        if min(size) > 0:
-            return size, None if curved else outline_contours(edges)
-    raise UnverifiedGeometry("the design has no measurable Dimension outline")
+        # Transform the sampled local arc so a mirror reverses its handedness too.
+        world = [xf(*p) for p in points]
+        edges.extend((*a, *b) for a, b in zip(world, world[1:]))
+    return outline_contours(edges) if edges else []
+
+
+def _size(contours):
+    x, y = zip(*(point for contour in contours for point in contour))
+    if not all(map(math.isfinite, (*x, *y))):
+        raise UnverifiedGeometry("non-finite profile coordinates")
+    return round(max(x) - min(x), 3), round(max(y) - min(y), 3)
+
+
+def _source_outline(board: ET.Element):
+    from .footprints import packages, transform
+    pkgs = packages(board)
+    contours = _source_contours(board.findall("./plain/*[@layer='20']"), lambda x, y: (x, y))
+    if not contours or min(size := _size(contours)) <= 0:
+        raise UnverifiedGeometry("the design has no measurable Dimension outline")
+    contours.extend(_source_contours(board.findall("./plain/*[@layer='46']"), lambda x, y: (x, y)))
+    for element in board.findall("elements/element"):
+        package = pkgs.get((element.get("library"), element.get("package")))
+        if package is None:
+            raise UnverifiedGeometry(f"missing package for {element.get('name')}")
+        xf, _, _ = transform(element)
+        for layer in ("20", "46"):
+            contours.extend(_source_contours(package.findall(f"*[@layer='{layer}']"), xf))
+    return size, contours
 
 
 MAX_CAM_MEMBERS = 1024
@@ -571,6 +653,10 @@ def check(path: str, root: ET.Element, copper_layers: int, tol_mm: float = 0.05)
     tagged = classify_files([os.path.join(dp, f) for dp, _, fs in os.walk(path) for f in fs])
     layers: dict[tuple[str, str], list[str]] = {}
     for p, k in tagged:
+        if p.lower().endswith(".rou"):
+            with open(p, "rb") as stream:
+                if b"%FS" in stream.read(4096):
+                    k = ("profile", "")
         if k:
             layers.setdefault(k, []).append(p)
     ignored = sorted(os.path.basename(p) for p, k in tagged if not k)
@@ -580,9 +666,7 @@ def check(path: str, root: ET.Element, copper_layers: int, tol_mm: float = 0.05)
     outline, source_problem = None, None
     try:
         outline, contours = _source_outline(board)
-        if contours is None:
-            source_problem = "circular design contour"
-    except (ValueError, UnverifiedGeometry) as exc:
+    except (KeyError, ValueError) as exc:
         source_problem = str(exc)
     try:
         design = parse_board_design(root)
@@ -608,12 +692,18 @@ def check(path: str, root: ET.Element, copper_layers: int, tol_mm: float = 0.05)
         problems.append("the board has bottom silkscreen text but there is no bottom silkscreen file")
 
     prof = layers.get(("profile", ""), [])
-    if len(prof) != 1:
-        problems.append(f"expected one board outline (profile) file, found {len(prof)}")
+    profile = []
+    if not prof:
+        problems.append("missing board outline (profile) file")
     else:
         info["outline_mm"], info["design_outline_mm"] = None, outline
         try:
-            size, profile = _profile(prof[0])
+            for file in prof:
+                rows = _profile(file)
+                if not rows:
+                    problems.append(f"board outline (profile) {os.path.basename(file)} has no drawable geometry")
+                profile.extend((os.path.basename(file), contour) for contour in rows)
+            size = _size([c for _, c in profile]) if profile else None
             info["outline_mm"] = size
         except ValueError as exc:
             info["status"] = "unverified"
@@ -626,8 +716,6 @@ def check(path: str, root: ET.Element, copper_layers: int, tol_mm: float = 0.05)
                 problems.append(f"Cannot compare the CAM profile against the design: {source_problem}")
             elif any(not dim - 0.3 <= cam <= dim + 0.3 for cam, dim in zip(size, outline)):
                 problems.append(f"outline is {size} mm, the board is {outline} mm")
-            elif len(contours) != len(profile) or any(not _same_contour(a, b) for a, b in zip(contours, profile)):
-                problems.append("CAM profile does not match the board outline and cutouts")
 
     flashes = {}
     stack = design.copper_layers
@@ -658,20 +746,28 @@ def check(path: str, root: ET.Element, copper_layers: int, tol_mm: float = 0.05)
             if st.size and outline and (st.size[0] > outline[0] + 0.3 or st.size[1] > outline[1] + 0.3):
                 problems.append(f"{os.path.basename(p)} is {st.size} mm, larger than the board {outline} mm")
     info["flashes"] = flashes
-    # every SMD pad needs paste and a mask opening over it (flash, stroke or region)
+    # Stencil population never removes copper, mask or plated holes.
     for side, top in (("top", True), ("bottom", False)):
         for kind in ("paste", "mask"):
-            pads = smd_pads(root, top, kind=kind)
-            if not pads:
-                continue
             files = layers.get((kind, side), [])
-            if not files:
-                if kind == "paste":
-                    problems.append(f"{len(pads)} {side} SMD pads but no {side} paste file")
-                continue
             try:
+                pads = smd_pads(root, top, kind=kind)
+                if len(files) > 1:
+                    raise UnverifiedGeometry(f"Ambiguous {side} {kind} artwork")
+                if kind == "paste" and files:
+                    excluded = smd_pads(root, top, excluded=True)
+                    if excluded:
+                        present = {name for name, _ in excluded} - set(uncovered_pads(files[0], excluded, excluded=True))
+                        if present:
+                            problems.append(f"Unexpected {side} paste on DNP parts: {sorted(present)[:8]}")
+                if not files:
+                    if pads and kind == "paste":
+                        problems.append(f"{len(pads)} {side} SMD pads but no {side} paste file")
+                    continue
                 miss = uncovered_pads(files[0], pads)
-            except UnverifiedGeometry as exc:
+                if not pads:
+                    continue
+            except ValueError as exc:
                 info["status"] = "unverified"
                 problems.append(str(exc))
                 continue
@@ -679,11 +775,28 @@ def check(path: str, root: ET.Element, copper_layers: int, tol_mm: float = 0.05)
             if miss:
                 problems.append(f"{len(miss)} {side} SMD pads have no {kind} over them: {miss[:8]}")
 
+    try:
+        info["via_masks"] = _via_masks(design, layers, problems)
+    except ValueError as exc:
+        info["status"] = "unverified"
+        problems.append(str(exc))
+
     drills = layers.get(("drill", ""), [])
     made = DrillFile(path="cam")
+    drilled_by = {}
     try:
         for p in drills:
             parsed = parse_excellon(p)
+            for (_, x, y), (_, span) in zip(parsed.holes, parsed.specs):
+                key = (round(x, 3), round(y, 3), span or THROUGH)
+                previous = drilled_by.get(key)
+                if previous:
+                    if previous == p:
+                        problems.append(f"Ambiguous drill hits at {key[:2]} mm in {os.path.basename(p)}")
+                    else:
+                        problems.append(f"Repeated drill machining at {(x, y)} in {os.path.basename(previous)} "
+                                        f"and {os.path.basename(p)}")
+                drilled_by[key] = p
             made.holes.extend(parsed.holes)
             made.specs.extend(parsed.specs)
             made.slots.extend(parsed.slots)
@@ -691,6 +804,8 @@ def check(path: str, root: ET.Element, copper_layers: int, tol_mm: float = 0.05)
         return {"ok": False, "status": "unverified", "problems": problems + [str(exc)],
                 "ignored_files": ignored, **info}
     info["drill_files"] = sorted(os.path.basename(p) for p in drills)
+    if profile and not source_problem:
+        _check_profiles(contours, profile, holes, made, info, problems)
     if not drills:
         problems.append("no drill file")
     else:
@@ -732,7 +847,7 @@ def gerber_ops(path: str, *, pad_strokes=None) -> tuple[list[Point], list[tuple[
         return _gerber_ops(f.read(), path, pad_strokes=pad_strokes)
 
 
-def _gerber_ops(text, path, *, pad_strokes=None, artwork_only=False):
+def _gerber_ops(text, path, *, pad_strokes=None, artwork_only=False, mask_shapes=None, profile=False):
     fmt = _FS_RE.search(text)
     trailing_omit = fmt is not None and fmt.group("zeros") == "T"
     unit = 25.4 if "%MOIN*%" in text else 1.0
@@ -747,6 +862,11 @@ def _gerber_ops(text, path, *, pad_strokes=None, artwork_only=False):
     def unsupported(reason):
         raise UnverifiedGeometry(f"Unverified Gerber geometry in {os.path.basename(path)}: {reason}")
 
+    if (not fmt or len(_FS_RE.findall(text)) != 1
+            or text.count("%MOIN*%") + text.count("%MOMM*%") != 1
+            or text.count("M02*") != 1 or not text.rstrip().endswith("M02*")):
+        unsupported("incomplete or ambiguous artwork")
+
     def finish_contour(contour, region):
         if not contour:
             return
@@ -756,14 +876,26 @@ def _gerber_ops(text, path, *, pad_strokes=None, artwork_only=False):
         region.append(contour)
 
     flashes, draws, regions = [], [], []
-    position = (None, None) if artwork_only else (0.0, 0.0)
+    position = (None, None)
     region, contour = None, []
     interpolation = 1
+    multi_quadrant = False
     aperture, apertures = None, {}
     dark, visible_artwork = True, False
     for token in _COMMAND_RE.finditer(text):
         command = token.group().strip()
         if command.startswith("%"):
+            if mask_shapes is not None:
+                if m := re.fullmatch(r"%ADD(\d+)([CRO]),([\d.]+)(?:X([\d.]+))?\*%", command):
+                    width, height = float(m[3]) * unit, float(m[4] or m[3]) * unit
+                    if ((m[2] == "C") == bool(m[4]) or not 0 < min(width, height) <= max(width, height) < math.inf
+                            or int(m[1]) in apertures):
+                        unsupported("invalid or duplicate mask/paste aperture")
+                    apertures[int(m[1])] = (m[2], width / 2, height / 2)
+                elif command.startswith("%AD"):
+                    unsupported("unsupported mask/paste aperture")
+                if command.startswith(("%LM", "%LR", "%LS")) and command not in ("%LMN*%", "%LR0*%", "%LS1*%"):
+                    unsupported("transformed mask aperture")
             if pad_strokes is not None or artwork_only:
                 if m := re.fullmatch(r"%ADD(\d+)C,([\d.]+)\*%", command):
                     apertures[int(m[1])] = float(m[2]) * unit
@@ -785,6 +917,9 @@ def _gerber_ops(text, path, *, pad_strokes=None, artwork_only=False):
         if command == "M02":
             break
         if command.startswith("G04"):
+            continue
+        if command in ("G74", "G75"):
+            multi_quadrant = command == "G75"
             continue
         if command == "G36":
             if region is not None:
@@ -809,24 +944,49 @@ def _gerber_ops(text, path, *, pad_strokes=None, artwork_only=False):
             if m := re.fullmatch(r"(?:G54)?D(\d+)", command):
                 aperture = apertures.get(int(m[1]))
                 continue
-            if re.search(r"[XYIJD][+-]?\d+", command):
-                unsupported(f"coordinate command {command}")
+            if command and command != "G90":
+                unsupported(f"unsupported command {command}")
             continue
         x, y, i, j, operation = op.groups()
         operation = int(operation)
         previous = position
         position = (coord(x, "x") if x is not None else previous[0],
                     coord(y, "y") if y is not None else previous[1])
+        if None in position or (operation == 1 and None in previous):
+            unsupported("incomplete artwork coordinates")
         if artwork_only:
-            if None in position or (operation == 1 and None in previous):
-                unsupported("incomplete artwork coordinates")
             if region is None:
                 if aperture and (operation == 3 or operation == 1 and (previous != position or i or j)):
                     # A clear feature may erase all preceding copper.
                     visible_artwork = dark
                 continue
         if operation == 1 and (interpolation != 1 or i is not None or j is not None):
+            if profile and multi_quadrant and interpolation in (2, 3) and (i or j):
+                cx = previous[0] + (coord(i[1:], "x") if i else 0)
+                cy = previous[1] + (coord(j[1:], "y") if j else 0)
+                start, end = (math.atan2(y-cy, x-cx) for x, y in (previous, position))
+                sign = 1 if interpolation == 3 else -1
+                sweep = math.tau if previous == position else (sign * (end-start)) % math.tau
+                points = _arc(previous, position, (cx, cy), sign * sweep)
+                if region is None:
+                    draws.extend(zip(points, points[1:]))
+                elif contour:
+                    contour.extend(points[1:])
+                else:
+                    unsupported("arc before region start")
+                continue
             unsupported("curved draw or region contour")
+        if mask_shapes is not None and region is None and operation in (1, 3):
+            if not aperture or (operation == 1 and aperture[0] != "C"):
+                unsupported("unknown mask flash or non-circular stroke")
+            shape, rx, ry = aperture
+            if shape == "O":
+                x, y = position
+                dx, dy = max(0, rx - ry), max(0, ry - rx)
+                r = min(rx, ry)
+                mask_shapes.append(((x - dx, y - dy), (x + dx, y + dy), "C", r, r))
+            else:
+                mask_shapes.append((previous if operation == 1 else position, position, *aperture))
         if region is not None:
             if operation == 2:
                 finish_contour(contour, region)
@@ -848,19 +1008,61 @@ def _gerber_ops(text, path, *, pad_strokes=None, artwork_only=False):
     return flashes, draws, regions
 
 
+def _via_masks(design, layers, problems):
+    """Sample positive mask artwork at barrel centres, independently of Properties and rule intent."""
+    from .pairs import _seg_dist
+    from .solder_mask import via_mask
+
+    def covers(point, a, b, kind, rx, ry):
+        x, y = a
+        if kind == "R":
+            return abs(point[0] - x) <= rx and abs(point[1] - y) <= ry
+        return _seg_dist(point, point, a, b) <= min(rx, ry)
+
+    stack = design.copper_layers
+    vias = [dict(net=net, **via_mask(via, design.rules)) for net, sig in design.signals.items()
+            for via in sig.physical_vias(stack)]
+    if not vias:
+        return []
+    for side, layer in (("top", stack[0]), ("bottom", stack[-1])):
+        files = layers.get(("mask", side), [])
+        if len(files) != 1:
+            continue
+        shapes = []
+        with open(files[0], encoding="utf-8", errors="replace") as f:
+            _, _, regions = _gerber_ops(f.read(), files[0], mask_shapes=shapes)
+        for item in vias:
+            if layer not in via_span(stack, item["extent"]):
+                continue
+            point = item["x_mm"], item["y_mm"]
+            opened = (any(covers(point, *shape) for shape in shapes)
+                      or any(_inside_poly(contour, *point) for region in regions for contour in region))
+            if item["open_at_center"] is None:
+                item["open_at_center"] = {}
+            item["open_at_center"][side] = opened
+            if opened and item["mode"] == "tented":
+                problems.append(f"Explicitly tented via {item['net']} at {point} has a {side} mask opening")
+            elif opened and item["rule_open"] is False:
+                problems.append(f"Via {item['net']} at {point} has a {side} mask opening below mlViaStopLimit")
+    return vias
+
+
 def _check_slots(expected, cuts, copper, tol, info, problems):
     pool = list(cuts)
-    missing, nonplated, combined = [], [], []
+    for i, cut in enumerate(cuts):
+        previous = next((other for other in cuts[:i] if cut.same_path(other, .002)), None)
+        if previous:
+            problems.append(f"Repeated slot machining at {cut.start} in {previous.source} and {cut.source}")
+    missing, combined = [], []
+    nonplated = [s.source for s in cuts if s.plated is False]
     for pad in expected:
-        match = next((s for s in pool if abs(s.width - pad.width) <= 0.01 and pad.same_path(s, tol)
+        match = next((s for s in pool if abs(s.width - pad.width) <= min(.01, tol) and pad.same_path(s, tol)
                       and abs(s.length - pad.length) <= tol), None)
         if match is None:
             missing.append(f"{pad.source} ({pad.width:g} x {pad.length:g} mm)")
             continue
         pool.remove(match)
-        if match.plated is False:
-            nonplated.append(pad.source)
-        elif match.plated is None:
+        if match.plated is None:
             combined.append(pad)
     info["slots_matched"] = f"{len(expected) - len(missing)} of {len(expected)} design slots ({len(cuts)} in CAM)"
     if missing:
@@ -888,31 +1090,87 @@ def _check_slots(expected, cuts, copper, tol, info, problems):
 
 
 def _profile(path: str):
-    _, draws, regions = gerber_ops(path)
+    with open(path, encoding="utf-8", errors="replace") as f:
+        flashes, draws, regions = _gerber_ops(f.read(), path, profile=True)
     edges = [(*a, *b) for a, b in draws if a != b]
     edges.extend((*a, *b) for region in regions for contour in region for a, b in zip(contour, contour[1:]))
-    if not edges:
-        return None, []
-    contours = outline_contours(edges)
-    x, y = zip(*(point for contour in contours for point in contour))
-    return (round(max(x) - min(x), 3), round(max(y) - min(y), 3)), contours
+    if edges and flashes:
+        raise UnverifiedGeometry("unverified flashes on a routed profile")
+    return outline_contours(edges) if edges else []
 
 
-def _same_contour(a, b):
-    """Allow subdivided edges and the existing 0.3 mm profile tolerance."""
+def _same_contour(a, b, tol):
+    """Compare both directions, allowing subdivided strokes."""
     from .pour_clearance import _seg_dist
     if a == b:
         return True
+    if any(abs(x-y) > tol for x, y in zip(_bounds(a), _bounds(b))):
+        return False
     for source, target in ((a, b), (b, a)):
         edges = list(zip(target, target[1:] + target[:1]))
-        if any(not any(_seg_dist(p, u, v) <= 0.3000001 for u, v in edges) for p in source):
-            return False
+        for start, end in zip(source, source[1:] + source[:1]):
+            midpoint = (start[0]+end[0])/2, (start[1]+end[1])/2
+            for p in (start, midpoint):
+                if not any(_seg_dist(p, u, v) <= tol for u, v in edges):
+                    return False
     return True
 
 
-def smd_pads(root: ET.Element, top: bool = True, *, kind="paste") -> list[tuple[str, list[Point]]]:
-    """The central 60% of each SMD pad requiring this stencil or mask opening."""
+def _bore(contour, holes):
+    """A circular tool path must match the entire bore, including its diameter."""
+    if len(contour) < 12:
+        return None
+    for diameter, x, y in holes:
+        r = diameter / 2
+        if (all(abs(math.hypot(u-x, v-y) - r) <= .003 for u, v in contour)
+                and all(abs(math.hypot((a[0]+b[0])/2-x, (a[1]+b[1])/2-y) - r) <= .004
+                        for a, b in zip(contour, contour[1:] + contour[:1]))
+                and _inside_poly(contour, x, y)):
+            return (diameter, x, y)
+
+
+def _check_profiles(source, profile, holes, made, info, problems):
+    npth = [hole for hole, (kind, _) in zip(holes.holes, holes.specs) if kind == "NPTH"]
+    # A nominal NPTH drawn on the outline is still machined exactly once by the drill.
+    expected = [source[0], *(c for c in source[1:] if not _bore(c, npth))]
+    info["source_npth_circles"] = len(source) - len(expected)
+    info["design_contours"], info["cam_contours"] = len(expected), len(profile)
+    remaining = list(profile)
+    for i, (name, contour) in enumerate(profile):
+        if bore := _bore(contour, made.holes):
+            problems.append(f"Repeated machining in {name} and drill at {bore[1:]} (diameter {bore[0]} mm)")
+        for other, previous in profile[:i]:
+            if _same_contour(contour, previous, .003):
+                problems.append(f"Repeated profile machining in {other} and {name}")
+                break
+    for i, contour in enumerate(expected):
+        matches = [j for j, (_, actual) in enumerate(remaining)
+                   if _same_contour(contour, actual, .3000001 if i == 0 else .01)]
+        if len(matches) != 1:
+            break
+        remaining.pop(matches[0])
+    else:
+        if not remaining:
+            return
+    problems.append("CAM profile does not match the board outline and cutouts")
+
+
+def paste_polygon(window):
+    """Compare only untransformed, solid windows with no extra stroke or cutouts."""
+    allowed = {"layer", "width"} if window.tag == "polygon" else {"layer"}
+    if set(window.attrib) - allowed or float(window.get("width", "0")) != 0:
+        raise UnverifiedGeometry("Unsupported paste polygon attributes")
+    try:
+        return polygon_points(window)
+    except (KeyError, ValueError) as error:
+        raise UnverifiedGeometry(f"Invalid paste polygon: {error}") from None
+
+
+def smd_pads(root: ET.Element, top: bool = True, *, kind="paste", excluded=False) -> list[tuple[str, list[Point]]]:
+    """Check the central 60% for coverage, the entire land for DNP and all custom windows."""
+    from .footprints import _rect_corners, transform
     board = root.find("./drawing/board")
+    variant = selected_variant(board)
     pkgs = {(lib.get("name"), pk.get("name")): pk for lib in board.iterfind("./libraries/library")
             for pk in lib.iterfind("./packages/package")}
     out = []
@@ -921,16 +1179,32 @@ def smd_pads(root: ET.Element, top: bool = True, *, kind="paste") -> list[tuple[
         if pk is None:
             continue
         ang, mir = parse_rot(el.get("rot"))
+        if kind == "paste":
+            if population(el, variant) == excluded:
+                continue
+            xf, _, _ = transform(el)
+            layer = "31" if top != mir else "32"
+            for index, window in enumerate(pk.findall(f"*[@layer='{layer}']"), 1):
+                if window.tag == "rectangle":
+                    points = _rect_corners(window)
+                elif window.tag in ("polygon", "polygonshape"):
+                    points = paste_polygon(window)
+                else:
+                    raise UnverifiedGeometry(f"Unsupported custom paste window on {el.get('name')}")
+                if len(set(points)) < 3:
+                    raise UnverifiedGeometry(f"Invalid custom paste window on {el.get('name')}")
+                out.append((f"{el.get('name')}.window{index}", [xf(*point) for point in points]))
         for s in pk.iterfind("smd"):
             if ((s.get("layer") == "1") != mir) != top:
                 continue
-            if kind == "paste" and (s.get("cream") == "no" or s.get("solderPaste") == "off"):
+            if kind == "paste" and not excluded and (s.get("cream") == "no" or s.get("solderPaste") == "off"):
                 continue
             if kind == "mask" and (s.get("stop") == "no" or s.get("solderMask") == "off"):
                 continue
             cx, cy = _xf(_f(s, "x"), _f(s, "y"), _f(el, "x"), _f(el, "y"), ang, mir)
             prot, _ = parse_rot(s.get("rot"))
-            dx, dy = _f(s, "dx") * 0.3, _f(s, "dy") * 0.3
+            half = .5 if excluded else .3
+            dx, dy = _f(s, "dx") * half, _f(s, "dy") * half
             corners = [_xf(x, y, cx, cy, ang + prot, mir)
                        for x, y in ((-dx, -dy), (dx, -dy), (dx, dy), (-dx, dy))]
             out.append((f"{el.get('name')}.{s.get('name')}", corners))
@@ -952,12 +1226,26 @@ def _bounds(points: list[Point]) -> tuple[float, float, float, float]:
     return min(xs), min(ys), max(xs), max(ys)
 
 
-def uncovered_pads(path: str, pads) -> list[str]:
-    flashes, draws, regions = gerber_ops(path)
+def _aperture_hits_pad(corners, a, b, kind, rx, ry):
+    from .pairs import _seg_dist
+    if kind == "R":
+        x, y = a
+        rect = [(x-rx, y-ry), (x+rx, y-ry), (x+rx, y+ry), (x-rx, y+ry)]
+        return _contour_hits_pad(rect + rect[:1], corners)
+    return _inside_poly(corners, *a) or any(_seg_dist(a, b, c, d) <= rx
+                                            for c, d in zip(corners, corners[1:] + corners[:1]))
+
+
+def uncovered_pads(path: str, pads, *, excluded=False) -> list[str]:
+    shapes = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        flashes, draws, regions = _gerber_ops(f.read(), path, mask_shapes=shapes)
     contours = [(contour, _bounds(contour)) for region in regions for contour in region]
     miss = []
     for name, corners in pads:
         bx0, by0, bx1, by1 = _bounds(corners)
+        if excluded and any(_aperture_hits_pad(corners, *shape) for shape in shapes):
+            continue
         if any(bx0 <= x <= bx1 and by0 <= y <= by1 and _inside_poly(corners, x, y) for x, y in flashes):
             continue
         if any(min(a[0], b[0]) <= bx1 and max(a[0], b[0]) >= bx0 and

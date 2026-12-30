@@ -16,7 +16,7 @@ from ..gerbers import design_holes
 from ..junctions import overlapping_runs
 from ..net_classes import _mm as rule_mm
 from ..pairs import _seg_dist
-from ..placement_check import pads as placed_pads
+from ..placement_check import _stadium, pads as placed_pads
 from ..part_placement import verify_names
 from ..router import route_minimums
 from ..stitch import _inside_poly, _restrict_polygon, board_obstacles, outline_contours, segments_intersect
@@ -303,7 +303,11 @@ def _route_components(signal, pads, stack, allowed, via_limit, via_owners, outli
 
     via_points, via_nodes = set(), set()
     vias = []
-    for via, owner in zip(signal.vias, via_owners):
+    owners = {id(via): owner for via, owner in zip(signal.vias, via_owners, strict=True)}
+    if len({(v.x, v.y, v.extent) for v in signal.vias}) != len(signal.vias):
+        errors.append("duplicate via")
+    for via in signal.physical_vias(stack):
+        owner = owners.get(id(via))
         point = via.x, via.y
         nodes = [(*point, layer) for layer in stack]
         if (via.extent != f"{stack[0]}-{stack[-1]}"
@@ -324,7 +328,8 @@ def _route_components(signal, pads, stack, allowed, via_limit, via_owners, outli
             via_points.add(point)
             via_nodes.update(nodes)
             components.join(nodes)
-            vias.append((owner, nodes[0]))
+            if id(via) in owners:  # The per-connection routing budget excludes native plane stitching.
+                vias.append((owner, nodes[0]))
             diameters = annular_copper(rules, "Via", via.drill, via.diameter, inner=len(stack) > 2)
             if fills:
                 for x, y, layer in nodes:
@@ -429,7 +434,7 @@ def _pad_copper(root, board, rules, stack, *, samples=False):
             yield label, smd_layer(node, stack, mirrored), points
         else:
             shape = node.get("shape", "round").lower()
-            if shape not in ("round", "square", "octagon", "long", "offset"):
+            if shape not in ("round", "square", "octagon", "long", "offset", "slot"):
                 raise UnverifiedGeometry(f"{'.'.join(label)}: unsupported copper pad shape {shape}")
             if any(rules.get(rule, "-1") != "-1" for rule in ("psTop", "psBottom", "psFirst")):
                 raise UnverifiedGeometry(f"{'.'.join(label)}: unsupported design-rule pad shape override")
@@ -441,6 +446,18 @@ def _pad_copper(root, board, rules, stack, *, samples=False):
             )
             for layer in stack:
                 side = "top" if layer == stack[0] else "bottom" if layer == stack[-1] else "inner"
+                if pad.slot_axis:
+                    a, b = pad.slot_axis
+                    if samples:
+                        # Discard samples inside the routed opening, including the straight section.
+                        radius = float(node.attrib["drill"]) / 2
+                        points = [p for x, y in (a, b, (pad.x, pad.y))
+                                  for p in _ring_samples(x, y, 2 * radius, diameters[side])
+                                  if _seg_dist(a, b, p, p) > radius]
+                    else:
+                        points = _stadium(*a, *b, diameters[side] / 2)
+                    yield label, layer, points
+                    continue
                 if samples:
                     diameter = diameters[side] * (math.cos(math.pi / 8) if shape == "octagon" else 1)
                     yield label, layer, _ring_samples(pad.x, pad.y, float(node.attrib["drill"]), diameter)
@@ -551,25 +568,32 @@ def _element_attributes(board):
 
 def _drill_spacing(root, rules):
     drilled, _ = design_holes(root)
-    holes = sorted(drilled.holes, key=lambda hole: (hole[1], hole[2], hole[0]))
+    holes = [(x, x, drill, (x, y), (x, y)) for drill, x, y in drilled.holes]
+    for slot in drilled.slots:
+        a, b = sorted((slot.start, slot.end))
+        holes.append((a[0], b[0], slot.width, a, b))
+    holes.sort()
     minimum = rule_mm(rules.get("mdDrill")) or 0.0
-    largest_radius = max((drill / 2 for drill, _, _ in holes), default=0.0)
+    if not 0 <= minimum < math.inf:
+        raise ValueError("mdDrill must be a finite nonnegative spacing")
+    largest_radius = max((hole[2] / 2 for hole in holes), default=0.0)
     violations = []
-    for index, (drill, x, y) in enumerate(holes):
+    for index, (_, right, drill, a, b) in enumerate(holes):
         for next_index in range(index + 1, len(holes)):
-            other, xx, yy = holes[next_index]
-            if xx - x >= minimum + drill / 2 + largest_radius:
+            left, _, other, c, d = holes[next_index]
+            if left - right >= minimum + drill / 2 + largest_radius:
                 break
-            gap = math.hypot(xx - x, yy - y) - (drill + other) / 2
+            distance = math.dist(a, c) if a == b and c == d else _seg_dist(a, b, c, d)
+            gap = distance - (drill + other) / 2
             if gap < minimum - 1e-6:
-                violations.append(f"({x:g}, {y:g}) to ({xx:g}, {yy:g}): {gap:.4f} mm")
+                violations.append(f"({a[0]:g}, {a[1]:g}) to ({c[0]:g}, {c[1]:g}): {gap:.4f} mm")
     if violations:
         raise ValueError(f"{len(violations)} drill spacings below {minimum:g} mm: " + ", ".join(violations[:10]))
 
 
 def _via_annulus_overlaps(design, stack):
     vias = sorted((via.x, via.y, name, via.drill, via.diameter)
-                  for name, signal in design.signals.items() for via in signal.vias
+                  for name, signal in design.signals.items() for via in signal.physical_vias(stack)
                   if via.extent == f"{stack[0]}-{stack[-1]}" and via.drill > 0
                   and all(math.isfinite(n) for n in (via.x, via.y, via.drill, via.diameter)))
     radii = [annular_copper(design.rules, "Via", drill, diameter, inner=len(stack) > 2)

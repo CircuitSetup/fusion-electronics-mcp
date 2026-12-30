@@ -286,9 +286,9 @@ def inspect_fusion_commands(query: str = '', command_id: str | None = None, limi
 @tool(CHANGE)
 def refill_pours(expected_document_id: str) -> dict:
     """Run Fusion's native Re-fill Copper Pours (Electron::PolyRefill) on the active PCB.
-    Pass the active board document_id from get_context. No export, ULP, editor switch or save
-    is performed. The response acknowledges the command; use the live bundled probe for
-    fill evidence before any board export. A diagnostic can clear the live display cache.
+    Pass the active board document_id from get_context. The bundled probe captures sampled
+    pour contours immediately before any XML export can clear them. A request acknowledgement
+    alone or absent contours leave fill unverified. Samples cannot establish full connectivity.
     Requires the FusionElectronicsMCP add-in 0.14.24+.
     """
     return session.bridge.call("native_board_command",
@@ -605,7 +605,7 @@ def get_board_summary() -> dict:
         "copper_layers": [{"number": n, "name": _layer_name(b, n)} for n in b.copper_layers],
         "parts": len(fab.elements), "nets": len(b.signals),
         "routed_nets": sum(1 for x in b.signals.values() if any(w.layer in b.copper_layers for w in x.wires)),
-        "vias": sum(len(x.vias) for x in b.signals.values()),
+        "vias": sum(1 for x in b.signals.values() for _ in x.physical_vias(b.copper_layers)),
         "net_classes": [{"name": name, **v} for name, v in eff.items()],
         "rules": {k: b.rules.get(k) for k in ("mdWireWire", "msWidth", "msDrill", "rvViaOuter", "layerSetup")},
     }
@@ -654,7 +654,7 @@ def list_nets(filter: str = "", limit: int = 1000) -> list[dict]:
                "schematic_pins": len(sch.nets[name].pins) if sch and name in sch.nets else 0,
                "board_contacts": len(sig.contacts) if sig else 0,
                "routed_mm": round(sum(w.length for w in sig.wires if w.layer != 19), 3) if sig else 0.0,
-               "vias": len(sig.vias) if sig else 0}
+               "vias": sum(1 for _ in sig.physical_vias(b.copper_layers)) if sig else 0}
         if "!" in name:
             ob = RV.overbar(name)
             row["readable"] = ob["readable"]
@@ -748,12 +748,20 @@ def _design_rules_xml(stackup_file: str | None):
         return None
 
 
+def _native_report(kind):
+    evidence = {}
+    errors = session.check_native(kind, evidence=evidence)
+    result = {"kind": kind, "count": len(errors), "errors": errors}
+    if evidence:
+        result["evidence"] = evidence
+    return result
+
+
 @tool(READ)
 def run_drc() -> dict:
     """Run Fusion's DRC on the board and return every violation (check_drc summarises them and
     shows what changed instead)."""
-    errors = session.check_native("board")
-    return {"kind": "board", "count": len(errors), "errors": errors}
+    return _native_report("board")
 
 
 _DRC_LAST: dict[tuple[str, ...], list] = {}     # board identity -> last check_drc errors
@@ -787,8 +795,7 @@ def check_drc(compare: bool = True, top: int = 5) -> dict:
 @tool(READ)
 def run_erc() -> dict:
     """Run Fusion's ERC on the schematic and return the findings."""
-    errors = session.check_native("schematic")
-    return {"kind": "schematic", "count": len(errors), "errors": errors}
+    return _native_report("schematic")
 
 
 @tool(READ)
@@ -1363,7 +1370,7 @@ def check_pour_clearance(nets: list[str] | None = None, classes: str = r"(?i)50\
             b = p.bbox
             reach.setdefault(p.net, []).append((p.x, p.y, max(b[2] - b[0], b[3] - b[1]) / 2))
     for n in want:
-        for v in bd.signals[n].vias:
+        for v in bd.signals[n].physical_vias(bd.copper_layers):
             reach.setdefault(n, []).append((v.x, v.y, (v.diameter or v.drill * 1.5) / 2))
     res = PCL.check(root, want, fill, heights, w_factor, h_factor, min_gap_mm,
                     clearance_mm=_mm_param(bd.rules.get("mdWireWire")), pad_reach=reach)
@@ -1383,8 +1390,8 @@ def check_solder_mask(min_dam_mm: float = 0.10, stop_frame_mm: float | None = No
     """Pads whose solder mask openings overlap (merge into one) or leave a mask dam between them
     thinner than min_dam_mm (JLC: 0.10 mm green, 0.13 mm black/white, 0.20 mm on 2 oz). Openings
     are the pad copper grown by the board's stop frame (mvStopFrame x the pad's smaller dimension,
-    within mlMinStopFrame..mlMaxStopFrame); pads with no mask opening are skipped, vias are tented
-    below mlViaStopLimit. Pads on the same part count (BGA balls, QFN pins). Only pads of two
+    within mlMinStopFrame..mlMaxStopFrame). Via mask flags and rule predictions are separate
+    from CAM openings. Use check_gerbers for artwork. Pads on the same part count. Only pads of two
     different nets are problems; same-net and unconnected pairs are counted. stop_frame_mm tries
     one expansion for every pad instead, to see what a smaller frame in the design rules would fix.
     Grouped by part pair, worst dam first, merged openings counted."""
@@ -1397,7 +1404,7 @@ def check_solder_mask(min_dam_mm: float = 0.10, stop_frame_mm: float | None = No
     thin = [p for p in res["problems"] if not p["merged"]]
     return {"design": session.active_design(), "ok": res["ok"], "min_dam_mm": min_dam_mm,
             "stop_frames_mm": res["stop_frames_mm"], "pairs": res["pairs"], "merged_pairs": res["merged"],
-            "merged": merged, "thin_dams": thin,
+            "merged": merged, "thin_dams": thin, "via_masks": res["via_masks"],
             "same_net_pairs": sum(res["same_net_pairs"].values()), "unconnected_pairs": res["unconnected_pairs"]}
 
 def _mm_param(v: str | None) -> float:
@@ -1713,14 +1720,25 @@ def inspect_cam_job(cam_job_path: str, board_path: str | None = None) -> dict:
     return cam.inspect(cam_job_path, root)[1]
 
 
+class NativeBoardSnapshot(TypedDict):
+    path: str
+    sha256: str
+    project_id: str
+    data_file_id: str
+    version: int
+    variant: str
+
+
 @tool(ADDITIVE)
-def export_gerbers(cam_job_path: str, output_path: str, expected_document_id: str) -> dict:
+def export_gerbers(cam_job_path: str, output_path: str, expected_document_id: str,
+                   native_snapshot: NativeBoardSnapshot | None = None) -> dict:
     """Preflight a local .cam preset and process the active 2D PCB into a new local .zip.
     Requires the running add-in 0.15.1+. Pass the board document_id from get_context.
-    Checks the archive and expected Gerber/Excellon
-    outputs. Run check_gerbers separately to compare geometry. Never overwrites an existing ZIP."""
+    For native stitching supply a fresh .fbrd path, SHA-256, saved project/file/version from
+    get_context and selected variant (empty for default). This also checks geometry against
+    that snapshot before publishing. Otherwise run check_gerbers separately. Never overwrites."""
     from . import cam
-    return cam.export(session, cam_job_path, output_path, expected_document_id)
+    return cam.export(session, cam_job_path, output_path, expected_document_id, native_snapshot)
 
 
 @tool(READ)
@@ -1736,6 +1754,39 @@ def check_gerbers(path: str, board_path: str | None = None) -> dict:
     from fusion_offline import gerbers as G
     root = D.read_xml(board_path if board_path is not None else _snap(schematic=False).board_xml)
     return G.check(path, root, copper_layers=len(D.parse_board_design(root).copper_layers))
+
+
+@tool(ADDITIVE)
+def split_cam_drills(board_path: str, board_sha256: str, cam_path: str, cam_sha256: str,
+                     output_path: str) -> dict:
+    """Offline only. Verify a pinned .fbrd and a pinned CAM ZIP with one combined metric
+    through-drill program. Separate PTH (including plated slots) and NPTH into a new ZIP,
+    preserving all other members. Refuse ambiguous geometry and existing targets."""
+    from .cam import split_drills
+    return split_drills(board_path, board_sha256, cam_path, cam_sha256, output_path)
+
+
+class PCBOccurrence(TypedDict):
+    ref: str
+    matrix: list[float]
+
+
+class PCBCylinder(TypedDict):
+    x_mm: float
+    y_mm: float
+    diameter_mm: float
+
+
+@tool(READ)
+def compare_pcb3d_geometry(board_path: str, board_sha256: str, occurrences: list[PCBOccurrence],
+                           cylinders: list[PCBCylinder]) -> dict:
+    """Offline only. Compare a pinned native .fbrd to a supplied inspection. Provide each
+    placed ref with its row-major 4x4 package-to-PCB matrix (translations in mm), one
+    cylinder per round drill and both end cylinders of every plated slot. Include vias.
+    Reports exact, rounded and mismatched geometry. Excludes model Z and body shape."""
+    from fusion_offline.pcb3d import compare
+    from .cam import saved_board
+    return dict(compare(saved_board(board_path, board_sha256), occurrences, cylinders), board_sha256=board_sha256)
 
 
 @tool(READ)
@@ -2648,6 +2699,8 @@ def _move_picture(root, plan, title):
 @tool(ADDITIVE)
 def add_via(net: str, x_mm: float, y_mm: float, drill_mm: float = 0.3) -> dict:
     """Add a through via on a net at (x, y) mm. The pad diameter follows the design's restring rules."""
+    from fusion_offline.solder_mask import via_mask
+    mask = {}
     def verify(before, after):
         b0, b1 = before.board(), after.board()
         old = b0.signals[net].vias if net in b0.signals else []
@@ -2659,10 +2712,12 @@ def add_via(net: str, x_mm: float, y_mm: float, drill_mm: float = 0.3) -> dict:
             remaining.remove(via)
         hit = (len(remaining) == 1 and _matches_via(remaining[0], x_mm, y_mm, drill_mm, None)
                and D.via_span(b1.copper_layers, remaining[0].extent) == tuple(b1.copper_layers))
+        if hit:
+            mask.update(via_mask(remaining[0], b1.rules))
         return hit, (f"{net} vias {len(old)} -> {len(new)}" if hit else
                      f"{net}: expected one new Auto through via at ({x_mm}, {y_mm}), drill {drill_mm} mm")
     after, detail = session.verified_write("board", C.add_via(net, x_mm, y_mm, drill_mm), verify, schematic=False)
-    return {"ok": True, "detail": detail}
+    return {"ok": True, "detail": detail, "via_mask": mask}
 
 
 @tool(ADDITIVE)
@@ -3011,7 +3066,7 @@ def _route_vias(net, route):
     if route.vias and route.via_tented:
         pre, post = _only_layers([18])
         cmds.append(pre)
-        # Fusion 2706 ignores single-via CHANGE STOP; a tiny via-only group applies it.
+        # Some builds ignore CHANGE STOP even for a group. Check the exported flag afterwards.
         for x, y in route.vias:
             corners = [(x-.0001, y-.0001), (x+.0001, y-.0001), (x+.0001, y+.0001), (x-.0001, y+.0001)]
             cmds.append('GROUP ' + ' '.join(C.pt(*p) for p in corners)
@@ -3039,10 +3094,13 @@ def _verify_route(after, net, route, width):
             bad.append(f'{net} width/path mismatch on layer {layer}')
     extent = '-'.join(map(str, route.via_extent))
     for x, y in route.vias:
-        if not any(v.extent == extent and _matches_via(v, x, y, route.via_drill, route.via_diameter_override)
-                   and abs(copper(board.rules, "Via", v.drill, v.diameter, False)["outer"] - route.via_diameter) <= .001
-                   for v in signal.vias):
+        matches = [v for v in signal.vias if v.extent == extent
+                   and _matches_via(v, x, y, route.via_drill, route.via_diameter_override)
+                   and abs(copper(board.rules, "Via", v.drill, v.diameter, False)["outer"] - route.via_diameter) <= .001]
+        if len(matches) != 1:
             bad.append(f'{net} via dimension/span missing at {x:g},{y:g}')
+        elif route.via_tented and matches[0].always_stop:
+            bad.append(f'{net} via mask at {x:g},{y:g} still has alwaysstop=yes. Verify tenting in Properties and CAM.')
     return bad
 
 
@@ -3709,22 +3767,23 @@ def _layer_selection(layers, guard=None):
     return pre, post, vis
 
 
+def _restore_layers(target_id, post, visible):
+    if (session.context().get("active_document") or {}).get("document_id") != target_id:
+        raise WriteUncertain("Inspect the original PCB. Cannot restore layers on a different document.")
+    read_guard = {"expected_document_id": target_id, "target_document_id": target_id}
+    current = session.bridge.call("layers", read_guard, timeout=60)["layers"]
+    expected = set(visible) - _NO_DISPLAY
+    if {layer["number"] for layer in current if layer["visible"]} - _NO_DISPLAY != expected:
+        session.run(post, "board", expected_document_id=target_id)
+        current = session.bridge.call("layers", read_guard, timeout=60)["layers"]
+        if {layer["number"] for layer in current if layer["visible"]} - _NO_DISPLAY != expected:
+            raise WriteUncertain("Inspect the original PCB. Fusion did not restore the layer visibility.")
+
+
 def _verified_pick_write(snap, layers, commands, verify):
     target_id = snap.target_document_id or snap.document_id
     guard = {"expected_document_id": snap.document_id, "target_document_id": target_id}
     pre, post, visible = _layer_selection(layers, guard)
-
-    def restore_view():
-        if (session.context().get("active_document") or {}).get("document_id") != target_id:
-            return
-        read_guard = {"expected_document_id": target_id, "target_document_id": target_id}
-        current = session.bridge.call("layers", read_guard, timeout=60)["layers"]
-        expected = set(visible) - _NO_DISPLAY
-        if {layer["number"] for layer in current if layer["visible"]} - _NO_DISPLAY != expected:
-            session.run(post, "board", expected_document_id=target_id)
-            current = session.bridge.call("layers", read_guard, timeout=60)["layers"]
-            if {layer["number"] for layer in current if layer["visible"]} - _NO_DISPLAY != expected:
-                raise WriteUncertain("Inspect the original PCB. Fusion did not restore the layer visibility.")
 
     try:
         result = session.verified_write("board", f"{pre} {commands} {post}", verify,
@@ -3732,9 +3791,9 @@ def _verified_pick_write(snap, layers, commands, verify):
     except WriteUncertain:
         raise
     except WriteFailed:
-        restore_view()
+        _restore_layers(target_id, post, visible)
         raise
-    restore_view()
+    _restore_layers(target_id, post, visible)
     return result
 
 
@@ -4665,7 +4724,8 @@ def get_design_rules() -> dict:
     import re as _re
     x = session.bridge.call("design_rules", timeout=60)["xml"]
     keys = ("mdWireWire", "mdWirePad", "mdWireVia", "mdPadPad", "mdPadVia", "mdViaVia", "mdCopperDimension",
-            "msWidth", "msDrill", "rvViaOuter", "rlMinViaOuter", "layerSetup")
+            "msWidth", "msDrill", "rvViaOuter", "rlMinViaOuter", "layerSetup",
+            "mlMinStopFrame", "mlMaxStopFrame", "mlViaStopLimit")
     vals = {k: (_re.search(r'name="' + k + r'" value="([^"]*)"', x) or [None, None])[1] for k in keys}
     warn = []
     if vals.get("mdCopperDimension") in ("40mil", "1.016mm"):
@@ -4676,7 +4736,8 @@ def get_design_rules() -> dict:
         warn.append("minimum drill is the 0.35 mm default; check it against your fab")
     from fusion_offline import rules_edit as RE
     more = RE.settings(x)
-    return {"params": vals, "teardrops": more["teardrops"], "pair": more["pair"],
+    mask = [r.attrib for r in ET.fromstring(x).findall(".//rule[@builtin_ruleid='34']")]
+    return {"params": vals, "mask_rules": mask, "teardrops": more["teardrops"], "pair": more["pair"],
             "clearances_mm": more["clearances_mm"], "warnings": warn + more["warnings"]}
 
 
@@ -4721,7 +4782,7 @@ def _save_rule_file(name: str, text: str, out_dir: str | None, suffix: str = '.e
         raise ValueError(f"out_dir must be inside {', '.join(allowed)}")
     os.makedirs(folder, exist_ok=True)
     prefix = re.sub(r"[^\w.+-]+", "_", name)[:120] + "-"
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=real, prefix=prefix,
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=real, prefix=prefix,
                                      suffix=suffix, delete=False) as f:
         try:
             f.write(text)
@@ -4836,7 +4897,9 @@ def check_layer_stack(plan_file: str) -> dict:
 @tool(ADDITIVE)
 def edit_design_rules(teardrops: dict | None = None, pair_max_length_difference_mm: float | None = None,
                       pair_gap_factor: float | None = None, clearances_mm: dict | None = None,
-                      out_dir: str | None = None, allow_unsaved: bool = False) -> dict:
+                      out_dir: str | None = None, allow_unsaved: bool = False,
+                      mask_expansion_mm: float | None = None, source_edru_path: str | None = None,
+                      source_sha256: str | None = None) -> dict:
     """Change design rules WITHOUT touching the design (the API cannot write rules): writes a rule
     file (.edru) from the board's current rules with the changes, every class kept, to load in
     Fusion's DRC dialog (Rules > Load).
@@ -4846,14 +4909,27 @@ def edit_design_rules(teardrops: dict | None = None, pair_max_length_difference_
     default 10 mm checks nothing useful; see length_tolerances); pair_gap_factor: Fusion's pair gap
     factor. clearances_mm: built-in clearances {"wire_wire", "wire_pad", "wire_via", "pad_pad",
     "pad_via", "via_via": mm}. Refuses while the design has unsaved changes (allow_unsaved to override).
-    get_design_rules shows the current values. out_dir: the per-user rules folder (default), the
+    Use mask_expansion_mm alone for a fixed expansion in native rule 34 and both classic
+    stop-frame parameters. Supply source_edru_path and source_sha256 to edit a DRC SAVE
+    snapshot entirely offline. out_dir: the per-user rules folder (default), the
     temp folder, or a folder in the user's Downloads or Documents."""
     from fusion_offline import rules_edit as RE
-    root, xml, note, board_name = _rules_base(allow_unsaved)
-    classes = {int(c.get("number")): c.get("name") for c in root.iterfind("./drawing/board/classes/class")}
+    if source_edru_path is not None or source_sha256 is not None:
+        from pathlib import Path
+        from fusion_offline.compiler.paths import read_pinned_file
+        if mask_expansion_mm is None or not source_edru_path or Path(source_edru_path).suffix.lower() != ".edru":
+            raise ValueError("Supply a pinned native .edru for a mask expansion edit")
+        xml = read_pinned_file(source_edru_path, source_sha256, 16 * 1024 * 1024).decode("utf-8")
+        if "<!ENTITY" in xml:
+            raise ValueError("Custom XML entities are unsupported in native rules")
+        classes, note, board_name = {}, source_sha256, Path(source_edru_path).stem
+    else:
+        root, xml, note, board_name = _rules_base(allow_unsaved)
+        classes = {int(c.get("number")): c.get("name") for c in root.iterfind("./drawing/board/classes/class")}
     clamped: list[str] = []
     text, changes, unchanged = RE.edit(xml, classes, teardrops, pair_max_length_difference_mm, pair_gap_factor,
-                                       clearances_mm, title=f"{board_name} (edited rules)", clamped=clamped)
+                                       clearances_mm, title=f"{board_name} (edited rules)", clamped=clamped,
+                                       mask_expansion_mm=mask_expansion_mm)
     if not changes:
         return {"file": None, "changes": [], "unchanged": unchanged, "based_on": note,
                 "note": "every value asked for is already in the rules: no file written"}
@@ -5887,7 +5963,25 @@ def plan_variant(part, info: dict, variant: str, pin_map: dict[str, str] | None,
 
 
 @tool(CHANGE)
-def update_from_libraries(refresh_parts: list[str] | None = None) -> dict:
+def set_assembly_variant(expected_document_id: str, variant: str, dnp_refs: list[str] | None = None,
+                         dry_run: bool = True) -> dict:
+    """On the pinned active schematic select an existing assembly variant, or create a new
+    one with the exact dnp_refs list. Empty variant selects the default. Preview first.
+    Verifies population in both editors, PCB geometry and BOM/CPL exclusions. Never saves."""
+    from .assembly import set_variant
+    with session.bridge.lock.hold("assembly variant"):
+        return set_variant(session, expected_document_id, variant, dnp_refs, dry_run)
+
+
+class FootprintSource(TypedDict):
+    path: str
+    sha256: str
+
+
+@tool(CHANGE)
+def update_from_libraries(refresh_parts: list[str] | None = None,
+                          expected_footprints: dict[str, FootprintSource] | None = None,
+                          expected_document_id: str | None = None) -> dict:
     """Update the open design from all its libraries (Fusion's 'Update all'): brings in library
     changes such as attributes (e.g. JLC-ROTATION / JLC-X-OFFSET / JLC-Y-OFFSET) and 3D packages.
     Save the library and close it first.
@@ -5896,61 +5990,98 @@ def update_from_libraries(refresh_parts: list[str] | None = None) -> dict:
     package's model was replaced). refresh_parts (reference designators, one per device is enough, e.g. ["J3",
     "J9"]) re-pulls those parts' devices from their library with REPLACE, accepting Fusion's
     "a different version of device set ... update?" question (every part of that device follows).
-    Returns the attribute changes and every part's 3D model afterwards, listing parts with none."""
+    Supply the board document ID and expected_footprints keyed by reference, each with the
+    path and SHA-256 of a reviewed .lbr. Unpinned refreshes are unverified. Switches to the
+    default in the linked schematic for updates, then restores the original variant."""
+    from .assembly import default_variant
     with session.bridge.lock.hold("update from libraries"):
-        return _update_from_libraries(refresh_parts, session.activate_target("board")["document_id"])
+        board_id = session.edit_target("board")[1]["document_id"]
+        if expected_document_id is not None and board_id != expected_document_id:
+            raise ValueError("Wrong PCB document for library update")
+        if session.activate_target("board")["document_id"] != board_id:
+            raise ValueError("PCB changed before library update")
+        with default_variant(session, board_id) as (variant, original, read_default):
+            result = _update_from_libraries(refresh_parts, board_id, expected_footprints or {}, original, read_default)
+        return dict(result, variant=variant)
 
 
-def _update_from_libraries(refresh_parts, board_id):
+def _update_from_libraries(refresh_parts, board_id, expected_footprints, original, read_default):
+    from fusion_offline import assembly
+    from .assembly import check_command, expected_geometry, versions
     guard = {"expected_document_id": board_id}
     board_guard = dict(guard, target_document_id=board_id)
-
-    def snapshot(schematic=False):
-        return session.snapshot(schematic=schematic, editor="board", **board_guard)
 
     def attrs(sn):
         root = D.read_xml(sn.board_xml)
         return {e.get("name"): {a.get("name"): a.get("value") for a in e.iterfind("attribute")}
                 for e in root.iterfind(".//board/elements/element")}
-    before = attrs(snapshot())
-    session.bridge.call("update_libraries", guard, timeout=300)
-    refreshed, unexpected = [], []
-    if refresh_parts:
-        snap = snapshot(schematic=True)
-        broot, sroot = D.read_xml(snap.board_xml), D.read_xml(snap.sch_xml)
-        els = {e.get("name"): e for e in broot.iterfind(".//board/elements/element")}
-        parts = {p.get("name"): p for p in sroot.iterfind(".//parts/part")}
-        for ref in refresh_parts:
-            e, p = els.get(ref), parts.get(ref)
-            if e is None or p is None:
-                raise ValueError(f"no part {ref!r} on the board and schematic")
-            spec = f"{p.get('deviceset')}{p.get('device') or ''}@{p.get('library')}"
-            mirrored = (e.get("rot") or "").startswith("M")
-            pre, post, visible = _layer_selection([24 if mirrored else 23], board_guard)
-            res = session.bridge.call("run", {"commands": f"GRID MM; {pre} REPLACE {C.q(spec)} "
-                                                          f"{C.pt(float(e.get('x')), float(e.get('y')))}; {post}",
-                                              "editor": "board", **guard}, timeout=300,
-                                      answers=[(r"already present in this file and needs to be updated", "Yes")])
-            layers = session.bridge.call("layers", board_guard, timeout=60)["layers"]
-            if {l["number"] for l in layers if l["visible"]} - _NO_DISPLAY != set(visible) - _NO_DISPLAY:
-                session.run(post, "board", **guard)
-            if (res.get("batch") or {}).get("success") is False:
-                raise WriteFailed(f"Fusion rejected REPLACE for {ref}: {res['batch'].get('failed')}")
-            refreshed.append({"part": ref, "device": spec, "messages": res.get("messages")})
-            unexpected += [f"{d.get('title')}: {d.get('text')}"[:160] for d in res.get("dialogs") or []
-                           if not d.get("expected") and d.get("title") != "REPLACE"]
-    after = attrs(snapshot())
+    before = attrs(original)
+    board = D.read_xml(original.board_xml)
+    footprints = assembly.elements(board)
+    expected = expected_geometry(footprints, expected_footprints)
+    old = versions(original)
+    refs = set(refresh_parts or []) | expected.keys()
+    if any(ref not in footprints or ref not in old[1] for ref in refs):
+        raise ValueError("Only refresh parts present on both board and schematic")
+    update = session.bridge.call("update_libraries", guard, timeout=300)
+    check_command(update, "UPDATE", board_id)
+    final = read_default()
+    attempted = {}
+    for ref in refresh_parts or []:
+        broot, sroot = D.read_xml(final.board_xml), D.read_xml(final.sch_xml)
+        e = next((el for el in broot.findall(".//elements/element") if el.get("name") == ref), None)
+        p = next((part for part in sroot.findall(".//parts/part") if part.get("name") == ref), None)
+        if (e is None or p is None or e.get("library") != p.get("library")
+                or assembly.elements(broot)[ref][:-1] != footprints[ref][:-1]):
+            raise WriteUncertain(f"Part identity or placement changed before REPLACE for {ref}")
+        spec = f"{p.attrib['deviceset']}{p.get('device') or ''}@{p.attrib['library']}"
+        mirrored = footprints[ref][3][1]
+        pre, post, visible = _layer_selection([24 if mirrored else 23], board_guard)
+        try:
+            res = session.run(f"{pre} REPLACE {C.q(spec)} {C.pt(float(e.get('x')), float(e.get('y')))}; {post}",
+                              "board", **guard, timeout=300, check_dialogs=False,
+                              answers=[(r"already present in this file and needs to be updated", "Yes")])
+        finally:
+            _restore_layers(board_id, post, visible)
+        check_command(res, f"REPLACE for {ref}", board_id)
+        attempted[ref] = spec
+        final = read_default()
+    after = attrs(final)
+    observed = D.read_xml(final.board_xml)
+    actual = assembly.elements(observed)
+    if (assembly.routing(board) != assembly.routing(observed)
+            or {r: row[:-1] for r, row in footprints.items()} != {r: row[:-1] for r, row in actual.items()}):
+        raise WriteUncertain("PCB routing, placement or package identity changed during library update")
+    pinned = {footprints[ref][0] for ref in expected}
+    refs.update(r for r in actual if actual[r] != footprints[r] and actual[r][0] not in pinned)
+    new = versions(final)
+    checks, revisions, refreshed = {}, {}, []
+    for ref in sorted(refs):
+        prior, current = ([side.get(ref) for side in pair] for pair in (old, new))
+        status = ("unverified" if ref not in expected else
+                  "verified" if actual[ref][-1] == expected[ref] else "mismatch")
+        if any(v is not None for v in prior + current):
+            revisions[ref] = dict(before=prior, after=current)
+            if (not current[0] or current[0] != current[1]
+                    or any(not v.isdecimal() for v in prior + current if v is not None)
+                    or any(int(v) > int(current[0]) for v in prior if v is not None)):
+                status = "version_mismatch"
+        checks[ref] = status
+        if status == "verified" and ref in attempted and (prior != current or actual[ref] != footprints[ref]):
+            refreshed.append({"part": ref, "device": attempted[ref]})
     changed = {ref: {k: v for k, v in a.items() if before.get(ref, {}).get(k) != v}
                for ref, a in after.items() if a != before.get(ref)}
-    out = {"ok": not unexpected, "parts_changed": len(changed), "changes": changed, "refreshed": refreshed,
-           "unexpected_dialogs": unexpected}
+    ok = bool(checks) and all(value == "verified" for value in checks.values())
+    out = {"ok": ok, "footprints": checks, "parts_changed": len(changed), "changes": changed, "refreshed": refreshed,
+           "unexpected_dialogs": [], "library_versions": revisions}
     try:
         els3d = session.bridge.call("elements3d", guard, timeout=60)["elements"]
         out["models"] = {e["name"]: e["package3d"] for e in els3d}
         out["parts_without_3d_model"] = sorted(e["name"] for e in els3d if not e["package3d"])
     except Exception as ex:                      # add-in older than 0.13
         out["models"] = f"not readable: {ex}"[:200]
-    out["next"] = "push_3d to bring the change into the 3D PCB"
+    out["next"] = ("push_3d to bring the change into the 3D PCB" if ok else
+                   "Check the board and schematic library versions and verify exported pads against pinned libraries before continuing.")
     return out
 
 

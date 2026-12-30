@@ -80,9 +80,15 @@ class GuardedOperationsTest(unittest.TestCase):
         self.assertEqual(Session.with_grid("GRID MM;  " + value), "GRID MM 0.0001; " + value + " GRID LAST;")
 
     def test_library_refresh_guards_each_native_operation(self):
+        from hashlib import sha256
+        from tempfile import TemporaryDirectory
         session = Mock()
         session.bridge.lock.hold.return_value = contextlib.nullcontext()
         session.activate_target.return_value = {"document_id": "reviewed"}
+        session.edit_target.side_effect = lambda kind, *args: ({}, {"document_id": "reviewed" if kind == "board" else "sch"})
+        session.assembly_variant.return_value = ""
+        session.with_grid = Session.with_grid
+        session.run.side_effect = lambda *a, **kw: Session.run(session, *a, **kw)
         session.snapshot.return_value = Snapshot((FIX / 'mini.brd').read_bytes(), (FIX / 'mini.sch').read_bytes())
         session.context.return_value = {"active_document": {"document_id": "reviewed"}}
         calls = []
@@ -96,8 +102,12 @@ class GuardedOperationsTest(unittest.TestCase):
             return {}
 
         session.bridge.call.side_effect = call
-        with patch.object(S, "session", session):
-            self.assertTrue(S.update_from_libraries.__wrapped__(["R1"])["ok"])
+        with patch.object(S, "session", session), TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "verified.lbr"
+            path.write_bytes(b"<eagle><drawing>" + ET.tostring(ET.parse(FIX / "mini.brd").find(".//library"))
+                             + b"</drawing></eagle>")
+            pin = {"path": str(path), "sha256": sha256(path.read_bytes()).hexdigest()}
+            self.assertTrue(S.update_from_libraries.__wrapped__(["R1"], {"R1": pin})["ok"])
         self.assertTrue({"update_libraries", "run"} <= {op for op, _ in calls})
         for op, args in calls:
             self.assertEqual((args or {}).get("expected_document_id"), "reviewed", op)

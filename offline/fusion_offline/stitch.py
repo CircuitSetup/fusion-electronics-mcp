@@ -145,32 +145,51 @@ def segments_intersect(a, b, c, d):
     return cross(a, b, c)*cross(a, b, d) <= 1e-20 and cross(c, d, a)*cross(c, d, b) <= 1e-20
 
 
-def _restrict_polygon(polygon, stack, source_ref=None, transform=lambda x, y: (x, y), mirror=False, *, checkpoint=None):
-    try:
-        points = tuple(transform(float(v.attrib['x']), float(v.attrib['y'])) for v in polygon.findall('vertex'))
-        half = float(polygon.get('width', '0')) / 2
-        if any(float(v.get('curve', '0')) != 0 for v in polygon.findall('vertex')):
-            raise ValueError('curved restrict polygons are not supported')
+def polygon_points(polygon, transform=lambda x, y: (x, y), *, checkpoint=None):
+    """One simple straight outline. Fusion stores both source vertices and a closed contour."""
+    def vertices(group):
+        if any(v.tag != 'vertex' or set(v.attrib) - {'x', 'y', 'curve'} or len(v)
+               or float(v.get('curve', '0')) != 0 for v in group):
+            raise ValueError('unsupported or curved polygon segments')
+        return tuple((float(v.attrib['x']), float(v.attrib['y'])) for v in group)
+
+    if polygon.tag == 'polygonshape':
+        if ([c.tag for c in polygon] != ['polygonoutlineobjects', 'polygonoutlinesegments']
+                or any(c.attrib for c in polygon)):
+            raise ValueError('unsupported native outline or apertures')
+        points = vertices(polygon[0])
+        if not points or points[0] == points[-1] or vertices(polygon[1]) != points + points[:1]:
+            raise ValueError('native outline must be a single matching closed contour')
+    else:
+        points = vertices(polygon)
         if points and points[0] == points[-1]:
             points = points[:-1]
-        if (len(points) < 3 or len(set(points)) != len(points) or half < 0
-                or not all(math.isfinite(n) for p in points for n in p) or not math.isfinite(half)):
-            raise ValueError('invalid restrict vertices or width')
-        area2 = sum(a[0]*b[1]-b[0]*a[1] for a, b in zip(points, points[1:]+points[:1]))
-        if abs(area2) < 1e-10:
-            raise ValueError('restrict polygon has no area')
-        edges = list(zip(points, points[1:]+points[:1]))
-        checked = 0
-        for i, (a, b) in enumerate(edges):
-            for j in range(i+2, len(edges)):
-                if i == 0 and j == len(edges)-1:
-                    continue
-                if checkpoint:
-                    if checked % 64 == 0:
-                        checkpoint()
-                    checked += 1
-                if segments_intersect(a, b, *edges[j]):
-                    raise ValueError('restrict polygon intersects itself')
+    points = tuple(transform(*p) for p in points)
+    if len(points) < 3 or len(set(points)) != len(points) or not all(math.isfinite(n) for p in points for n in p):
+        raise ValueError('invalid polygon vertices')
+    edges = list(zip(points, points[1:]+points[:1]))
+    if abs(sum(a[0]*b[1]-b[0]*a[1] for a, b in edges)) < 1e-10:
+        raise ValueError('polygon has no area')
+    checked = 0
+    for i, (a, b) in enumerate(edges):
+        for j in range(i+2, len(edges)):
+            if i == 0 and j == len(edges)-1:
+                continue
+            if checkpoint:
+                if checked % 64 == 0:
+                    checkpoint()
+                checked += 1
+            if segments_intersect(a, b, *edges[j]):
+                raise ValueError('polygon intersects itself')
+    return points
+
+
+def _restrict_polygon(polygon, stack, source_ref=None, transform=lambda x, y: (x, y), mirror=False, *, checkpoint=None):
+    try:
+        points = polygon_points(polygon, transform, checkpoint=checkpoint)
+        half = float(polygon.get('width', '0')) / 2
+        if not 0 <= half < math.inf:
+            raise ValueError('invalid restrict width')
         layer = int(polygon.attrib['layer'])
         layers = _restrict_layers(layer, stack, mirror, polygon.get("restrictlayers"))
     except (ValueError, KeyError, TypeError) as error:
@@ -198,8 +217,8 @@ def _restrict_layers(layer, stack, mirror=False, mask=None):
 def _restrict_shape(shape, stack, source_ref=None, transform=lambda x, y: (x, y), mirror=False, *, checkpoint=None):
     """Normalize supported native filled outlines without changing the exported XML."""
     try:
-        polygon = ET.Element('polygon', layer=shape.attrib['layer'])
         if shape.tag == 'rectangle':
+            polygon = ET.Element('polygon', layer=shape.attrib['layer'])
             if (shape.get('rot', 'R0') != 'R0' or len(shape)
                     or set(shape.attrib) - {'x1', 'y1', 'x2', 'y2', 'layer', 'rot', 'restrictlayers'}):
                 raise ValueError('rotated or nested restrict rectangles are unsupported')
@@ -209,20 +228,9 @@ def _restrict_shape(shape, stack, source_ref=None, transform=lambda x, y: (x, y)
             for x, y in ((x1, y1), (x2, y1), (x2, y2), (x1, y2)):
                 ET.SubElement(polygon, 'vertex', x=str(x), y=str(y))
         else:
-            if ([c.tag for c in shape] != ['polygonoutlineobjects', 'polygonoutlinesegments']
-                    or set(shape.attrib) - {'layer', 'restrictlayers'}):
+            if shape.tag != 'polygonshape' or set(shape.attrib) - {'layer', 'restrictlayers'}:
                 raise ValueError('unsupported native restrict outline or apertures')
-            objects, segments = list(shape)
-            if any(v.tag != 'vertex' or set(v.attrib) - {'x', 'y', 'curve'} or len(v)
-                   for group in (objects, segments) for v in group):
-                raise ValueError('unsupported native restrict outline segments')
-            def vertices(group):
-                return [(float(v.attrib['x']), float(v.attrib['y']), float(v.get('curve', '0'))) for v in group]
-            points, closed = vertices(objects), vertices(segments)
-            if not points or closed != points + points[:1]:
-                raise ValueError('native restrict outline must be a single matching closed contour')
-            for vertex in objects:
-                ET.SubElement(polygon, 'vertex', vertex.attrib)
+            polygon = shape
         obstacle = _restrict_polygon(polygon, stack, source_ref, transform, mirror, checkpoint=checkpoint)
         mask = shape.get('restrictlayers')
         if shape.tag == 'polygonshape' and mask is None and obstacle.restrict_layer != 43:
@@ -326,7 +334,8 @@ def board_obstacles(root: ET.Element, *, checkpoint=None) -> tuple[list[Obstacle
         for pad in pk.iterfind("pad"):
             if checkpoint:
                 checkpoint()
-            LibraryPad.from_xml(pad).require_supported_geometry(el.get("name"), rules=rules)
+            plated = LibraryPad.from_xml(pad)
+            plated.require_supported_geometry(el.get("name"), rules=rules)
             cx, cy = _xf(_f(pad, "x"), _f(pad, "y"), ex, ey, ang, mir)
             drill = _f(pad, "drill")
             dia = max(annular_copper(rules, "Pad", drill, _f(pad, "diameter"), len(stack) > 2).values())
@@ -334,7 +343,9 @@ def board_obstacles(root: ET.Element, *, checkpoint=None) -> tuple[list[Obstacle
             shape = (pad.get("shape") or "round").lower()
             prot, _ = parse_rot(pad.get("rot"))
             a = (ang + prot) * (-1 if mir else 1)
-            if shape in ("long", "offset"):
+            if shape == "slot":
+                obs.append(_stadium(net_, cx, cy, dia + plated.slot_length - drill, dia, a, None))
+            elif shape in ("long", "offset"):
                 rule = "psElongationLong" if shape == "long" else "psElongationOffset"
                 extension = dia * _f(rules, rule, 100) / 100
                 if shape == "offset":
@@ -459,8 +470,10 @@ def drill_keepouts(root, rules, drill, *, checkpoint=None):
 
     drilled, _ = design_holes(root, checkpoint=checkpoint)
     gap = rule_mm(rules.get("mdDrill")) or 0.0
-    return [Obstacle("circle", None, False, (x, y, (size + drill) / 2 + gap))
-            for size, x, y in drilled.holes]
+    return ([Obstacle("circle", None, False, (x, y, (size + drill) / 2 + gap))
+             for size, x, y in drilled.holes] +
+            [Obstacle("seg", None, False, (*slot.start, *slot.end, (slot.width + drill) / 2 + gap))
+             for slot in drilled.slots])
 
 
 def native_stitch_script(net: str, points_mm, *, pitch_mm: float, drill_mm: float, offset_mm: float,
@@ -736,12 +749,23 @@ def plan_fanout(root: ET.Element, ref: str, pad: str, net: str, trace_width: flo
 
 def pad_centres(root: ET.Element) -> dict[str, list[tuple[float, float, "Obstacle"]]]:
     """net -> [(cx, cy, pad shape)] for every connected pad."""
+    return _terminals(root)[0]
+
+
+def _terminals(root):
     obs, _, _ = board_obstacles(root)
     out: dict[str, list] = {}
+    vias = {}
     for o in obs:
+        if o.is_via:
+            for layer in o.layers:
+                vias.setdefault((o.net, layer), []).append(o.data[:2])
         if o.is_pad and o.net:
-            out.setdefault(o.net, []).append((o.data[0], o.data[1], o))
-    return out
+            x, y = o.data[:2]
+            if o.kind == "seg":
+                x, y = (x + o.data[2]) / 2, (y + o.data[3]) / 2
+            out.setdefault(o.net, []).append((x, y, o))
+    return out, vias
 
 
 def stub_candidates(root: ET.Element, tol: float = 1e-3) -> list[dict]:
@@ -751,22 +775,24 @@ def stub_candidates(root: ET.Element, tol: float = 1e-3) -> list[dict]:
     off-centre end, electrically connected: fix by snapping), or None (a
     true dangling end: delete)."""
     board = root.find("./drawing/board")
-    pads = pad_centres(root)
+    pads, barrels = _terminals(root)
     out = []
     for s in board.iterfind("./signals/signal"):
         net = s.get("name")
         wires = [w for w in s.iterfind("wire") if w.get("layer") != "19"]
-        vias = [(_f(v, "x"), _f(v, "y")) for v in s.iterfind("via")]
         segs = [(_f(w, "x1"), _f(w, "y1"), _f(w, "x2"), _f(w, "y2"), w.get("layer"), _f(w, "width")) for w in wires]
         for i, (x1, y1, x2, y2, layer, width) in enumerate(segs):
+            vias = barrels.get((net, int(layer)), ())
+            lands = [(x, y, o) for x, y, o in pads.get(net, ()) if o.layers is None or int(layer) in o.layers]
             for (px, py) in ((x1, y1), (x2, y2)):
-                ok = any(math.hypot(px - a, py - b) <= tol for a, b in vias) or                     any(math.hypot(px - cx, py - cy) <= tol for cx, cy, _ in pads.get(net, []))
+                ok = (any(math.hypot(px - a, py - b) <= tol for a, b in vias)
+                      or any(math.hypot(px - cx, py - cy) <= tol for cx, cy, _ in lands))
                 if not ok:
                     ok = any(j != i and l2 == layer and
                              Obstacle("seg", net, False, (a1, b1, a2, b2, 0.0)).distance(px, py) <= tol
                              for j, (a1, b1, a2, b2, l2, _) in enumerate(segs))
                 if not ok:
-                    on = next(((cx, cy) for cx, cy, o in pads.get(net, []) if o.distance(px, py) <= tol), None)
+                    on = next(((cx, cy) for cx, cy, o in lands if o.distance(px, py) <= tol), None)
                     # the last point along the segment (from its other end) where something joins it
                     ox, oy = (x2, y2) if (px, py) == (x1, y1) else (x1, y1)
                     L = math.hypot(px - ox, py - oy)
@@ -793,20 +819,18 @@ def find_stubs(root: ET.Element, tol: float = 1e-3) -> list[dict]:
     its centre), a same-net via, or another same-net wire on that layer.
     Pours are ignored (a stub inside a pour is still a stub to DRC)."""
     board = root.find("./drawing/board")
-    obs, _, _ = board_obstacles(root)
-    pads_by_net: dict[str, list[Obstacle]] = {}
-    for o in obs:
-        if o.is_pad and o.net:
-            pads_by_net.setdefault(o.net, []).append(o)
+    pads, barrels = _terminals(root)
     stubs = []
     for s in board.iterfind("./signals/signal"):
         net = s.get("name")
         wires = [w for w in s.iterfind("wire") if w.get("layer") != "19"]
-        vias = [(_f(v, "x"), _f(v, "y")) for v in s.iterfind("via")]
         segs = [(_f(w, "x1"), _f(w, "y1"), _f(w, "x2"), _f(w, "y2"), w.get("layer"), _f(w, "width")) for w in wires]
         for i, (x1, y1, x2, y2, layer, width) in enumerate(segs):
+            vias = barrels.get((net, int(layer)), ())
             for (px, py) in ((x1, y1), (x2, y2)):
-                connected = any(math.hypot(px - a, py - b) <= tol for a, b in vias) or                     any(p.distance(px, py) <= tol for p in pads_by_net.get(net, []))
+                connected = (any(math.hypot(px - a, py - b) <= tol for a, b in vias)
+                             or any(p.distance(px, py) <= tol for _, _, p in pads.get(net, ())
+                                    if p.layers is None or int(layer) in p.layers))
                 if not connected:
                     for j, (a1, b1, a2, b2, l2, _) in enumerate(segs):
                         if j == i or l2 != layer:

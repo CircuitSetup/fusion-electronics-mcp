@@ -37,6 +37,30 @@ class SettingsTest(unittest.TestCase):
 
 
 class EditTest(unittest.TestCase):
+    def test_mask_only_preserves_every_other_rule_and_class(self):
+        rule = '<rule type="Solder Mask Expansion" builtin_ruleid="34" minimum="0mil" maximum="4mil" absolute="3mil"/>'
+        xml = jlc_rules().replace('</designrules>', rule + '</designrules>')
+        xml = re.sub('name="mdSmdPad" value="[^"]+"', 'name="mdSmdPad" value="88mil"', xml)
+        text, changes, _ = RE.edit(xml, {}, mask_expansion_mm=.04)
+        self.assertTrue(changes)
+        actual = ET.fromstring(text).find("designrules")
+        actual.tail = None  # The .edru wrapper adds a newline outside the designrules element.
+        expected = ET.fromstring(xml)
+        expected.find(".//rule[@builtin_ruleid='34']").attrib.update(
+            minimum="0.04mm", maximum="0.04mm", absolute="0.04mm")
+        for key in ("mlMinStopFrame", "mlMaxStopFrame"):
+            expected.find(f".//param[@name='{key}']").set('value', '0.04mm')
+        self.assertEqual(ET.tostring(actual), ET.tostring(expected))
+        self.assertIsNone(RE.edit(text, {}, mask_expansion_mm=.04)[0])
+        for bad in (xml.replace(rule, ''), xml.replace(rule, rule+rule), xml.replace('mlMinStopFrame', 'unused'),
+                    xml.replace('absolute=', 'missing='), xml.replace('Solder Mask', 'Paste Mask'),
+                    xml.replace('builtin_ruleid="34"', 'builtin_ruleid="34" enabled="no"')):
+            with self.assertRaises(ValueError):
+                RE.edit(bad, {}, mask_expansion_mm=.04)
+        for value in (-.1, float('nan'), float('inf'), True):
+            with self.assertRaises(ValueError):
+                RE.edit(xml, {}, mask_expansion_mm=value)
+
     def test_teardrops_pair_and_clearances(self):
         text, changes, unchanged = RE.edit(jlc_rules(), {0: "default", 7: "eth_100"},
                                 teardrops={"all": {"auto_generate": True, "curved_sides": True}, "via": {"lengthratio": 0.6}},
@@ -95,6 +119,27 @@ class Bridge:
 
 
 class ToolTest(unittest.TestCase):
+    def test_pinned_mask_edit_is_offline_and_never_replaces_source(self):
+        from pathlib import Path
+        from hashlib import sha256
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(S, "session", Session(object())):
+            path = Path(tmp).resolve() / 'saved.edru'
+            rule = '<rule type="Solder Mask Expansion" builtin_ruleid="34" minimum="0mm" maximum="4mil" absolute="1mil"/>'
+            xml = '<eagle version="9.7.0">\n<!-- preserve -->\n' + jlc_rules().replace(
+                '</designrules>', rule + '</designrules>') + '\n</eagle>\n'
+            original = xml.replace('\n', '\r\n').encode("utf-8-sig")
+            path.write_bytes(original)
+            options = dict(mask_expansion_mm=0, out_dir=tmp, source_edru_path=str(path))
+            with self.assertRaisesRegex(ValueError, 'SHA-256'):
+                S.edit_design_rules.__wrapped__(**options, source_sha256='0' * 64)
+            result = S.edit_design_rules(**options, source_sha256=sha256(original).hexdigest())
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(Path(result['file']).read_bytes(),
+                             original.replace(b'maximum="4mil" absolute="1mil"', b'maximum="0mm" absolute="0mm"')
+                             .replace(b'mlMinStopFrame" value="0mil"', b'mlMinStopFrame" value="0mm"')
+                             .replace(b'mlMaxStopFrame" value="4mil"', b'mlMaxStopFrame" value="0mm"'))
+            self.assertEqual(ET.parse(result['file']).find(".//rule[@builtin_ruleid='34']").get("absolute"), "0mm")
+
     def test_get_design_rules_reports_teardrops_and_pair(self):
         with mock.patch.object(S, "session", Session(Bridge())):
             res = S.get_design_rules()

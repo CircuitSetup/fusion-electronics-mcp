@@ -67,7 +67,7 @@ For a **part-specific drawing**, add `land_pattern` to the exact part's pin-evid
 
 The part-specific record normally cites the same PDF as the pinout. For a separate manufacturer drawing, add `source` (local path relative to the JSON or absolute), `revision` and `sha256` inside `land_pattern`. `pages` always refers to the PDF used for the land pattern. The JSON example shows the format with synthetic dimensions.
 
-Missing drawing dimensions, unreadable geometry, rule-generated plated pad diameters, slots, unplated mechanical holes, free-form copper, effective solder-mask and paste openings, and pin 1 markings remain unverified where applicable. A mismatch is a deviation from the selected drawing or limit. Manufacturing acceptance requires the appropriate CAM and assembly checks.
+For [straight plated slots](footprints.md), record the finished length and axis in addition to the drill and land width. Missing drawing dimensions, unreadable geometry, rule-generated plated pad diameters, unplated mechanical holes, free-form copper, effective solder-mask and paste openings, and pin 1 markings remain unverified where applicable. A mismatch is a deviation from the selected drawing or limit. Manufacturing acceptance requires the appropriate CAM and assembly checks.
 
 ## Requirement document
 

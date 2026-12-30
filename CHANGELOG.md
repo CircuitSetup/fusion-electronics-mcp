@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.0 (2026-12-30)
+
+- Bundle add-in 0.16.0. Bind native DRC and ERC findings to the intended editor and document. Require fresh evidence for silent checks and capture pour contours before XML export.
+- Edit plated slots and check their obround lands, drill spacing, copper contacts, orientation and routed tool paths. Include native stitch vias in offline checks.
+- Select assembly variants, check DNP exclusions in paste, BOM and CPL outputs, and preserve mechanical holes. Run library updates in the base variant, verify footprint geometry and library revisions, and restore the original variant and layer visibility.
+- Set fixed solder mask expansion in a pinned native rules file. Report via mask settings, rule expectations and observed Gerber openings separately.
+- Verify CAM against a pinned native board. Compare placed cutouts, mirrored arcs and custom paste windows. Detect repeated machining and separate verified combined drills into plated and non-plated files.
+- Compare supplied 3D PCB transforms, bores and slot ends against the saved board offline. Distinguish rounding from offsets, missing geometry and ambiguous measurements.
+- Preserve saved 0.8.0 candidates and routing jobs while giving newly generated results distinct identities.
+
 ## 0.8.0 (2026-12-29)
 
 - Inspect and edit local EAGLE library footprints, compare dimensioned SVG previews and export a separate validated library.

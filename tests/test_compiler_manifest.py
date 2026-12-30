@@ -158,7 +158,7 @@ class CompilerManifestTest(unittest.TestCase):
 
         package = Path(__file__).resolve().parents[1] / "pyproject.toml"
         version = tomllib.loads(package.read_text(encoding="utf-8"))["project"]["version"]
-        self.assertEqual(version, "0.8.0")
+        self.assertEqual(version, "0.9.0")
         self.assertEqual(__version__, version)
         first = self.compile("first")
         self.assertEqual(first.data["compiler_version"], version)
@@ -175,7 +175,7 @@ class CompilerManifestTest(unittest.TestCase):
         from fusion_offline.compiler.manifest import _identity, load_candidate_manifest
 
         for version, contract in (("0.3.0+workflow.35", 1), ("0.4.0", 9), ("0.5.0", 11), ("0.6.0", 11),
-                                  ("0.7.0", 11), ("0.7.0", 12), ("0.7.1", 13)):
+                                  ("0.7.0", 11), ("0.7.0", 12), ("0.7.1", 13), ("0.8.0", 14)):
             with self.subTest(version=version, contract=contract):
                 candidate = self.compile(f"previous-{version}-{contract}")
                 manifest = candidate.data

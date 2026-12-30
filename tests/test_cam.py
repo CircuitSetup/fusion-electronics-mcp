@@ -178,6 +178,14 @@ class CamTest(unittest.TestCase):
                   patch("socket.create_connection", return_value=nullcontext(sock))):
                 self.assertNotIn("messages", bridge._call("run", {"commands": command}))
 
+    def test_library_update_preserves_toast_evidence_from_the_watchdog(self):
+        from fusion_mcp.bridge import Bridge
+        bridge = Bridge(keep_focus=False)
+        text = "1 error(s) The Update command can only be used in the base assembly variant!"
+        with patch.object(bridge, "_new_toasts", return_value=[text]):
+            result = bridge._finish({"ok": True, "result": {}}, "update_libraries", True, 12)
+        self.assertEqual(result["messages"], [text])
+
     def test_network_paths_rejected_before_filesystem_access(self):
         with (patch.object(Path, "exists", side_effect=AssertionError("remote stat")),
               patch.object(Path, "read_bytes", side_effect=AssertionError("remote read"))):
@@ -311,6 +319,12 @@ class CamTest(unittest.TestCase):
         self.assertFalse(temp.exists())
         self.assertFalse(self.target.exists())
         session.export.side_effect = None
+        session.bridge.call.return_value["success"] = False
+        self.write_zip(temp)
+        with self.assertRaisesRegex(ValueError, "confirm CAM export"):
+            export()
+        self.assertFalse(self.target.exists())
+        del session.bridge.call.return_value["success"]
         self.write_zip(temp)
         digest = hashlib.sha256(temp.read_bytes()).hexdigest()
         with patch.object(server, "session", session):
@@ -318,4 +332,123 @@ class CamTest(unittest.TestCase):
         self.assertEqual(result["sha256"], digest)
         self.assertEqual(hashlib.sha256(self.target.read_bytes()).hexdigest(), digest)
         with self.assertRaisesRegex(ValueError, "new .zip"):
+            export()
+
+    def test_native_snapshot_binds_saved_revision_and_checks_generated_drill_positions(self):
+        from test_offline import GerberCheckTest
+        root = ET.parse(self.board).getroot()
+        board = root.find('.//board')
+        ET.SubElement(ET.SubElement(board, 'variantdefs'), 'variantdef', name='SCREWLESS', current='yes')
+        connector = ET.SubElement(board.find('.//packages'), 'package', name='CONNECTOR')
+        for i in range(8):
+            ET.SubElement(connector, 'pad', name=str(i+1), x=str(2*i), y='0', drill='.6',
+                          shape='slot', slotLength='1.4', diameter='1', rot='R90')
+        element = ET.SubElement(board.find('elements'), 'element', library='TESTLIB', package='CONNECTOR',
+                                name='J1', x='2', y='8.8')
+        ET.SubElement(element, 'variant', name='SCREWLESS', populate='no')
+        for i in range(267):
+            ET.SubElement(board.find('plain'), 'hole', drill='.2',
+                          x=str(.5 + i % 36 * .54), y=str(.35 + i // 36 * .5))
+        legacy = ET.SubElement(connector, 'polygon', layer='31', width='0')
+        corners = [('0', '0'), ('0.45', '0'), ('0.45', '.2'), ('0', '.2')]
+        for x, y in corners:
+            ET.SubElement(legacy, 'vertex', x=x, y=y)
+        live = ET.tostring(root)
+        connector.remove(legacy)
+        window = ET.SubElement(connector, 'polygonshape', layer='31')
+        for tag, points in [('polygonoutlineobjects', corners), ('polygonoutlinesegments', corners + corners[:1])]:
+            group = ET.SubElement(window, tag)
+            for x, y in points:
+                ET.SubElement(group, 'vertex', x=x, y=y)
+        report = cam.inspect(self.preset, root)[1]
+        self.assertEqual(report['drill_spans'][0]['holes'], 268)
+        self.assertEqual(report['plated_slots'], 8)
+        signal = root.find('.//signal')
+        stitch = ET.SubElement(signal, 'viastitch')
+        ET.SubElement(ET.SubElement(stitch, 'template'), 'via', drill='.2', extent='1-16')
+        positions = ET.SubElement(stitch, 'vias')
+        for i in range(56):
+            ET.SubElement(positions, 'pos', x=str(2 + i % 14), y=str(6 + .5 * (i // 14)))
+        path = self.folder / 'reviewed.fbrd'
+        def save():
+            with ZipFile(path, 'w') as archive:
+                archive.writestr('manifest.dat', 'synthetic')
+                archive.writestr('Board/electron.BlobParts/ExtFile.test.brd', ET.tostring(root))
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+        identity = dict(project_id='project', data_file_id='pcb', version=48)
+        pin = dict(identity, path=str(path), sha256=save(), variant='SCREWLESS')
+        doc = dict(identity, document_id='A', kind='board', modified=False, saved=True,
+                   modified_epoch=int(path.stat().st_mtime) - 5)
+        context = dict(active_editor='board', active_document=doc)
+        session = Session(Mock())
+        session.bridge.lock.hold.return_value = nullcontext()
+        session.context = Mock(return_value=context)
+        session.export = Mock(return_value=live)
+        artwork = self.folder / 'files'
+        artwork.mkdir()
+        fixture = GerberCheckTest()
+        fixture._cam(root, artwork)
+        drill = artwork / 'drill_1_16.xln'
+        cuts = ''.join(f'X{x}Y8.4G85X{x}Y9.2\n' for x in range(2, 17, 2))
+        drill.write_text(drill.read_text().replace('%', 'T3C0.6\n%').replace('M30', f'T3\n{cuts}M30'))
+        for side in ('top_l1', 'bottom_l2'):
+            copper = artwork / f'copper_{side}.gbr'
+            strokes = ''.join(fixture._coord(x, 8.4, 2) + fixture._coord(x, 9.2, 1) for x in range(2, 17, 2))
+            copper.write_text(fixture._header.replace('C,0.1', 'C,1.0') + strokes + 'M02*\n')
+        for row in self.job['outputs'][0]['outputs']:
+            row['filename_format'] = row['filename_format'].replace('paste_', 'solderpaste_').replace(
+                'copper_top', 'copper_top_l1').replace('copper_bottom', 'copper_bottom_l2')
+        self.job['outputs'][0]['format_specifier'] = dict(integer=4, decimal=6)
+        self.preset.write_text(json.dumps(self.job))
+        temp = self.folder / 'native.zip'
+        def dispatch(op, args, **kw):
+            self.assertEqual(args['expected_document_id'], 'A')
+            if op == 'run_bundled_ulp':
+                return {'editor': 'board', 'document_id': 'A', 'data': {'editor': 'board', 'complete': True,
+                                                                        'variant': 'SCREWLESS'}}
+            self.assertEqual(op, 'export_gerbers')
+            with ZipFile(temp, 'w') as archive:
+                for file in artwork.iterdir():
+                    archive.write(file, file.name)
+            return dict(document_id='A', path=str(temp))
+        session.bridge.call.side_effect = dispatch
+        def export(**changes):
+            return cam.export(session, self.preset, self.target, 'A', native_snapshot=pin | changes)
+        for change in [dict(version=47), dict(project_id='wrong'), dict(data_file_id='wrong'),
+                       dict(sha256='1'*64), dict(variant='other')]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                export(**change)
+        for change in [dict(modified=True), dict(saved=False), dict(modified_epoch=doc['modified_epoch'] + 50)]:
+            with patch.dict(doc, change), self.assertRaises(ValueError):
+                export()
+        for previous, replacement in [(b'x2="11"', b'x2="12"'), (b'dx="0.6"', b'dx="0.8"'),
+                                      (b'x="0.45"', b'x="0.47"'),
+                                      (b'populate="no"', b'populate="yes"'), (b'slotLength="1.4"', b'slotLength="1.7"'),
+                                      (b'</signal>', b'<polygon layer="1"><vertex x="1" y="1"/><vertex x="2" y="1"/>'
+                                                     b'<vertex x="2" y="2"/></polygon></signal>'),
+                                      (b'x="11.3"', b'x="11.4"'), (b'x="5"', b'x="6"')]:
+            session.export.return_value = live.replace(previous, replacement)
+            with self.assertRaisesRegex(ValueError, 'geometry'):
+                export()
+        session.export.return_value = live
+        self.assertFalse(any(c.args[0] == 'export_gerbers' for c in session.bridge.call.call_args_list))
+        for offset in ('1', '2.020'):
+            positions[0].set('x', offset)
+            with self.assertRaisesRegex(ValueError, 'holes missing'):
+                export(sha256=save())
+        self.assertFalse(temp.exists())
+        self.assertFalse(self.target.exists())
+        positions[0].set('x', '2')
+        pin.update(sha256=save())
+        session.context.side_effect = [context, dict(context, active_document=dict(doc, version=49))]
+        with self.assertRaisesRegex(ValueError, 'revision'):
+            export()
+        self.assertFalse(self.target.exists())
+        session.context.side_effect = None
+        result = export()
+        self.assertEqual(result['verification']['design_counts']['vias'], 57)
+        self.assertIn('324 of 324', result['verification']['drills_matched'])
+        self.assertIn('8 of 8', result['verification']['slots_matched'])
+        self.assertEqual(result['native_snapshot'], pin)
+        with self.assertRaisesRegex(ValueError, 'new .zip'):
             export()

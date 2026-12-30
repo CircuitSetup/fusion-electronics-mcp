@@ -42,6 +42,22 @@ class FrameTest(unittest.TestCase):
 
 
 class CheckTest(unittest.TestCase):
+    def test_export_flag_does_not_establish_native_mode_or_mask_artwork(self):
+        root = board()
+        via = ET.SubElement(root.find('.//signal'), 'via', x='14', y='8', drill='.3', extent='1-16',
+                            alwaysstop='yes')
+        item, = SM.check(root)['via_masks']
+        self.assertTrue(item['alwaysstop'])
+        self.assertFalse(item['rule_open'])
+        self.assertEqual(item['mode'], 'unverified')
+        self.assertIsNone(item['open_at_center'])
+        via.attrib.update(solderMask='auto')
+        self.assertEqual(SM.check(root)['via_masks'][0]['mode'], 'auto')
+        via.attrib.update(solderMask='tented', alwaysstop='no')
+        self.assertEqual(SM.check(root)['via_masks'][0]['mode'], 'tented')
+        del via.attrib['solderMask']
+        self.assertEqual(SM.check(root)['via_masks'][0]['mode'], 'unverified')
+
     def test_untented_native_via_opens_mask_at_position_with_rule_sized_copper(self):
         root = board()
         root.find(".//param[@name='mlViaStopLimit']").set('value', '.2mm')

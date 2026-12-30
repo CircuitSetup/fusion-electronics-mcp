@@ -30,6 +30,7 @@ Use one selector per change. Coordinates and sizes are in mm. Positive Y points 
 | Change | Example |
 |---|---|
 | Set a drilled pad | `{"pad":"1","drill":0.8,"diameter":1.5,"shape":"round"}` |
+| Set a straight plated slot | `{"pad":"2","shape":"slot","drill":0.6,"slotLength":1.7,"diameter":1,"rot":90}` |
 | Set SMD properties | `{"pad":"EP","cream":"no","stop":"yes","roundness":10}` |
 | Add an electrical pad | `{"add":"smd","name":"7","layer":1,"x":2,"y":0,"dx":1,"dy":0.5}` |
 | Add a locating hole | `{"add":"hole","x":3,"y":0,"drill":1}` |
@@ -39,6 +40,8 @@ Use one selector per change. Coordinates and sizes are in mm. Positive Y points 
 | Remove a non-pad drawing object | `{"index":6,"remove":true}` |
 
 Indices refer to the original objects throughout the batch. Electrical pads cannot be renamed or deleted by an edit. Supported artwork includes wires, circles, rectangles and polygons on silk, mask, paste, keepout, restrict, milling and documentation layers. Use the package's exact layer numbers. Separate circular mounting holes have no symbol pins.
+
+For a slot, `drill` is tool width and `slotLength` includes both round ends. The land width `diameter` must exceed the tool width. The example gives 1.1 mm of tool travel and a 1.0 × 2.1 mm obround land with its long axis along Y. Record `shape="slot"`, `drill_mm`, `diameter_mm`, `slot_length_mm` and `rotation_deg` in the pad evidence. The drawing angle is modulo 180°. The compiler checks the web between swept drills against `mdDrill`.
 
 ## Supply pin and drawing evidence
 
@@ -80,4 +83,4 @@ The centred paste grid disables automatic paste on the exposed pad and creates l
 
 ## Verification limits
 
-Export checks nominal library geometry. Pad and hole overlap checks use conservative polygon bounds. Use explicit copper diameters for round, square and octagonal drilled pads. Slotted pads, custom copper and ambiguous electrical mappings require separate work. The preview omits text and 3D geometry. Verify effective mask and paste, pin-one orientation, milling, annular rings and model alignment in Fusion and the actual CAM output. Recheck routed endpoints, refill copper and run native ERC and DRC after changing a placed part. Export does not update an open board or publish a managed library.
+Export checks nominal library geometry. Pad and hole overlap checks use conservative polygon bounds. Use explicit copper diameters for round, square, octagonal and slotted drilled pads. Custom copper and ambiguous electrical mappings require separate work. The preview omits text and 3D geometry. Verify effective mask and paste, pin-one orientation, milling, annular rings and model alignment in Fusion and the actual CAM output. Recheck routed endpoints, refill copper and run native ERC and DRC after changing a placed part. Export does not update an open board or publish a managed library.
