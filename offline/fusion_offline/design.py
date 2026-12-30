@@ -94,6 +94,7 @@ class Via:
     diameter: float = 0.0     # 0 = automatic from restring design rules
     always_stop: bool = False
     shape: str = "round"
+    solder_mask: str | None = None
 
 
 def via_span(stack, extent):
@@ -139,7 +140,7 @@ class Signal:
         seen = {}
         for via in chain(self.vias, generated):
             key = via.x, via.y, via_span(stack, via.extent)
-            geometry = via.drill, via.diameter, via.always_stop, via.shape
+            geometry = via.drill, via.diameter, via.always_stop, via.shape, via.solder_mask
             if key not in seen:
                 seen[key] = geometry
                 yield via
@@ -240,18 +241,21 @@ def _wire(el: ET.Element) -> Wire:
 
 def _via(el: ET.Element) -> Via:
     return Via(_f(el, "x"), _f(el, "y"), _f(el, "drill"), el.get("extent", ""), _f(el, "diameter"),
-               el.get("alwaysstop") == "yes", (el.get("shape") or "round").lower())
+               el.get("alwaysstop") == "yes", (el.get("shape") or "round").lower(), el.get("solderMask"))
 
 
 def _native_via_stitch(el: ET.Element) -> NativeViaStitch:
     via = el.find("./template/via")
-    if via is None:
-        raise ValueError("Native via stitch has no via template")
+    if via is None or len(el.findall("./template/via")) != 1:
+        raise ValueError("Native via stitch requires one via template")
+    positions = [(float(p.get("x", "nan")), float(p.get("y", "nan"))) for p in el.iterfind("./vias/pos")]
+    if not all(math.isfinite(n) for point in positions for n in point):
+        raise UnverifiedGeometry("Invalid native via stitch position")
     # Fusion stores the stitch dimensions in editor units and its copper coordinates in mm.
     return NativeViaStitch(el.get("stitchType", ""), _f(el, "offset") / 320_000,
                            _f(el, "spacing") / 320_000, el.get("staggered") == "yes", _via(via),
                            [_wire(w) for w in el.iterfind("./stitchwires/wire")],
-                           [(_f(p, "x"), _f(p, "y")) for p in el.iterfind("./vias/pos")])
+                           positions)
 
 
 def parse_board_design(root: ET.Element) -> BoardDesign:

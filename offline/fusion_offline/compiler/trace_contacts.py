@@ -22,6 +22,7 @@ class _Copper:
     drill: float
     outer_radius: float  # Conservative upper bound when the contour is uncertain.
     is_via: bool = False
+    slot: bool = False
     bounds: tuple = field(init=False)
 
     def __post_init__(self):
@@ -32,9 +33,15 @@ class _Copper:
             raise ValueError(f"{self.label}: invalid copper dimensions")
         self.bounds = min(xs) - r, min(ys) - r, max(xs) + r, max(ys) + r
 
+    def inside_bore(self, points, radius):
+        if not self.drill:
+            return False
+        axis = self.core if self.slot else (self.center, self.center)
+        return max(_seg_dist(p, p, *axis) for p in points) + radius < self.drill / 2 - 1e-9
+
     def contact(self, a, b, half):
         # A trace wholly within the open bore does not touch its annulus.
-        if max(math.dist(a, self.center), math.dist(b, self.center)) + half < self.drill / 2 - 1e-9:
+        if self.inside_bore((a, b), half):
             return "clear"
         if len(self.core) >= 3 and _inside_poly(self.core, *a):
             distance = 0
@@ -87,6 +94,9 @@ def _sections(node, rules, stack, mirrored):
         r = sizes["outer" if kind == "Via" and side != "inner" else side] / 2
         if shape == "round":
             yield layer, [(0, 0)], r, r
+        elif shape == "slot" and kind == "Pad":
+            half = (float(node.attrib["slotLength"]) - float(node.attrib["drill"])) / 2
+            yield layer, [(-half, 0), (half, 0)], r, r
         elif shape == "square":
             yield layer, _rectangle(r, r), 0, 0
         elif shape in ("long", "offset") and kind == "Pad":
@@ -118,7 +128,7 @@ def _objects(board, design, stack):
             for layer, core, radius, outer in _sections(node, design.rules, stack, mirrored):
                 points = [xf(*local(x, y)) for x, y in core]
                 yield layer, _Copper(owners.get(part_pad), ".".join(part_pad), points, radius, center,
-                                     float(node.get("drill", 0)), outer)
+                                     float(node.get("drill", 0)), outer, slot=node.get("shape", "").lower() == "slot")
     for signal in board.findall("./signals/signal"):
         vias = [(via, [via]) for via in signal.findall("via")]
         vias.extend((stitch.find("template/via"), stitch.findall("vias/pos")) for stitch in signal.findall("viastitch"))
@@ -145,8 +155,7 @@ def _copper_contacts(items, layer):
             if ((pad.is_via and other.is_via) or pad.net == other.net
                     or other_bottom > top + 1e-9 or bottom > other_top + 1e-9):
                 continue
-            if any(max(math.dist(point, bore.center) for point in shape.core) + shape.outer_radius
-                   < bore.drill / 2 - 1e-9 for bore, shape in ((pad, other), (other, pad))):
+            if any(bore.inside_bore(shape.core, shape.outer_radius) for bore, shape in ((pad, other), (other, pad))):
                 continue
             contained = any(len(shape.core) >= 3 and _inside_poly(shape.core, *point.core[0])
                             for shape, point in ((pad, other), (other, pad)))

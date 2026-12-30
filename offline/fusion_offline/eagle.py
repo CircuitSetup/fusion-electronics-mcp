@@ -15,6 +15,7 @@ Coordinates in EAGLE XML are already millimeters.
 from __future__ import annotations
 
 import io
+import math
 import re
 import zipfile
 import xml.etree.ElementTree as ET
@@ -91,18 +92,31 @@ class Pad:
         length = node.get("slotLength")
         if any(k.lower() == "slotlength" and k != "slotLength" for k in node.attrib):
             raise UnverifiedGeometry(f"Unverified SLOT attribute on pad {node.get('name')!r}; native spelling/convention is unknown")
+        rotation, mirrored = parse_rot(node.get("rot"))
+        if mirrored and (length is not None or node.get("shape", "").lower() == "slot"):
+            raise UnverifiedGeometry("Unverified SLOT pad mirror flag")
         return cls(name=node.get("name", ""), x=float(node.get("x", 0)), y=float(node.get("y", 0)),
                    drill=float(node.get("drill", 0)), diameter=float(node.get("diameter", 0)),
-                   shape=(node.get("shape") or "round").lower(), rot=parse_rot(node.get("rot"))[0],
+                   shape=(node.get("shape") or "round").lower(), rot=rotation,
                    slot_length=float(length) if length is not None else None)
 
-    def require_supported_geometry(self, ref: str, *, rules=None):
-        if self.shape == "slot" or self.slot_length is not None:
+    def require_supported_geometry(self, ref: str, *, rules=None, drill_only=False):
+        if (self.shape == "slot" or self.slot_length is not None) and not (
+                self.shape == "slot" and self.slot_length is not None
+                and 0 < self.drill < self.slot_length < math.inf
+                and (self.drill < self.diameter < math.inf or drill_only and self.diameter == 0)
+                and all(math.isfinite(n) for n in (self.x, self.y, self.rot))):
             raise UnverifiedGeometry(f"Unverified SLOT geometry for {ref}.{self.name}: drill={self.drill}, "
                                      f"diameter={self.diameter}, slotLength={self.slot_length}, rot={self.rot}. "
-                                     "This check cannot model slotted pads; no circular substitute is used.")
+                                     "Require a finite slot longer than its drill and a positive annular ring.")
         if rules and any(rules.get(key, "-1") != "-1" for key in ("psTop", "psBottom", "psFirst")):
             raise UnverifiedGeometry("Unsupported design-rule pad shape override")
+
+    def slot_ends(self):
+        """Tool centres in package coordinates. slotLength includes both round ends."""
+        half = (self.slot_length - self.drill) / 2
+        angle = math.radians(self.rot)
+        return [(self.x + d * math.cos(angle), self.y + d * math.sin(angle)) for d in (-half, half)]
 
 
 class UnverifiedGeometry(ValueError):
@@ -163,6 +177,7 @@ class Element:
     angle: float
     mirror: bool
     attrs: dict[str, str] = field(default_factory=dict)
+    populated: bool = True
 
     def attr(self, name: str) -> str:
         return (self.attrs.get(name) or "").strip()
@@ -256,6 +271,24 @@ def _parse_package(lib_name: str, node: ET.Element) -> Package:
     return pkg
 
 
+def selected_variant(document):
+    definitions = document.findall("variantdefs/variantdef")
+    names = [v.get("name", "") for v in definitions]
+    current = [v.attrib["name"] for v in definitions if v.get("current") == "yes"]
+    if (len(current) > 1 or "" in names or len(set(n.casefold() for n in names)) != len(names)
+            or any(v.get("current", "no") not in ("yes", "no") for v in definitions)):
+        raise ValueError("Ambiguous assembly variant definitions")
+    return current[0] if current else ""
+
+
+def population(el, variant):
+    overrides = [v for v in el.findall("variant") if variant and v.get("name") == variant]
+    value = overrides[0].get("populate", "yes") if overrides else el.get("populate", "yes")
+    if len(overrides) > 1 or value not in ("yes", "no"):
+        raise ValueError(f"Ambiguous population for {el.get('name')}")
+    return value == "yes"
+
+
 def parse_board(xml_bytes: bytes) -> Board:
     root = ET.fromstring(xml_bytes)
     board_node = root.find(".//board")
@@ -279,6 +312,7 @@ def parse_board(xml_bytes: bytes) -> Board:
             pkg = _parse_package(lib_name, pk)
             b.packages[(lib_name, pkg.name)] = pkg
 
+    variant = selected_variant(board_node)
     for el in board_node.iterfind("elements/element"):
         angle, mirror = parse_rot(el.get("rot"))
         attrs = {a.get("name", ""): a.get("value", "") for a in el.iterfind("attribute")
@@ -288,7 +322,7 @@ def parse_board(xml_bytes: bytes) -> Board:
             name=el.get("name", ""), value=el.get("value", ""),
             library=el.get("library", ""), package=el.get("package", ""),
             x=float(el.get("x", 0)), y=float(el.get("y", 0)),
-            angle=angle, mirror=mirror, attrs=attrs))
+            angle=angle, mirror=mirror, attrs=attrs, populated=population(el, variant)))
 
     xs: list[float] = []
     ys: list[float] = []

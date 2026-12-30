@@ -33,6 +33,8 @@ PNP_EXCL_HEADER = "Designator,Value,Layer,Reason,X (mm),Y (mm),Rotation"
 
 
 def exclusion_reason(el: Element) -> str | None:
+    if not el.populated:
+        return "Not populated in assembly variant"
     name, value, pkg = el.name, el.value, el.package
     if "_NC" in name:
         return "_NC in name"

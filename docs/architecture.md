@@ -2,7 +2,8 @@
 
 How the server talks to Fusion, and the Fusion Electronics behaviours every
 tool is built around. Verified on Fusion 2705.1.15 (Windows, embedded Python
-3.14) unless noted.
+3.14) unless noted. The guarded variant workflow, silent-check fallback,
+refill sampling and native-snapshot CAM verification have offline tests only.
 
 ## Pieces
 
@@ -133,8 +134,12 @@ Libraries
 - Fusion upper-cases library object names.
 - Placing a part from a library saved moments earlier in the same session
   crashed Fusion: save, close the library, then place.
-- `Electron::UpdateDesignFromAllLibraries` brings library changes (attributes,
-  3D packages) into a design without dialogs.
+- `Electron::UpdateDesignFromAllLibraries` can return without refreshing a pad.
+  [Autodesk's VARIANT reference](https://help.autodesk.com/cloudhelp/ENU/Fusion-ECAD/files/ECD-CLI-V.htm)
+  describes the default-variant requirement for UPDATE and REPLACE.
+  The server verifies the selection in the linked schematic, then compares
+  observed pad and hole geometry with the reviewed library. The bridge allows
+  only one restricted VARIANT command on a pinned schematic per request.
 - 3D packages: `Electron.Create3DPackage <footprint xml>`, import the STEP, save
   the Package3D document through the API before Finish (`Package3DStop`).
 
@@ -144,8 +149,11 @@ Manufacturing
   with a temporary copy of the inspected job and a fresh local ZIP path.
   General command and script tools still reject MANUFACTURING. The server
   checks board identity and unchanged XML, ZIP integrity and expected output
-  files before creating the requested file. Geometry review is a separate
-  `check_gerbers` call. On Windows with Fusion 2706.1.17, the command opens
+  files before creating the requested file. With a pinned native board, it
+  also checks [DataFile.dateModified](https://autodeskfusion360.github.io/FusionAPIReference/Fusion_API_Documentation/files/DataFile_dateModified.htm),
+  revision and common board geometry, then runs the Gerber and drill comparison
+  on the temporary ZIP. Without a pin, call `check_gerbers` separately.
+  On Windows with Fusion 2706.1.17, the command opens
   CAM Export File List. The watchdog only confirms the expected local job
   when Upload to Fusion is off. It never selects Update Active CAM Job.
 - Native SLOT pads specify the finished length. Subtract the drill width to

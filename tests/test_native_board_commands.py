@@ -16,6 +16,9 @@ class NativeBoardCommandsTest(unittest.TestCase):
         self.addin._ui = self.ui
         self.addin._product_kind = lambda: "board"
         self.addin._settle = Mock()
+        self.addin.op_run_bundled_ulp = Mock(return_value={"data": {
+            "editor": "board", "variant": "", "checked": 0, "counts": {"pours": 1},
+            "pours": [{"net": "GND", "layer": 1, "contour_wires": 7, "filling_wires": 0}]}})
         self.command = types.SimpleNamespace(isNative=True, execute=Mock(return_value=True))
         self.ui.commandDefinitions = types.SimpleNamespace(itemById=Mock(return_value=self.command))
         self.args = {"expected_document_id": self.addin._document_id(self.doc)}
@@ -24,12 +27,30 @@ class NativeBoardCommandsTest(unittest.TestCase):
         refill = self.addin.OPS["native_board_command"](self.args | {"action": "refill_pours"})
         self.ui.commandDefinitions.itemById.assert_called_once_with("Electron::PolyRefill")
         self.assertEqual(refill["status"], "requested")
+        self.assertEqual(refill["pour_evidence"]["pours"][0]["contour_wires"], 7)
+        self.assertEqual(refill["pour_evidence"]["document_id"], self.args["expected_document_id"])
 
         self.command.execute.side_effect = lambda: setattr(self.ui, "activeCommand", "Electron::Stitch") or True
         stitch = self.addin.OPS["native_board_command"](self.args | {"action": "start_via_stitching"})
         self.ui.commandDefinitions.itemById.assert_called_with("Electron::Stitch")
         self.assertEqual(stitch["status"], "dialog_open")
         self.assertEqual(self.command.execute.call_count, 2)
+        self.addin.op_run_bundled_ulp.assert_called_once()
+
+    def test_check_probes_surround_only_the_pinned_bare_command(self):
+        order = []
+        def probe(args):
+            order.append("probe")
+            return {"data": {"variant": "", "checked": int(len(order) > 1), "editor": "board"}}
+        self.addin.op_run_bundled_ulp.side_effect = probe
+        self.addin._app.executeTextCommand = lambda line: order.append(line) or ""
+        args = self.args | {"editor": "board", "commands": "DRC;"}
+        result = self.addin.op_run(args)
+        self.assertEqual(order, ["probe", "Electron.run DRC;", "probe"])
+        self.assertEqual([result[key]["checked"] for key in ("before", "after")], [0, 1])
+        self.addin._app.executeTextCommand = lambda line: setattr(self.addin._app, "activeDocument", object())
+        with self.assertRaises(self.addin.BridgeError):
+            self.addin.op_run(args)
 
     def test_wrong_editor_document_busy_or_extra_input_never_starts_a_command(self):
         run = self.addin.OPS["native_board_command"]

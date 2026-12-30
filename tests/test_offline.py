@@ -507,6 +507,57 @@ class GerberCheckTest(unittest.TestCase):
             self._write_gerber(Path(tmp) / "soldermask_bottom.gbr", "")
             self.assertFalse(G.check(tmp, root, 2)["ok"])
 
+    def test_custom_windows_and_dnp_are_checked_individually_on_the_mirrored_side(self):
+        from fusion_offline import gerbers as G
+        root = ET.parse(os.path.join(FIX, "mini.brd")).getroot()
+        package = root.find('.//package')
+        package.find('smd').set('cream', 'no')
+        for x in (-.65, -.35):
+            ET.SubElement(package, 'rectangle', x1=str(x-.08), x2=str(x+.08), y1='-.1', y2='.1', layer='31')
+        with TemporaryDirectory() as tmp:
+            self._cam(root, tmp)
+            paste = Path(tmp) / 'solderpaste_bottom.gbr'
+            for side in ('top', 'bottom'):
+                mask = Path(tmp) / f'soldermask_{side}.gbr'
+                body = ''.join(self._coord((a+c)/2, (b+d)/2, 3)
+                               for _, ((a,b), _, (c,d), _) in G.smd_pads(root, side == 'top', kind='mask'))
+                self._write_gerber(mask, body)
+            self.assertTrue(G.check(tmp, root, 2)['ok'])
+            body = self._coord(10, 5.5, 3) + self._coord(10, 4.35, 3)
+            self._write_gerber(paste, body)
+            result = G.check(tmp, root, 2)
+            self.assertFalse(result['ok'])
+            self.assertIn('R2.window', str(result['problems']))
+            root.find(".//element[@name='R2']").set('populate', 'no')
+            result = G.check(tmp, root, 2)
+            self.assertIn('DNP', str(result['problems']))
+            paste.unlink()
+            self.assertTrue(G.check(tmp, root, 2)['ok'])
+            self.assertEqual(len(G.smd_pads(root, False, kind='mask')), 2)
+
+    def test_mask_artwork_is_measured_separately_from_the_via_flag(self):
+        from fusion_offline import gerbers as G
+        root = ET.parse(os.path.join(FIX, "mini.brd")).getroot()
+        via = root.find('.//via')
+        via.attrib.update(alwaysstop='yes', solderMask='auto')
+        with TemporaryDirectory() as tmp:
+            self._cam(root, tmp)
+            path = Path(tmp) / 'soldermask_top.gbr'
+            path.write_text(path.read_text().replace('M02*', self._coord(11.32, 2.4, 3) + 'M02*'))
+            report = G.check(tmp, root, 2)
+            self.assertTrue(report['ok'], report)
+            self.assertEqual(report['via_masks'][0]['open_at_center'], dict(top=True, bottom=False))
+            ET.SubElement(root.find('.//designrules'), 'param', name='mlViaStopLimit', value='1mm')
+            report = G.check(tmp, root, 2)
+            self.assertFalse(report['ok'])
+            self.assertIn('below mlViaStopLimit', str(report['problems']))
+            via.attrib.update(alwaysstop='no', solderMask='tented')
+            report = G.check(tmp, root, 2)
+            self.assertFalse(report['ok'])
+            self.assertIn('tented via', str(report['problems']))
+            path.write_text(path.read_text().replace('M02*', ''))
+            self.assertEqual(G.check(tmp, root, 2)['status'], 'unverified')
+
     def test_plated_slots_need_correct_tool_path_and_plating_evidence(self):
         from fusion_offline import gerbers as G
         root = load("mini.brd")

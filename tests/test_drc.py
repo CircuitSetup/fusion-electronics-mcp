@@ -139,6 +139,37 @@ class WriteDrcTest(unittest.TestCase):
 
 
 class NativeCheckTest(unittest.TestCase):
+    def test_silent_check_requires_a_pinned_transition_and_stable_nonempty_findings(self):
+        session = Session(DrcFusion(parts_root()))
+        for kind, check in (("board", S.run_drc), ("schematic", S.run_erc)):
+            target = session.bridge._document(kind)["document_id"]
+            state = dict(document_id=target, editor=kind, variant="", checked=0)
+            receipt = dict(raw="", messages=[], before=state, after=dict(state, checked=1), editor=kind)
+            reply = dict(kind=kind, count=1, errors=[AIR])
+            with self.subTest(kind=kind), mock.patch.object(S, "session", session), \
+                    mock.patch.object(session, "run", return_value=receipt) as run, \
+                    mock.patch.object(session, "errors", return_value=reply) as read:
+                result = check.__wrapped__()
+                self.assertEqual(result["errors"], [AIR])
+                self.assertEqual(result["evidence"]["document_id"], target)
+                self.assertEqual(result["evidence"]["checked"], [0, 1])
+                self.assertEqual(read.call_args_list, [mock.call(kind, expected_document_id=target)] * 2)
+                for change in ({"before": receipt["after"]}, {"after": state}, {"after": None},
+                               {"after": dict(receipt["after"], document_id="other")},
+                               {"after": dict(receipt["after"], variant="DNP")},
+                               {"after": dict(receipt["after"], editor="other")},
+                               {"after": dict(receipt["after"], checked=True)}, {"raw": "failed"},
+                               {"dialogs": [{"expected": False}]}, {"batch": {"success": False}}):
+                    run.return_value = receipt | change
+                    with self.assertRaisesRegex(BridgeOpError, "completion"):
+                        check.__wrapped__()
+                run.return_value = receipt
+                empty = dict(reply, count=0, errors=[])
+                for rows in ([empty], [reply, empty], [dict(reply, count=0)], [dict(reply, errors=[{}])]):
+                    read.side_effect = rows
+                    with self.assertRaisesRegex(BridgeOpError, "unverified.*readback="):
+                        check.__wrapped__()
+
     def test_public_checks_fail_closed_or_return_raw_findings_for_the_pinned_editor(self):
         class NativeChecks(DrcFusion):
             confirmed = False

@@ -2,7 +2,7 @@
 
 import math
 
-from .eagle import parse_rot
+from .eagle import Pad, parse_rot
 from . import land_pattern_profiles
 from .pin_evidence import finding, review_status
 
@@ -101,6 +101,15 @@ def _pad_dimensions(pad, anchor, turn, *, explicit_rotation=False):
                           diameter_mm=_xml_number(pad, 'diameter', positive=True)
                           if shape in ('round', 'square', 'octagon') and not slot else None,
                           shape=shape)
+        if slot:
+            try:
+                plated = Pad.from_xml(pad)
+                plated.require_supported_geometry('package')
+                dimensions.update(drill_mm=plated.drill, diameter_mm=plated.diameter,
+                                  slot_length_mm=plated.slot_length,
+                                  rotation_deg=None if turn is None else (plated.rot - turn * 90) % 180)
+            except ValueError:
+                pass  # Keep the malformed slot dimensions unknown.
     return dimensions
 
 
@@ -197,7 +206,8 @@ def compare(root, ref, evidence, actual_sha256, *, identity=None, measure_draft=
         dimensions = measured[name] = _pad_dimensions(pad, anchor, turn, explicit_rotation='rotation_deg' in limits)
         fields = dimensions.keys() | limits.keys()
         for field in sorted(fields - {'kind'}):
-            if field in ('roundness_pct', 'rotation_deg', 'corner_radius_mm', 'layer') and field not in limits:
+            if (field in ('roundness_pct', 'rotation_deg', 'corner_radius_mm', 'layer') and field not in limits
+                    and not (field == 'rotation_deg' and dimensions.get('shape') == 'slot')):
                 continue
             observed, expected = dimensions.get(field), limits.get(field)
             if field == 'shape':

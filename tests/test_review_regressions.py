@@ -22,13 +22,18 @@ class ReviewRegressions(unittest.TestCase):
         self.assertIs(S._resolve_pin(sch, 'U1.4'), alias)
 
     def test_airwire_only_signal_is_not_a_routed_net(self):
-        b = NS(copper_layers=[1, 16], layers={}, rules={}, signals={
-            'AIR': NS(wires=[NS(layer=19)], vias=[]),
-            'CU': NS(wires=[NS(layer=1), NS(layer=19)], vias=[])})
+        b = S.D.parse_board_design(ET.fromstring("""<eagle><drawing><board><signals>
+          <signal name="AIR"><wire layer="19"/></signal>
+          <signal name="CU"><wire layer="1"/><wire layer="19"/>
+            <viastitch><template><via extent="1-16" drill=".2"/></template>
+            <vias><pos x="1" y="1"/><pos x="2" y="2"/></vias></viastitch>
+          </signal></signals></board></drawing></eagle>"""))
         snap = NS(board=lambda: b, board_xml='unused', fab=lambda: NS(size_mm=(1, 1), outline=[], elements=[]))
         with mock.patch.object(S, '_snap', return_value=snap), mock.patch.object(S, '_v2_rules', return_value=(None, None)), \
              mock.patch.object(S.D, 'read_xml'), mock.patch('fusion_offline.net_classes.effective', return_value={}):
-            self.assertEqual(S.get_board_summary.__wrapped__()['routed_nets'], 1)
+            summary = S.get_board_summary.__wrapped__()
+            self.assertEqual(summary['routed_nets'], 1)
+            self.assertEqual(summary['vias'], 2)
 
     def variant_result(self, extra=None, changed=False, moved_hole=False):
         part = plug_part()

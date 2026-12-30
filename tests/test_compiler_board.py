@@ -299,7 +299,7 @@ class CompilerBoardTest(unittest.TestCase):
         del led.attrib["package"]
         led.remove(led.find("connects"))
         pad = library.find(".//package[@name='HEADER3']/pad")
-        pad.attrib.update(shape="slot", slotLength="2.3", rot="R90")
+        pad.attrib.update(shape="slot", slotLength="0.3", rot="R90")
         payload = ET.tostring(library)
         path = self.root / "project.lbr"
         path.write_bytes(payload)
@@ -321,6 +321,13 @@ class CompilerBoardTest(unittest.TestCase):
         self.assertEqual(root.find(".//package[@name='HEADER3']/pad").attrib, pad.attrib)
         with self.assertRaisesRegex(ValueError, "Unverified.*SLOT.*J1.1"):
             board_obstacles(root)
+        pad.set("slotLength", "2.3")
+        payload = ET.tostring(library)
+        path.write_bytes(payload)
+        asset.update(sha256=sha256(payload).hexdigest())
+        _, root, _ = self.build()
+        self.assertEqual(root.find(".//package[@name='HEADER3']/pad").attrib, pad.attrib)
+        self.assertTrue(board_obstacles(root)[0])
 
     def test_per_connection_via_budget(self):
         net = self.add_preroute()

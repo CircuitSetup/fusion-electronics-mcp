@@ -115,7 +115,7 @@ def _pad_definitions(board):
             try:
                 pad = Pad.from_xml(node)
                 pad.require_supported_geometry(key[1])
-                if pad.shape not in {"round", "square", "octagon", "long", "offset"}:
+                if pad.shape not in {"round", "square", "octagon", "long", "offset", "slot"}:
                     raise UnverifiedGeometry(pad.shape)
             except UnverifiedGeometry:
                 unsupported.add((*key, node.attrib["name"]))
@@ -240,16 +240,16 @@ def render_board_svg(board_xml, policy, request, diagnostics, *, pad_centers=Non
                          **attrs, **{"data-layer": layer, "stroke-width": _float(wire, "width")})
             if net in protected:
                 drawing.wire(marks, wire, **{"data-layer": layer})
-        for via in _ordered(signal.findall("via")):
-            drill = _float(via, "drill")
-            diameters = copper(rules, "Via", drill, _float(via, "diameter"), inner=len(stack) > 2)
-            first, last = map(int, via.attrib["extent"].split("-"))
+        for via in sorted(design.signals[net].physical_vias(stack), key=lambda v: (v.x, v.y, v.extent)):
+            drill = via.drill
+            diameters = copper(rules, "Via", drill, via.diameter, inner=len(stack) > 2)
+            first, last = map(int, via.extent.split("-"))
             span = ",".join(str(n) for n in stack if first <= n <= last)
-            drawing.circle(vias, _point(via), max(diameters.values()) / 2, fill="#c38b23",
-                           **attrs, **{"data-extent": via.attrib["extent"], "data-layer": span})
-            drawing.circle(holes, _point(via), drill / 2)
+            drawing.circle(vias, (via.x, via.y), max(diameters.values()) / 2, fill="#c38b23",
+                           **attrs, **{"data-extent": via.extent, "data-layer": span})
+            drawing.circle(holes, (via.x, via.y), drill / 2)
             if net in protected:
-                drawing.circle(marks, _point(via), max(diameters.values()) / 2 + 0.12, **{"data-layer": span})
+                drawing.circle(marks, (via.x, via.y), max(diameters.values()) / 2 + 0.12, **{"data-layer": span})
 
     for pad in sorted(placed_pads(root), key=lambda item: (item.ref, item.name)):
         label_top[pad.ref] = max(label_top.get(pad.ref, -math.inf), pad.bbox[3])
@@ -273,13 +273,19 @@ def render_board_svg(board_xml, policy, request, diagnostics, *, pad_centers=Non
             attrs["data-layer"] = ",".join(map(str, stack))
             drill = _float(node, "drill")
             diameter = max(copper(rules, "Pad", drill, _float(node, "diameter"), inner=len(stack) > 2).values())
-            if node.get("shape", "round").lower() == "round":
+            if pad.slot_axis:
+                axis = [(*p, 0) for p in pad.slot_axis]
+                drawing.path(pads, axis, stroke="#68788c", **attrs,
+                             **{"stroke-width": diameter, "stroke-linecap": "round"})
+                drawing.path(holes, axis, stroke="#fff", **{"stroke-width": drill, "stroke-linecap": "round"})
+            elif node.get("shape", "round").lower() == "round":
                 drawing.circle(pads, (pad.x, pad.y), diameter / 2, fill="#68788c", **attrs)
             else:
                 scale = diameter / pad.size
                 drawing.path(pads, [(pad.x + (x - pad.x) * scale, pad.y + (y - pad.y) * scale, 0)
                                     for x, y in pad.poly], closed=True, fill="#68788c", **attrs)
-            drawing.circle(holes, (pad.x, pad.y), drill / 2)
+            if not pad.slot_axis:
+                drawing.circle(holes, (pad.x, pad.y), drill / 2)
         if pad.net in protected:
             drawing.path(marks, [(*p, 0) for p in pad.poly], closed=True, **{"data-layer": attrs["data-layer"]})
 

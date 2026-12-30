@@ -79,7 +79,7 @@ class DesignLookup:
                                        for k, v in signal.length_by_layer().items()},
                 "widths_mm": sorted({round(w.width, 4) for w in signal.wires}),
                 "vias": [{"x_mm": v.x, "y_mm": v.y, "drill_mm": v.drill, "extent": v.extent}
-                         for v in signal.vias],
+                         for v in signal.physical_vias(self.board.copper_layers)],
                 "polygons": signal.polygons,
             }
         return out

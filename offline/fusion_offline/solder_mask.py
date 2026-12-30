@@ -34,6 +34,16 @@ def frame(rules: dict, size: float) -> float:
     return min(max(mv * size, _mm(rules.get("mlMinStopFrame"), 0.1016)), _mm(rules.get("mlMaxStopFrame"), 0.1016))
 
 
+def via_mask(via, rules):
+    """The legacy alwaysstop bit can be set even when Properties says Auto."""
+    from .net_classes import _mm as rule_mm
+    limit = rule_mm(rules.get("mlViaStopLimit"))
+    mode = (via.solder_mask or "").lower()
+    return {"x_mm": via.x, "y_mm": via.y, "extent": via.extent, "drill_mm": via.drill,
+            "alwaysstop": via.always_stop, "mode": mode if mode in ("auto", "tented") else "unverified",
+            "rule_open": None if limit is None else via.drill >= limit - 1e-9, "open_at_center": None}
+
+
 def check(root: ET.Element, min_dam_mm: float = MIN_DAM_MM, refs=None, examples: int = 5,
           stop_frame_mm: float | None = None) -> dict:
     """Pad pairs of two different nets whose mask openings merge or leave a dam under min_dam_mm,
@@ -43,11 +53,13 @@ def check(root: ET.Element, min_dam_mm: float = MIN_DAM_MM, refs=None, examples:
     bd = parse_board_design(root)
     rules = bd.rules
     items = [p for p in PC.pads(root) if p.stop]
-    limit = _mm(rules.get("mlViaStopLimit"), 999.0)
+    masks = []
     stack = bd.copper_layers
     for net, sig in bd.signals.items():
         for v in sig.physical_vias(stack):
-            if v.always_stop or v.drill >= limit - 1e-9:
+            state = via_mask(v, rules)
+            masks.append(dict(net=net, **state))
+            if v.always_stop or (state["mode"] != "tented" and state["rule_open"]):
                 diameters = via_copper(rules, v, stack)
                 sides = {side for layer, side in ((stack[0], "top"), (stack[-1], "bottom")) if layer in diameters}
                 if not sides:
@@ -106,6 +118,6 @@ def check(root: ET.Element, min_dam_mm: float = MIN_DAM_MM, refs=None, examples:
                     "worst_dam_mm": round(gr["dam_mm"], 4), "copper_gap_mm": round(gr["copper_gap_mm"], 4),
                     "examples": gr["pairs"]})
     frames = sorted({round(v, 4) for v in fr.values()})
-    return {"ok": not out, "min_dam_mm": min_dam_mm, "stop_frames_mm": frames,
+    return {"ok": not out, "min_dam_mm": min_dam_mm, "stop_frames_mm": frames, "via_masks": masks,
             "pairs": sum(o["pairs"] for o in out), "merged": sum(o["merged"] for o in out),
             "problems": out, "same_net_pairs": dict(sorted(same_net.items())), "unconnected_pairs": unconnected}

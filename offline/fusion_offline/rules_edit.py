@@ -11,6 +11,8 @@ Fusion checks pairs with) and built-in Copper Clearance rules per object pair. T
 
 from __future__ import annotations
 
+import math
+import re
 import xml.etree.ElementTree as ET
 
 from .net_classes import _mm, edru_text, set_classes
@@ -100,10 +102,52 @@ def clamp_same_signal(root: ET.Element) -> list[str]:
     return out
 
 
+def _mask_expansion(root, classes, mm, source):
+    if type(mm) not in (int, float) or not math.isfinite(mm) or mm < 0 or round(mm, 6) != mm:
+        raise ValueError("Require a finite nonnegative mask expansion in mm with up to six decimal places")
+    rules = root.findall(".//rule[@builtin_ruleid='34']")
+    if len(rules) != 1 or "mask" not in rules[0].get("type", "").lower():
+        raise ValueError("Expected one native solder mask expansion rule 34")
+    fields = [(rules[0], attr) for attr in ("minimum", "maximum", "absolute")]
+    for param in ("mlMinStopFrame", "mlMaxStopFrame"):
+        entries = root.findall(f".//param[@name='{param}']")
+        if len(entries) != 1:
+            raise ValueError(f"Expected exactly one {param}")
+        fields.append((entries[0], "value"))
+    values = [_mm(row.get(key)) for row, key in fields]
+    if any(v is None or not math.isfinite(v) for v in values):
+        raise ValueError("Missing or invalid native mask expansion fields")
+    text = f"{mm:.6f}".rstrip("0").rstrip(".") + "mm"
+    if all(v == mm for v in values):
+        return None, [], [f"mask expansion is already {text}"]
+    for row, key in fields:
+        row.set(key, text)
+    if classes and root.find("classes") is None:
+        set_classes(root, classes)
+    # Never clamp same-signal clearances or regenerate existing classes for a mask-only edit.
+    if source is None:
+        output = edru_text(root)
+    else:
+        # Preserve the DRC SAVE wrapper, comments, whitespace and all unrelated bytes.
+        output = source
+        for row, key in fields:
+            ident = "builtin_ruleid" if row.tag == "rule" else "name"
+            tag = rf"""<{row.tag}\s+(?=[^<>]*\b{ident}\s*=\s*["']{row.get(ident)}["'])"""
+            pattern = tag + rf"""[^<>]*?\b{key}\s*=\s*(["'])([^"']*)\1"""
+            matches = list(re.finditer(pattern, output))
+            if len(matches) != 1:
+                raise ValueError(f"Cannot safely locate the native {key} field")
+            start, end = matches[0].span(2)
+            output = output[:start] + text + output[end:]
+        if ET.tostring(ET.fromstring(output).find("designrules")) != ET.tostring(root):
+            raise ValueError("Native rule edit changed unrelated fields")
+    return output, [f"mask expansion = {text}"], []
+
+
 def edit(rules_xml: str, classes: dict[int, str], teardrops: dict | None = None,
          pair_max_length_difference_mm: float | None = None, pair_gap_factor: float | None = None,
          clearances_mm: dict | None = None, title: str | None = None,
-         clamped: list | None = None) -> tuple[str | None, list[str], list[str]]:
+         clamped: list | None = None, mask_expansion_mm: float | None = None) -> tuple[str | None, list[str], list[str]]:
     """(the rules with the changes applied as .edru text, what changed, what already had the value
     asked for). The text is None when nothing differs.
     Before the file is written, same-signal clearances above the smallest different-signal one are
@@ -111,8 +155,15 @@ def edit(rules_xml: str, classes: dict[int, str], teardrops: dict | None = None,
     teardrops: {"via" | "pad" | "smd" | "wire_polygon" | "all": {enabled, auto_generate, lengthratio,
     widthratio, curved_sides}} (only the keys given change); clearances_mm: {"wire_wire": 0.12, ...}."""
     root = ET.fromstring(rules_xml)
+    wrapped = root.tag == "eagle" and len(root) == 1
+    if mask_expansion_mm is not None and wrapped:
+        root = root[0]
     if root.tag != "designrules":
         raise ValueError("expected a <designrules> element")
+    if mask_expansion_mm is not None:
+        if teardrops or clearances_mm or pair_max_length_difference_mm is not None or pair_gap_factor is not None:
+            raise ValueError("Edit mask expansion separately to preserve all unrelated rules")
+        return _mask_expansion(root, classes, mask_expansion_mm, rules_xml if wrapped else None)
     changes, unchanged, asked = [], [], False
     params = {p.get("name"): p for p in root.iter("param")}
 

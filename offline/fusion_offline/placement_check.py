@@ -77,6 +77,7 @@ class Pad:
     bbox: tuple
     size: float = 0.0          # smaller dimension of an SMD, a pad's diameter (sizes the mask opening)
     stop: bool = True          # has a solder mask opening
+    slot_axis: tuple | None = None
 
 
 def pads(root: ET.Element) -> list[Pad]:
@@ -109,12 +110,18 @@ def pads(root: ET.Element) -> list[Pad]:
             out.append(Pad(ref, s.get("name"), pad_net.get((ref, s.get("name"))), True, frozenset({side}),
                            x, y, poly, _bbox(poly), min(dx, dy), (s.get("stop") or "yes") != "no"))
         for p in pk.iterfind("pad"):
-            LibraryPad.from_xml(p).require_supported_geometry(ref)
+            plated = LibraryPad.from_xml(p)
+            plated.require_supported_geometry(ref, rules=rules)
             lx, ly, drill = _f(p, "x"), _f(p, "y"), _f(p, "drill")
             dia = max(_f(p, "diameter"), drill + 2 * _ring(rules, "Pad", drill))
             prot = FP.parse_rot(p.get("rot"))[0]
             shape = (p.get("shape") or "round").lower()
-            if shape == "square":
+            axis = None
+            if shape == "slot":
+                ends = plated.slot_ends()
+                axis = tuple(xf(*point) for point in ends)
+                local = [pt for end in ends for pt in _circle(*end, dia / 2)]
+            elif shape == "square":
                 local = _box(lx, ly, dia / 2, dia / 2, prot)
             elif shape == "octagon":
                 local = _circle(lx, ly, dia / 2 * math.cos(math.pi / 8), 8)
@@ -128,7 +135,7 @@ def pads(root: ET.Element) -> list[Pad]:
             poly = FP.convex_hull([xf(x, y) for x, y in local])
             x, y = xf(lx, ly)
             out.append(Pad(ref, p.get("name"), pad_net.get((ref, p.get("name"))), False,
-                           frozenset({"top", "bottom"}), x, y, poly, _bbox(poly), dia, (p.get("stop") or "yes") != "no"))
+                           frozenset({"top", "bottom"}), x, y, poly, _bbox(poly), dia, (p.get("stop") or "yes") != "no", axis))
     return out
 
 

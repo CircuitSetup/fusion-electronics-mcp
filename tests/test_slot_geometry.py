@@ -1,6 +1,7 @@
 import copy
 import tempfile
 import unittest
+from importlib.util import find_spec
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -29,7 +30,70 @@ class SlotGeometryTest(unittest.TestCase):
         for rot in ('R0','R90','MR90'):
             for check in (stitch.board_obstacles,PC.pads,gerbers.design_holes):
                 with self.subTest(rot=rot,check=check.__name__),self.assertRaisesRegex(ValueError,'Unverified.*SLOT.*J1.S1'):
-                    check(board(rot=rot))
+                    check(board(SLOT.replace('1.7', '0.5'), rot))
+
+    def test_land_and_drill_share_the_rotated_tool_path(self):
+        from fusion_offline.compiler.trace_contacts import _objects
+        from fusion_offline.design import parse_board_design
+        for rot, axis in [('R0', 1), ('R90', 0), ('MR90', 0)]:
+            root = board(rot=rot)
+            pad, = PC.pads(root)
+            copper, = stitch.board_obstacles(root)[0]
+            slot, = gerbers.design_holes(root)[0].slots
+            self.assertEqual(copper.kind, 'seg')
+            self.assertAlmostEqual(pad.bbox[axis+2] - pad.bbox[axis], 2.1)
+            self.assertAlmostEqual(slot.length, 1.7)
+            self.assertTrue(slot.plated)
+            for end in (slot.start, slot.end):
+                self.assertAlmostEqual(copper.distance(*end), -.5)
+            self.assertAlmostEqual(stitch.drill_keepouts(root, {'mdDrill': '.2mm'}, .3)[0].distance(*slot.end), -.65)
+            for _, item in _objects(root.find('.//board'), parse_board_design(root), [1, 16]):
+                self.assertEqual(item.contact(slot.start, slot.end, .1), 'clear')
+                self.assertEqual(item.contact(slot.start, slot.end, .35), 'touch')
+
+    def test_drill_web_at_slot_end_includes_native_stitch_positions(self):
+        from fusion_offline.compiler.validate import _drill_spacing, _via_annulus_overlaps
+        from fusion_offline.design import parse_board_design
+        root = board()
+        signal = ET.SubElement(root.find('.//signals'), 'signal', name='GND')
+        signal.append(ET.fromstring('<viastitch><template><via extent="1-16" drill=".3" diameter=".6"/></template>'
+                                    '<vias><pos x="10" y="21.19"/></vias></viastitch>'))
+        with self.assertRaisesRegex(ValueError, '0.1900 mm'):
+            _drill_spacing(root, {'mdDrill': '.2mm'})
+        signal.find('.//pos').set('y', '21.2')
+        _drill_spacing(root, {'mdDrill': '.2mm'})
+        ET.SubElement(signal, 'via', x='10.5', y='21.2', drill='.3', diameter='.6', extent='1-16')
+        self.assertTrue(_via_annulus_overlaps(parse_board_design(root), [1, 16])[0])
+
+    def test_stubs_join_the_slot_centre_and_native_stitch_instead_of_the_template(self):
+        root = board()
+        signal = ET.SubElement(root.find('.//signals'), 'signal', name='GND')
+        ET.SubElement(signal, 'contactref', element='J1', pad='S1')
+        ET.SubElement(signal, 'wire', x1='10', y1='20', x2='15', y2='20', layer='1', width='.2')
+        signal.append(ET.fromstring('<viastitch><template><via extent="1-16" drill=".3"/></template>'
+                                    '<vias><pos x="15" y="20"/></vias></viastitch>'))
+        self.assertEqual(stitch.stub_candidates(root), [])
+        self.assertEqual(stitch.find_stubs(root), [])
+        ET.SubElement(root.find('.//designrules'), 'param', name='layerSetup', value='(1*2*15*16)')
+        signal.find('viastitch/template/via').set('extent', '2-15')
+        for check in (stitch.stub_candidates, stitch.find_stubs):
+            self.assertEqual(check(root)[0]['dangling'], (15, 20))
+
+    def test_crossing_drill_axes_cannot_pass_web_check(self):
+        from fusion_offline.compiler.validate import _drill_spacing
+        root = board(SLOT.replace('1.7', '3.7'))
+        root.find('.//package').append(ET.fromstring(SLOT.replace('1.7', '3.7').replace('R90', 'R0')))
+        with self.assertRaisesRegex(ValueError, 'drill spacings'):
+            _drill_spacing(root, {})
+
+    @unittest.skipUnless(find_spec("shapely"), "requires the power extra")
+    def test_slot_bore_in_power_model(self):
+        from fusion_offline.power_copper import CopperBoard
+        copper = CopperBoard(board(rot='MR90'))
+        for layer in copper.layers:
+            left, bottom, right, top = copper.drills[layer].bounds
+            self.assertAlmostEqual(right - left, 1.7)
+            self.assertAlmostEqual(top - bottom, .6)
 
     def test_missing_length_or_slot_length_without_shape_is_still_unverified(self):
         for pad in (SLOT.replace(' slotLength="1.7"',''),SLOT.replace(' shape="slot"','')):
@@ -37,7 +101,7 @@ class SlotGeometryTest(unittest.TestCase):
                 stitch.board_obstacles(board(pad))
 
     def test_placement_and_malformed_cam_slots_are_explicitly_unverified(self):
-        placement=PC.check(board())
+        placement=PC.check(board(SLOT.replace('diameter="1.0"', 'diameter="0.6"')))
         self.assertEqual(placement['status'],'unverified')
         self.assertIn('J1.S1',placement['summary'])
         with tempfile.TemporaryDirectory() as directory:
@@ -101,7 +165,7 @@ class SlotGeometryTest(unittest.TestCase):
         from fusion_offline import requirements as R
         from test_design_requirements import fixture,req
         root,spec,evidence=fixture()
-        root.find('.//package[@name="QFN"]').append(ET.fromstring(SLOT))
+        root.find('.//package[@name="QFN"]').append(ET.fromstring(SLOT.replace('1.7', '0.4')))
         spec['requirements']=[req('keepout',region_mm=[20,0,25,5],layers=[1],allowed_nets=[])]
         report=R.check(root,spec,evidence)
         self.assertEqual(report['status'],'unverified')

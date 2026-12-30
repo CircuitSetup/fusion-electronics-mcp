@@ -46,6 +46,9 @@ def _pad_shape(node, x, y, angle, mirror, diameter=None):
         elif style == "octagon":
             shape = Polygon([(r * math.cos(i * math.pi / 4), r * math.sin(i * math.pi / 4))
                              for i in range(8)])
+        elif style == "slot":
+            half = (float(node.attrib["slotLength"]) - float(node.attrib["drill"])) / 2
+            shape = LineString([(-half, 0), (half, 0)]).buffer(r, quad_segs=16)
         elif style in ("long", "offset"):
             shape = LineString([(-r if style == "long" else 0, 0),
                                 (r if style == "long" else 2 * r, 0)]).buffer(r, quad_segs=16)
@@ -113,7 +116,7 @@ class CopperBoard:
         self.pads = {}
         self.drills = defaultdict(list)
         machined_holes = []
-        self.slots = []
+        self.slots = {}
         self.extra_copper = set()
         packages = footprints.packages(self.board)
         owners = defaultdict(set)
@@ -146,14 +149,12 @@ class CopperBoard:
                     if node.tag in ("pad", "hole"):
                         if node.tag == "pad":
                             library_pad = Pad.from_xml(node)
-                            try:
-                                library_pad.require_supported_geometry(ref)
-                            except UnverifiedGeometry:
-                                if library_pad.slot_length is None or library_pad.slot_length <= 0:
-                                    raise
-                                # Enclose all possible slot orientations without modeling the slot itself.
-                                extent = max(library_pad.diameter, 2 * (library_pad.slot_length + library_pad.drill))
-                                self.slots.append(((ref, node.attrib["name"]), _disk(x, y, extent)))
+                            library_pad.require_supported_geometry(ref)
+                            if library_pad.shape == "slot":
+                                hole = _pad_shape(node, x, y, rotation, mirror, library_pad.drill)
+                                self.slots[key] = hole
+                                for layer in self.layers:
+                                    self.drills[layer].append(hole)
                                 continue
                         hole = self._drill(x, y, float(node.attrib["drill"]), self.layers)
                         if node.tag == "hole":
@@ -236,7 +237,8 @@ class CopperBoard:
                             for layer, group in zip(self.layers, ["top"] + ["inner"] * (len(self.layers) - 2)
                                                     + ["bottom"])}
                 ports[key] = side, landings[side]
-                self._barrel(copper, barrels, landings, x, y, drill, plating_mm)
+                self._barrel(copper, barrels, landings, x, y, drill, plating_mm, self.slots.get(key),
+                             float(pad.get("slotLength", drill)) - drill)
         if any(v.get("shape", "round") != "round" for v in
                node.findall("via") + node.findall("./viastitch/template/via")):
             raise UnverifiedGeometry(f"{name}: unsupported non-round via landings")
@@ -254,9 +256,6 @@ class CopperBoard:
             if not all(p.is_valid and p.area > 0 for p in pieces):
                 raise UnverifiedGeometry(f"{name}: invalid copper contour on layer {layer}")
             shape = S.union_all(pieces)
-            for key, envelope in self.slots:
-                if key in signal.contacts or shape.intersects(envelope):
-                    raise UnverifiedGeometry(f"{name}: unsupported plated slot geometry at {key}")
             if layer in self.drills:
                 shape = shape.difference(self.drills[layer])
             if self.profile is not None:
@@ -264,8 +263,9 @@ class CopperBoard:
             shapes[layer] = shape
         return shapes, ports, barrels
 
-    def _barrel(self, copper, barrels, landings, x, y, drill, plating):
-        hole = _disk(x, y, drill)
+    def _barrel(self, copper, barrels, landings, x, y, drill, plating, hole=None, straight=0):
+        if hole is None:
+            hole = _disk(x, y, drill)
         if ((self.profile is not None and not self.profile.covers(hole))
                 or hole.intersects(self.machined_holes)):
             raise UnverifiedGeometry(f"Plated barrel at {(x, y)} intersects a board edge, cutout or non-plated hole")
@@ -277,5 +277,5 @@ class CopperBoard:
             raise UnverifiedGeometry("A physical stackup with dielectric thicknesses is required for plated barrels")
         for layer, shape in landings.items():
             copper[layer].append(shape)
-        area = math.pi * plating * (drill - plating)
+        area = plating * (math.pi * (drill - plating) + 2 * straight)
         barrels.append(Barrel((x, y), landings, area))

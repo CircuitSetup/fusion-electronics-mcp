@@ -123,7 +123,7 @@ def pair_report(board: BoardDesign, p_name: str, n_name: str, max_skew_mm: float
         "routing_complete": routing_complete,
         "within_limit": skew <= limit if routing_complete and limit not in (None, 0) else None,
         "widths_mm": widths, "gap_mm": pair_gap(p, n),
-        "vias": [len(p.vias), len(n.vias)],
+        "vias": [sum(1 for _ in s.physical_vias(board.copper_layers)) for s in (p, n)],
         "layers": sorted({w.layer for w in p.wires + n.wires}),
         "net_class": [p.net_class, n.net_class],
     }

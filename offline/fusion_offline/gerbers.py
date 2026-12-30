@@ -27,8 +27,8 @@ from dataclasses import dataclass, field
 from itertools import product
 
 from .compiler.paths import normalize_artifact_path
-from .design import _native_via_stitch, parse_board_design, via_span
-from .eagle import parse_rot, Pad as LibraryPad, UnverifiedGeometry
+from .design import parse_board_design, via_span
+from .eagle import parse_rot, Pad as LibraryPad, UnverifiedGeometry, population, selected_variant
 from .stitch import _inside_poly, outline_contours, segments_intersect
 
 
@@ -420,7 +420,7 @@ def _xf(px, py, x, y, angle, mirror):
     return x + rx, y + ry
 
 
-def design_holes(root: ET.Element, *, checkpoint=None, include_slots=False, design=None) -> tuple[DrillFile, dict]:
+def design_holes(root: ET.Element, *, checkpoint=None, include_slots=True, design=None) -> tuple[DrillFile, dict]:
     """Every drilled hole of the board export (pad drills, via drills, package
     and board holes), plus pad counts per side for the report."""
     board = root.find("./drawing/board")
@@ -438,15 +438,13 @@ def design_holes(root: ET.Element, *, checkpoint=None, include_slots=False, desi
         ex, ey = _f(el, "x"), _f(el, "y")
         for p in pk.iterfind("pad"):
             pad = LibraryPad.from_xml(p)
-            if include_slots and pad.shape == "slot" and pad.slot_length is not None and (
-                    0 < pad.drill < pad.slot_length < math.inf):
-                # slotLength includes both round ends. Transform the tool centers with the part.
-                half = (pad.slot_length - pad.drill) / 2
-                ends = [_xf(*_xf(d, 0, pad.x, pad.y, pad.rot, False), ex, ey, ang, mir)
-                        for d in (-half, half)]
+            pad.require_supported_geometry(el.get("name"), drill_only=True)
+            if pad.shape == "slot":
+                if not include_slots:
+                    raise UnverifiedGeometry(f"Unverified SLOT excluded for {el.get('name')}.{pad.name}")
+                ends = [_xf(*point, ex, ey, ang, mir) for point in pad.slot_ends()]
                 df.slots.append(Slot(pad.drill, *ends, f"{el.get('name')}.{pad.name}", True))
             else:
-                pad.require_supported_geometry(el.get("name"))
                 df.add_hole(pad.drill, *_xf(pad.x, pad.y, ex, ey, ang, mir), "PTH")
             counts["tht_pads"] += 1
         for h in pk.iterfind("hole"):
@@ -456,12 +454,14 @@ def design_holes(root: ET.Element, *, checkpoint=None, include_slots=False, desi
         for s in pk.iterfind("smd"):
             top = (s.get("layer") == "1") != mir
             counts["smd_top" if top else "smd_bottom"] += 1
-    if include_slots and design is None:
+    if design is None and board.find("./signals/signal/viastitch") is not None:
         design = parse_board_design(root)
     if design is not None:
         stack = design.copper_layers
         for signal in design.signals.values():
             for via in signal.physical_vias(stack):
+                if checkpoint:
+                    checkpoint()
                 layers = via_span(stack, via.extent)
                 df.add_hole(via.drill, via.x, via.y, "VIA", (copper_id(layers[0]), copper_id(layers[-1])))
                 counts["vias"] += 1
@@ -472,13 +472,6 @@ def design_holes(root: ET.Element, *, checkpoint=None, include_slots=False, desi
                     checkpoint()
                 df.add_hole(_f(v, "drill"), _f(v, "x"), _f(v, "y"), "VIA")
                 counts["vias"] += 1
-            for stitch in s.iterfind("viastitch"):
-                native = _native_via_stitch(stitch)
-                for x, y in native.positions:
-                    if checkpoint:
-                        checkpoint()
-                    df.add_hole(native.template.drill, x, y, "VIA")
-                    counts["vias"] += 1
     for h in board.iterfind("./plain/hole"):
         df.add_hole(_f(h, "drill"), _f(h, "x"), _f(h, "y"), "NPTH")
         counts["holes"] += 1
@@ -658,26 +651,40 @@ def check(path: str, root: ET.Element, copper_layers: int, tol_mm: float = 0.05)
             if st.size and outline and (st.size[0] > outline[0] + 0.3 or st.size[1] > outline[1] + 0.3):
                 problems.append(f"{os.path.basename(p)} is {st.size} mm, larger than the board {outline} mm")
     info["flashes"] = flashes
-    # every SMD pad needs paste and a mask opening over it (flash, stroke or region)
+    # Stencil population never removes copper, mask or plated holes.
     for side, top in (("top", True), ("bottom", False)):
         for kind in ("paste", "mask"):
-            pads = smd_pads(root, top, kind=kind)
-            if not pads:
-                continue
             files = layers.get((kind, side), [])
-            if not files:
-                if kind == "paste":
-                    problems.append(f"{len(pads)} {side} SMD pads but no {side} paste file")
-                continue
             try:
+                pads = smd_pads(root, top, kind=kind)
+                if len(files) > 1:
+                    raise UnverifiedGeometry(f"Ambiguous {side} {kind} artwork")
+                if kind == "paste" and files:
+                    excluded = smd_pads(root, top, excluded=True)
+                    if excluded:
+                        present = {name for name, _ in excluded} - set(uncovered_pads(files[0], excluded))
+                        if present:
+                            problems.append(f"Unexpected {side} paste on DNP parts: {sorted(present)[:8]}")
+                if not pads:
+                    continue
+                if not files:
+                    if kind == "paste":
+                        problems.append(f"{len(pads)} {side} SMD pads but no {side} paste file")
+                    continue
                 miss = uncovered_pads(files[0], pads)
-            except UnverifiedGeometry as exc:
+            except ValueError as exc:
                 info["status"] = "unverified"
                 problems.append(str(exc))
                 continue
             info[f"{kind}_{side}_pads_covered"] = f"{len(pads) - len(miss)} of {len(pads)}"
             if miss:
                 problems.append(f"{len(miss)} {side} SMD pads have no {kind} over them: {miss[:8]}")
+
+    try:
+        info["via_masks"] = _via_masks(design, layers, problems)
+    except ValueError as exc:
+        info["status"] = "unverified"
+        problems.append(str(exc))
 
     drills = layers.get(("drill", ""), [])
     made = DrillFile(path="cam")
@@ -732,7 +739,7 @@ def gerber_ops(path: str, *, pad_strokes=None) -> tuple[list[Point], list[tuple[
         return _gerber_ops(f.read(), path, pad_strokes=pad_strokes)
 
 
-def _gerber_ops(text, path, *, pad_strokes=None, artwork_only=False):
+def _gerber_ops(text, path, *, pad_strokes=None, artwork_only=False, mask_shapes=None):
     fmt = _FS_RE.search(text)
     trailing_omit = fmt is not None and fmt.group("zeros") == "T"
     unit = 25.4 if "%MOIN*%" in text else 1.0
@@ -746,6 +753,11 @@ def _gerber_ops(text, path, *, pad_strokes=None, artwork_only=False):
 
     def unsupported(reason):
         raise UnverifiedGeometry(f"Unverified Gerber geometry in {os.path.basename(path)}: {reason}")
+
+    if mask_shapes is not None and (not fmt or len(_FS_RE.findall(text)) != 1
+            or text.count("%MOIN*%") + text.count("%MOMM*%") != 1
+            or text.count("M02*") != 1 or not text.rstrip().endswith("M02*")):
+        unsupported("incomplete or ambiguous mask artwork")
 
     def finish_contour(contour, region):
         if not contour:
@@ -764,6 +776,14 @@ def _gerber_ops(text, path, *, pad_strokes=None, artwork_only=False):
     for token in _COMMAND_RE.finditer(text):
         command = token.group().strip()
         if command.startswith("%"):
+            if mask_shapes is not None:
+                if m := re.fullmatch(r"%ADD(\d+)([CRO]),([\d.]+)(?:X([\d.]+))?\*%", command):
+                    width, height = float(m[3]) * unit, float(m[4] or m[3]) * unit
+                    if (m[2] == "C") == bool(m[4]) or min(width, height) <= 0:
+                        unsupported("unsupported mask aperture or hole")
+                    apertures[int(m[1])] = (m[2], width / 2, height / 2)
+                if command.startswith(("%LM", "%LR", "%LS")) and command not in ("%LMN*%", "%LR0*%", "%LS1*%"):
+                    unsupported("transformed mask aperture")
             if pad_strokes is not None or artwork_only:
                 if m := re.fullmatch(r"%ADD(\d+)C,([\d.]+)\*%", command):
                     apertures[int(m[1])] = float(m[2]) * unit
@@ -827,6 +847,10 @@ def _gerber_ops(text, path, *, pad_strokes=None, artwork_only=False):
                 continue
         if operation == 1 and (interpolation != 1 or i is not None or j is not None):
             unsupported("curved draw or region contour")
+        if mask_shapes is not None and region is None and operation in (1, 3):
+            if not aperture or (operation == 1 and aperture[0] != "C"):
+                unsupported("unknown mask flash or non-circular stroke")
+            mask_shapes.append((previous if operation == 1 else position, position, *aperture))
         if region is not None:
             if operation == 2:
                 finish_contour(contour, region)
@@ -846,6 +870,48 @@ def _gerber_ops(text, path, *, pad_strokes=None, artwork_only=False):
     if artwork_only:
         return visible_artwork
     return flashes, draws, regions
+
+
+def _via_masks(design, layers, problems):
+    """Sample positive mask artwork at barrel centres, independently of Properties and rule intent."""
+    from .pairs import _seg_dist
+    from .solder_mask import via_mask
+
+    def covers(point, a, b, kind, rx, ry):
+        x, y = a
+        if kind == "R":
+            return abs(point[0] - x) <= rx and abs(point[1] - y) <= ry
+        if kind == "O":
+            dx, dy = max(0, rx - ry), max(0, ry - rx)
+            a, b = (x - dx, y - dy), (x + dx, y + dy)
+        return _seg_dist(point, point, a, b) <= min(rx, ry)
+
+    stack = design.copper_layers
+    vias = [dict(net=net, **via_mask(via, design.rules)) for net, sig in design.signals.items()
+            for via in sig.physical_vias(stack)]
+    if not vias:
+        return []
+    for side, layer in (("top", stack[0]), ("bottom", stack[-1])):
+        files = layers.get(("mask", side), [])
+        if len(files) != 1:
+            continue
+        shapes = []
+        with open(files[0], encoding="utf-8", errors="replace") as f:
+            _, _, regions = _gerber_ops(f.read(), files[0], mask_shapes=shapes)
+        for item in vias:
+            if layer not in via_span(stack, item["extent"]):
+                continue
+            point = item["x_mm"], item["y_mm"]
+            opened = (any(covers(point, *shape) for shape in shapes)
+                      or any(_inside_poly(contour, *point) for region in regions for contour in region))
+            if item["open_at_center"] is None:
+                item["open_at_center"] = {}
+            item["open_at_center"][side] = opened
+            if opened and item["mode"] == "tented":
+                problems.append(f"Explicitly tented via {item['net']} at {point} has a {side} mask opening")
+            elif opened and item["rule_open"] is False:
+                problems.append(f"Via {item['net']} at {point} has a {side} mask opening below mlViaStopLimit")
+    return vias
 
 
 def _check_slots(expected, cuts, copper, tol, info, problems):
@@ -910,9 +976,11 @@ def _same_contour(a, b):
     return True
 
 
-def smd_pads(root: ET.Element, top: bool = True, *, kind="paste") -> list[tuple[str, list[Point]]]:
-    """The central 60% of each SMD pad requiring this stencil or mask opening."""
+def smd_pads(root: ET.Element, top: bool = True, *, kind="paste", excluded=False) -> list[tuple[str, list[Point]]]:
+    """The central 60% of each automatic opening and each explicit stencil window."""
+    from .footprints import _rect_corners, transform
     board = root.find("./drawing/board")
+    variant = selected_variant(board)
     pkgs = {(lib.get("name"), pk.get("name")): pk for lib in board.iterfind("./libraries/library")
             for pk in lib.iterfind("./packages/package")}
     out = []
@@ -921,6 +989,21 @@ def smd_pads(root: ET.Element, top: bool = True, *, kind="paste") -> list[tuple[
         if pk is None:
             continue
         ang, mir = parse_rot(el.get("rot"))
+        if kind == "paste":
+            if population(el, variant) == excluded:
+                continue
+            xf, _, _ = transform(el)
+            layer = "31" if top != mir else "32"
+            for index, window in enumerate(pk.findall(f"*[@layer='{layer}']"), 1):
+                if window.tag == "rectangle":
+                    points = _rect_corners(window)
+                elif window.tag == "polygon" and not any(_f(v, "curve") for v in window.findall("vertex")):
+                    points = [(_f(v, "x"), _f(v, "y")) for v in window.findall("vertex")]
+                else:
+                    raise UnverifiedGeometry(f"Unsupported custom paste window on {el.get('name')}")
+                if len(set(points)) < 3:
+                    raise UnverifiedGeometry(f"Invalid custom paste window on {el.get('name')}")
+                out.append((f"{el.get('name')}.window{index}", [xf(*point) for point in points]))
         for s in pk.iterfind("smd"):
             if ((s.get("layer") == "1") != mir) != top:
                 continue

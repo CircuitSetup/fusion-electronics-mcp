@@ -7,12 +7,12 @@ import xml.etree.ElementTree as ET
 from . import footprints, land_pattern, pin_evidence as pins, placement_check
 from .compiler.libraries import _exact, _named, _resolve_device
 from .compiler.model import _identifier, _list, _number, _object, _validate_source_xml
-from .eagle import parse_rot
+from .eagle import Pad, parse_rot
 
 
 _FIELDS = {
     'smd': 'x y dx dy layer rot roundness stop cream thermals',
-    'pad': 'x y drill diameter shape rot stop thermals',
+    'pad': 'x y drill diameter shape slotLength rot stop thermals',
     'hole': 'x y drill',
     'wire': 'x1 y1 x2 y2 width layer curve',
     'rectangle': 'x1 y1 x2 y2 layer rot',
@@ -62,7 +62,7 @@ def inspect(root, package):
             continue
         row = {'index': len(objects), 'kind': node.tag, **node.attrib}
         if node.tag in ('smd', 'pad'):
-            for field in ('x', 'y', 'dx', 'dy', 'diameter', 'drill', 'roundness'):
+            for field in ('x', 'y', 'dx', 'dy', 'diameter', 'drill', 'slotLength', 'roundness'):
                 if field in row:
                     row[field] = float(row[field])
             pads.append(row)
@@ -125,8 +125,10 @@ def _set(node, attrs):
             if value not in ('yes', 'no'):
                 raise ValueError(f'{key} must be yes or no')
         elif key == 'shape':
-            if value not in ('round', 'square', 'octagon'):
+            if value not in ('round', 'square', 'octagon', 'slot'):
                 raise ValueError('Unsupported drilled pad shape')
+            if value != 'slot' and 'slotLength' not in attrs:
+                node.attrib.pop('slotLength', None)
         elif key == 'rot':
             value = 'R' + mm(value)
         elif key == 'layer':
@@ -225,8 +227,13 @@ def _check_object(node):
     if tag == 'smd' and (node.get('layer') not in ('1', '16') or float(node.get('roundness', 0)) not in range(101)):
         raise ValueError('Invalid SMD layer or roundness')
     if tag == 'pad' and (float(node.get('drill')) >= float(node.get('diameter'))
-                         or node.get('shape', 'round') not in ('round', 'square', 'octagon')):
+                         or node.get('shape', 'round') not in ('round', 'square', 'octagon', 'slot')):
         raise ValueError('Require explicit positive annular ring and supported pad shape')
+    if tag == 'pad':
+        pad = Pad.from_xml(node)
+        pad.require_supported_geometry('package')
+        if pad.slot_length is not None:
+            mm(pad.slot_length)
     if tag == 'rectangle' and any(float(node.get(k + '1')) == float(node.get(k + '2')) for k in 'xy'):
         raise ValueError('Empty rectangle')
     if tag == 'wire':

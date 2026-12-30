@@ -4,12 +4,16 @@ from collections import Counter
 import hashlib
 from io import BytesIO, StringIO
 import json
+import os
 from pathlib import Path
 import re
+import time
 import zipfile
 
-from fusion_offline import design, gerbers
-from fusion_offline.compiler.paths import _local_path, _check_parents, _checked_stat
+from fusion_offline import assembly, design, eagle, gerbers
+from fusion_offline.compiler.model import _validate_source_xml
+from fusion_offline.compiler.native import read_fusion_xml
+from fusion_offline.compiler.paths import _local_path, _check_parents, _checked_stat, read_pinned_file
 from .dialogs import FORM_CAM_EXPORT
 from .addin.FusionElectronicsMCP.cam_job import validate_local_job
 
@@ -201,7 +205,46 @@ def _verify_zip(data, report):
         raise ValueError("Fusion did not write a valid CAM ZIP") from exc
 
 
-def export(session, preset, output, expected_document_id):
+def _native_board(session, active, pin, exported):
+    revision = ("project_id", "data_file_id", "version")
+    if (active.get("kind") != "board" or active.get("saved") is not True or active.get("modified") is not False
+            or type(active.get("version")) is not int or type(pin.get("version")) is not int or pin["version"] < 1
+            or any(not pin.get(k) or active.get(k) != pin[k] for k in revision)):
+        raise ValueError("Require the exact saved, unmodified native board revision")
+    path = _local_path(pin["path"], require_absolute=True)
+    if path.suffix.lower() != ".fbrd":
+        raise ValueError("A pinned native .fbrd is required")
+    _check_parents(path)
+    stamped = _checked_stat(path)
+    raw = read_pinned_file(str(path), pin["sha256"], 64 * 1024 * 1024)
+    current = _checked_stat(path)
+    modified = active.get("modified_epoch")
+    if (type(modified) not in (float, int) or not os.path.samestat(stamped, current)
+            or stamped.st_mtime_ns != current.st_mtime_ns
+            or not 0 < modified <= stamped.st_mtime <= time.time()):
+        raise ValueError("Native snapshot predates the saved revision or its age cannot be verified")
+    xml = read_fusion_xml(raw, "board")
+    _validate_source_xml(xml, "native CAM board")
+    native = design.read_xml(xml)
+    if session.assembly_variant("board", active["document_id"]) != pin.get("variant"):
+        raise ValueError("Active assembly variant differs from the native snapshot pin")
+    populations = []
+    for root in (native, exported):
+        board = root.find("./drawing/board")
+        if eagle.selected_variant(board) != pin["variant"]:
+            raise ValueError("Assembly variant missing or different in the board snapshot")
+        populations.append({el.attrib["name"] for el in board.findall("elements/element")
+                            if not eagle.population(el, pin["variant"])})
+    stitches = exported.find(".//signal/viastitch") is not None
+    if (assembly.routing(native, include_stitches=stitches) != assembly.routing(exported)
+            or assembly.elements(native) != assembly.elements(exported)
+            or populations[0] != populations[1]
+            or gerbers._source_outline(native.find("./drawing/board")) != gerbers._source_outline(exported.find("./drawing/board"))):
+        raise ValueError("Native board geometry differs from the synchronized board")
+    return native
+
+
+def export(session, preset, output, expected_document_id, native_snapshot=None):
     target = _local_path(Path(output).expanduser())
     _check_parents(target)
     if target.suffix.lower() != ".zip" or target.exists() or not target.parent.is_dir():
@@ -215,12 +258,19 @@ def export(session, preset, output, expected_document_id):
         if context.get("active_editor") != "board" or active.get("document_id") != expected_document_id:
             raise ValueError("Activate the requested 2D board and check its document_id")
         before = session.export("board", expected_document_id=expected_document_id)
-        job, report = inspect(preset, design.read_xml(before))
+        root = design.read_xml(before)
+        if native_snapshot is not None:
+            root = _native_board(session, active, native_snapshot, root)
+        job, report = inspect(preset, root)
         if not report["ok"]:
             return {"ok": False, "preflight": report}
         result = session.bridge.call("export_gerbers", {"expected_document_id": expected_document_id,
                                                          "job": job}, timeout=180, forms=[FORM_CAM_EXPORT])
-        temp = Path(result["path"])
+        temp = _local_path(result["path"], require_absolute=True)
+        _check_parents(temp)
+        _checked_stat(temp)
+        if temp.suffix.lower() != ".zip" or temp == target:
+            raise ValueError("Fusion did not return a separate temporary CAM ZIP")
         try:
             if result.get("document_id") != expected_document_id or any(
                     not d.get("expected") for d in result.get("dialogs", ())):
@@ -230,7 +280,18 @@ def export(session, preset, output, expected_document_id):
             temp.unlink(missing_ok=True)
         if before != session.export("board", expected_document_id=expected_document_id):
             raise ValueError("Board changed during CAM export")
+        if native_snapshot is not None:
+            current = session.context()
+            if (current.get("active_editor") != "board" or current.get("active_document") != active
+                    or session.assembly_variant("board", expected_document_id) != native_snapshot["variant"]):
+                raise ValueError("Active board revision or assembly variant changed during CAM export")
     files = _verify_zip(data, report)
+    evidence = {}
+    if native_snapshot is not None:
+        verification = gerbers.check(BytesIO(data), root, len(report["board_copper_layers"]))
+        if not verification["ok"]:
+            raise ValueError("Native CAM geometry verification failed: " + "; ".join(verification["problems"]))
+        evidence.update(native_snapshot=native_snapshot, verification=verification)
     stream = target.open("xb")
     try:
         with stream:
@@ -239,4 +300,4 @@ def export(session, preset, output, expected_document_id):
         target.unlink(missing_ok=True)
         raise
     return {"ok": True, "path": str(target), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
-            "files": files, "preset_sha256": report["sha256"], "board": active}
+            "files": files, "preset_sha256": report["sha256"], "board": active, **evidence}

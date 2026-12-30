@@ -55,7 +55,7 @@ ALLOWED_VERBS = {
     "DISPLAY", "DRC", "EDIT", "ERC", "GATESWAP", "GRID", "GROUP", "HOLE", "INVOKE", "JUNCTION", "LABEL", "LAYER", "MIRROR",
     "MOVE", "NAME", "NET", "PACKAGE", "PAD", "PIN", "PINSWAP", "POLYGON", "PREFIX", "RATSNEST",
     "RECT", "REDO", "REPLACE", "RIPUP", "ROTATE", "ROUTE", "SET", "SIGNAL", "SMASH", "SMD",
-    "SPLIT", "TECHNOLOGY", "TEXT", "UNDO", "VALUE", "VIA", "WIRE",
+    "SPLIT", "TECHNOLOGY", "TEXT", "UNDO", "VALUE", "VARIANT", "VIA", "WIRE",
 }
 # EDIT is only allowed for library objects (.pac/.sym/.dev) and schematic
 # sheets (.s<n>), never for files.
@@ -126,7 +126,11 @@ def _auto_file_ok(cmd):
     return real.startswith(tmp + os.sep)
 
 
-def validate(text):
+_VARIANT_NAME = r"'[A-Za-z0-9_][A-Za-z0-9_. +\-]{0,63}'"
+_VARIANT = re.compile(rf"VARIANT (?:''|\+ {_VARIANT_NAME}|{_VARIANT_NAME}(?: '[A-Za-z0-9_.$+\-]{{1,64}}' NOPOPULATE)?)")
+
+
+def validate(text, *, pinned_schematic=False):
     cmds = []
     for line in text.splitlines():
         line = line.strip()
@@ -137,6 +141,8 @@ def validate(text):
         verb = c.split(None, 1)[0].upper()
         if verb not in ALLOWED_VERBS:
             raise BridgeError("command_not_allowed", f"EAGLE command {verb!r} is not allowed by the bridge")
+        if verb == "VARIANT" and (not pinned_schematic or len(cmds) != 1 or not _VARIANT.fullmatch(c)):
+            raise BridgeError("command_not_allowed", "Expected one guarded schematic assembly variant command")
         if verb == "EDIT" and not _EDIT_OK.match(c):
             raise BridgeError("command_not_allowed", "EDIT is only allowed for library .pac/.sym/.dev objects")
         if verb == "AUTO" and not _auto_file_ok(c):
@@ -328,6 +334,7 @@ def _doc_info(d):
             info["version"] = d.dataFile.versionNumber
             info["data_file_id"] = d.dataFile.id
             info["project_id"] = d.dataFile.parentProject.id
+            info["modified_epoch"] = d.dataFile.dateModified
     return info
 
 
@@ -672,7 +679,7 @@ def _is_history(cmds):
 # Commands that manage their own undo history or edit nothing. Wrapping AUTO
 # in begin/endDesignChange raised the undo.cpp IsRecording() assertion on
 # 2705.1.15, so these are never wrapped.
-NO_GROUP = {"AUTO", "DRC", "ERC", "RATSNEST", "SET", "UNDO", "REDO"}
+NO_GROUP = {"AUTO", "DRC", "ERC", "RATSNEST", "SET", "UNDO", "REDO", "VARIANT"}
 
 
 def _groupable(cmds):
@@ -680,10 +687,29 @@ def _groupable(cmds):
     return bool(verbs - {"GRID", "DISPLAY"}) and not (verbs & NO_GROUP)
 
 
+def _check_probe(args, editor, *, pours=False):
+    _check_active_document(args)
+    if _product_kind() != editor:
+        raise BridgeError("wrong_editor", "The editor changed during the native check")
+    state = {"editor": editor, "document_id": args["expected_document_id"]}
+    try:
+        data = op_run_bundled_ulp({})["data"]
+    except BridgeError as error:
+        if error.code not in ("ulp_failed", "missing_ulp"):
+            raise
+        return dict(state, unavailable=str(error))
+    _check_active_document(args)
+    state.update(checked=data.get("checked"), variant=data.get("variant"))
+    if pours:
+        state.update(pours=data.get("pours"), total=data.get("counts", {}).get("pours"),
+                     sample_limits=data.get("sample_limits"))
+    return state
+
+
 def op_run(args):
     _check_active_document(args)
-    cmds = validate(args.get("commands") or "")
     expect = args.get("editor")
+    cmds = validate(args.get("commands") or "", pinned_schematic=expect == "schematic" and args.get("expected_document_id"))
     if expect and _product_kind() != expect:
         raise BridgeError("wrong_editor", f"the active editor is {_product_kind()}, need {expect}")
     if not cmds:
@@ -692,6 +718,9 @@ def op_run(args):
         raise BridgeError("bad_args", "UNDO/REDO must be sent on their own")
     line = "Electron.run " + " ".join(c + ";" for c in cmds)
     t0 = time.perf_counter()
+    checking = args.get("expected_document_id") and cmds == [{"board": "DRC", "schematic": "ERC"}.get(expect)]
+    if checking:
+        before = _check_probe(args, expect)
     if _groupable(cmds):
         def execute():
             _check_active_document(args)
@@ -699,6 +728,8 @@ def op_run(args):
         out, grouped = _execute(_product_kind(), cmds, execute)
     else:
         out, grouped = {"raw": _app.executeTextCommand(line)}, False
+    if checking:
+        out.update(before=before, after=_check_probe(args, expect))
     out.update({"ms": round((time.perf_counter() - t0) * 1000, 1), "editor": _product_kind(), "grouped": grouped})
     return out
 
@@ -743,9 +774,9 @@ BUNDLED_ULPS = {"probe": "probe.ulp"}
 def op_run_bundled_ulp(args):
     """Run only a reviewed, bundled read-only ULP; never accept source, paths or ULP arguments."""
     name = args.get("name", "probe")
-    if set(args) - {"name", "design"} or not isinstance(name, str) or name not in BUNDLED_ULPS:
+    if set(args) - {"name", "design", "expected_document_id"} or not isinstance(name, str) or name not in BUNDLED_ULPS:
         raise BridgeError("bad_args", "only the bundled 'probe' ULP is supported; no paths or extra arguments")
-    doc, editor = _app.activeDocument, _product_kind()
+    doc, editor = _check_active_document(args), _product_kind()
     if doc is None or editor not in ("board", "schematic"):
         raise BridgeError("wrong_editor", "the probe needs an active board or schematic")
     design = args.get("design")
@@ -777,7 +808,7 @@ def op_run_bundled_ulp(args):
                 raise ValueError("incomplete or mismatched probe output")
         except (OSError, ValueError) as ex:
             raise BridgeError("ulp_failed", f"no valid result from the bundled ULP: {ex}") from None
-    return {"name": name, "document": doc.name, "editor": editor, "data": data,
+    return {"name": name, "document": doc.name, "document_id": _document_id(doc), "editor": editor, "data": data,
             "ms": round((time.perf_counter() - t0) * 1000, 1)}
 
 
@@ -909,7 +940,10 @@ def op_native_board_command(args):
     if _app.activeDocument != doc or _product_kind() != "board":
         raise BridgeError("context_changed", "The command was requested, but the active editor changed")
     status = "dialog_open" if stitching and _ui.activeCommand == command_id else "requested"
-    return {"status": status, "command_id": command_id, "document_id": expected_id}
+    result = {"status": status, "command_id": command_id, "document_id": expected_id}
+    if action == "refill_pours":
+        result["pour_evidence"] = _check_probe(args, "board", pours=True)
+    return result
 
 
 def _inspection_design():
@@ -2235,7 +2269,8 @@ def op_update_libraries(args):
     cd = _app.userInterface.commandDefinitions.itemById("Electron::UpdateDesignFromAllLibraries")
     if cd is None:
         raise BridgeError("unsupported", "this Fusion build has no Electron::UpdateDesignFromAllLibraries command")
-    cd.execute()
+    if cd.execute() is False:
+        raise BridgeError("command_failed", "Fusion refused to update libraries")
     _settle(int(args.get("settle", 60)))
     _check_active_document(args)
     return op_context({})

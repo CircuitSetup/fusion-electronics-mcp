@@ -64,7 +64,14 @@ def _pads(group, package, pads, original=False):
                 _node(item, 'circle', r=p.size/2)
             else:
                 _node(item, 'polygon', points=' '.join(f'{x-p.x},{p.y-y}' for x, y in p.poly))
-            _node(item, 'circle', r=_float(node, 'drill')/2, fill='none' if original else 'white')
+            fill = 'none' if original else 'white'
+            drill = _float(node, 'drill')
+            if p.slot_axis:
+                length = _float(node, 'slotLength')
+                _node(item, 'rect', x=-length/2, y=-drill/2, width=length, height=drill, rx=drill/2,
+                      fill=fill, transform=f'rotate({-parse_rot(node.get("rot"))[0]})')
+            else:
+                _node(item, 'circle', r=drill/2, fill=fill)
 
 
 def render(package, old, exportable):
@@ -133,7 +140,8 @@ def render(package, old, exportable):
         if p.tag == 'smd':
             types.add(f'{_number(_float(p, "dx"))} × {_number(_float(p, "dy"))}')
         if p.tag == 'pad':
-            types.add(f'Ø {_number(_float(p, "diameter"))}   drill {_number(_float(p, "drill"))}')
+            slot = f' × {_number(_float(p, "slotLength"))}' if p.get('slotLength') else ''
+            types.add(f'Ø {_number(_float(p, "diameter"))}   drill {_number(_float(p, "drill"))}{slot}')
     label(40, 663, f'{len(pads)} pads    /    ' + ',   '.join(sorted(types)[:3]) + (' …' if len(types) > 3 else ''))
     if dim.get('pair'):
         detail = f'Pads {" – ".join(dim["pair"])}     pitch {_number(dim["pitch_mm"])}'

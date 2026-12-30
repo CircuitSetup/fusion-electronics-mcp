@@ -59,13 +59,16 @@ class RouterViaTest(unittest.TestCase):
         self.assertIn("VIA 'S' auto round", commands)
         RA._commit(root, RA.Conn("test", "S", (), (), (), ()), route)
         self.assertFalse(S._verify_route(Snapshot(board_xml=ET.tostring(root)), "S", route, .25))
+        root.find(".//via").set("alwaysstop", "yes")
+        self.assertIn("mask", str(S._verify_route(Snapshot(board_xml=ET.tostring(root)), "S", route, .25)))
+        root.find(".//via").attrib.pop("alwaysstop")
         root.find(".//via").set("diameter", str(route.via_diameter))
         self.assertTrue(S._verify_route(Snapshot(board_xml=ET.tostring(root)), "S", route, .25))
 
-    def route(self, net_class_drill=None, min_outer="8mil", **kwargs):
+    def route(self, net_class_drill=None, min_outer="8mil", limit="32mil", **kwargs):
         root = ET.fromstring(test_offline.RouterTest.BOARD.replace('y1="2" x2="20" y2="18"', 'y1="-1" x2="20" y2="21"'))
         rules = root.find('.//designrules')
-        for name, value in [('msDrill', '0.35mm'), ('rlMinViaOuter', min_outer), ('mlViaStopLimit', '32mil')]:
+        for name, value in [('msDrill', '0.35mm'), ('rlMinViaOuter', min_outer), ('mlViaStopLimit', limit)]:
             ET.SubElement(rules, 'param', name=name, value=value)
         if net_class_drill is not None:
             classes = ET.SubElement(root.find('.//board'), 'classes')
@@ -81,6 +84,7 @@ class RouterViaTest(unittest.TestCase):
         self.assertEqual(route.via_drill, .35)
         self.assertAlmostEqual(route.via_diameter, .7564)
         self.assertTrue(route.via_tented)
+        self.assertFalse(self.route(limit="0.35mm")[1].via_tented)
         RA._commit(root, RA.Conn('test', 'S', (), (), (), ()), route)
         self.assertEqual([(float(via.get('drill')), via.get('diameter')) for via in root.findall('.//via')],
                          [(.35, None), (.35, None)])

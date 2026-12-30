@@ -69,6 +69,30 @@ class FootprintTest(unittest.TestCase):
     def export(self, result, directory='result'):
         return server.export_footprint(result['plan'], result['candidate_sha256'], directory)
 
+    def test_plated_slots_require_verified_length_width_diameter_and_axis(self):
+        self.evidence.update(package='HEADER3', pins=[self.pin_row(n, n) for n in '123'])
+        changes, rows = [], {}
+        for n, y, width, length, dia, rot in [('1', 0, .6, 1.4, 1, 90), ('2', 3, .6, 1.7, 1, 90),
+                                               ('3', 6, 1.4, 2.8, 2, 0)]:
+            changes.append(dict(pad=n, shape='slot', y=y, drill=width, slotLength=length, diameter=dia, rot=rot))
+            rows[n] = dict(kind='pad', shape='slot', x_mm=0, y_mm=y, drill_mm=width, diameter_mm=dia,
+                           slot_length_mm=length, rotation_deg=rot)
+        self.evidence['land_pattern']['pads'] = rows
+        self.save()
+        def edit():
+            return server.edit_footprint(str(self.source), self.pin, 'HEADER3', changes, str(self.path))
+        report = edit()
+        self.assertTrue(report['exportable'], report)
+        self.export(report)
+        changes[1]['rot'] = 0
+        self.assertFalse(edit()['exportable'])
+        changes[1]['rot'] = 90
+        changes[1]['slotLength'] = 1.4
+        self.assertFalse(edit()['exportable'])
+        changes[1]['slotLength'] = .6
+        with self.assertRaisesRegex(ToolError, 'SLOT'):
+            edit()
+
     def test_edit_reopens_as_a_library_with_only_the_requested_pads_changed(self):
         runner = self.enterContext(asyncio.Runner())
         info = runner.run(server.mcp.call_tool('inspect_footprint', {
